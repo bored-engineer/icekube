@@ -37,6 +37,9 @@ var ErrFenced = errors.New("cluster checkpoint advanced by another owner")
 
 // Checkpoint is the per-cluster sync cursor stored atomically in Iceberg table properties.
 type Checkpoint struct {
+	// Retired forces a full list on return while retaining RV as a bound
+	// on history that may have already moved to the archive.
+	Retired      bool      `json:"retired,omitempty"`
 	OpaqueMicros int64     `json:"opaque_micros,omitempty"`
 	Generation   string    `json:"generation,omitempty"`
 	RV           string    `json:"rv"`
@@ -140,11 +143,6 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 			if err := ValidateTableMode(tbl, mode, partitionByDay); err != nil {
 				return nil, err
 			}
-			if tbl.Properties()["icekube.mode"] == "" {
-				if err := txn.SetProperties(props); err != nil {
-					return nil, err
-				}
-			}
 		}
 		if err := txn.UpdateSchema(true, false).UnionByNameWith(candidateSchema).Commit(); err != nil {
 			return nil, fmt.Errorf("stage schema evolution for %v: %w", ident, err)
@@ -168,11 +166,8 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 // ValidateTableMode prevents accidental reuse of history as current state.
 func ValidateTableMode(tbl *table.Table, mode string, day bool) error {
 	stored := tbl.Properties()["icekube.mode"]
-	if stored != "" && stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day)) || tbl.Properties()["icekube.archive.source"] != "" {
+	if stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day)) || tbl.Properties()["icekube.archive.source"] != "" {
 		return fmt.Errorf("table %v incompatible with mode=%s partitionByDay=%t, migrate to a new tableName", tbl.Identifier(), mode, day)
-	}
-	if stored == "" && !day && tbl.CurrentSnapshot() != nil {
-		return fmt.Errorf("legacy cluster-only table %v has ambiguous mode, verify its contents and set table property icekube.mode=%s before use", tbl.Identifier(), mode)
 	}
 	return nil
 }
@@ -394,7 +389,7 @@ func isFenced(cur, expected *Checkpoint) bool {
 	// UpdatedAt may be filled in by the store after the caller copies next.
 	// The generation distinguishes renewals even if the cursor did not move.
 	return cur.Generation != expected.Generation || cur.Owner != expected.Owner ||
-		cur.RV != expected.RV || cur.RVOffset != expected.RVOffset ||
+		cur.Retired != expected.Retired || cur.RV != expected.RV || cur.RVOffset != expected.RVOffset ||
 		cur.ClusterUID != expected.ClusterUID || cur.OpaqueMicros != expected.OpaqueMicros
 }
 
@@ -404,7 +399,11 @@ func isFenced(cur, expected *Checkpoint) bool {
 // known row, so if the object turns out to still exist at that same __rv, the
 // row re-adding it wins by its later __ts. DELETED wins a complete tie.
 func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
+	// Zero marks the switch to opaque versions for the rest of the stream.
 	if aRV != bRV {
+		if aRV == 0 || bRV == 0 {
+			return aRV == 0
+		}
 		return aRV > bRV
 	}
 	if aTS != bTS {

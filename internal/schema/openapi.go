@@ -26,6 +26,7 @@ const (
 	ColOp        = "__op"
 	ColSynthetic = "__synthetic"
 	ColTS        = "__ts"
+	ColRaw       = "__raw"
 
 	// Reserved field IDs for injected icekube metadata columns.
 	FieldIDCluster   = 1
@@ -126,13 +127,18 @@ func TranslateOpenAPIV3Doc(rawDoc []byte, gvk schema.GroupVersionKind) (*iceberg
 		{ID: FieldIDTS, Name: ColTS, Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 	}
 
+	// Keep typed columns for declared root properties alongside the full
+	// object when the CRD allows arbitrary top-level keys.
+	if preserve, _ := rootSchema["x-kubernetes-preserve-unknown-fields"].(bool); preserve {
+		fields = append(fields, iceberg.NestedField{ID: t.allocID(), Name: ColRaw, Type: iceberg.PrimitiveTypes.String})
+	}
 	props, _ := rootSchema["properties"].(map[string]any)
 	propNames := sortedKeys(props)
 	visited := map[string]bool{rootKey: true}
 
 	for _, name := range propNames {
 		// Avoid colliding with injected metadata columns.
-		if slices.Contains(MetadataColumnNames, name) {
+		if name == ColRaw || slices.Contains(MetadataColumnNames, name) {
 			continue
 		}
 		propSchema, _ := props[name].(map[string]any)
@@ -218,10 +224,8 @@ func (t *translator) translateType(s map[string]any, visited map[string]bool, de
 		return iceberg.PrimitiveTypes.String
 	}
 	if b, _ := s["x-kubernetes-preserve-unknown-fields"].(bool); b {
-		// If it has no defined properties, store as raw JSON string.
-		if props, _ := s["properties"].(map[string]any); len(props) == 0 {
-			return iceberg.PrimitiveTypes.String
-		}
+		// A struct would discard siblings of declared properties.
+		return iceberg.PrimitiveTypes.String
 	}
 
 	typ, _ := s["type"].(string)

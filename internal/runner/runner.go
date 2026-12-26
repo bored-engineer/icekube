@@ -279,7 +279,7 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]boo
 // isStale reports whether cp is older than staleTTL and has not already been
 // reset by tombstoning.
 func (r *Runner) isStale(cp *icebergstore.Checkpoint) bool {
-	return r.cfg.StaleTTL > 0 && cp != nil && cp.RV != "" && !cp.UpdatedAt.IsZero() &&
+	return r.cfg.StaleTTL > 0 && cp != nil && !cp.Retired && !cp.UpdatedAt.IsZero() &&
 		time.Since(cp.UpdatedAt) >= r.cfg.StaleTTL
 }
 
@@ -430,11 +430,13 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		log.Error("failed to read checkpoint for tombstoning", "table", ident, "err", err)
 		return
 	}
-	// An empty RV forces a full resync if the cluster comes back; resuming the watch
-	// would never re-add objects that did not change in the meantime.
 	nextCP := r.nextCheckpoint(prevCP, "")
+	nextCP.Retired = true
+	if prevCP != nil {
+		nextCP.RV = prevCP.RV
+	}
 	if len(live) == 0 {
-		if prevCP != nil && prevCP.RV != "" {
+		if prevCP != nil && !prevCP.Retired {
 			// Nothing to delete, but reset the checkpoint so this is not repeated.
 			if _, err := r.store.AppendWithCheckpoint(ctx, ident, cluster, nil, prevCP, nextCP); err != nil {
 				log.Error("failed to reset checkpoint", "table", ident, "err", err)
@@ -893,7 +895,6 @@ func (r *Runner) runStreamOnce(
 	var watchOpened atomic.Bool // whether the server accepted the current watch
 	client.SetOnWatchOpen(func() {
 		watchOpened.Store(true)
-		r.markHealthy(entry.Name, rc)
 	})
 
 	cp, err := icebergstore.ReadCheckpoint(tbl, entry.Name)
@@ -915,7 +916,7 @@ func (r *Runner) runStreamOnce(
 		return nil
 	}
 
-	if cp == nil || cp.RV == "" {
+	if cp == nil || cp.Retired || cp.RV == "" {
 		if err := resync("cold_start"); err != nil {
 			return err
 		}
@@ -963,7 +964,7 @@ func (r *Runner) runStreamOnce(
 			if err != nil {
 				return fmt.Errorf("check resourceVersion: %w", err)
 			}
-			if rv := batch.ParseRV(serverRV); rv > 0 && rv < batch.ParseRV(watchRV) {
+			if rv := batch.ParseRV(serverRV); cp.OpaqueMicros == 0 && rv > 0 && rv < batch.ParseRV(watchRV) {
 				log.Warn("cluster resourceVersion went backwards; performing full resync",
 					"old_rv", watchRV, "server_rv", serverRV)
 				if err := resync("rv_regressed"); err != nil {
@@ -1024,7 +1025,7 @@ func (r *Runner) runStreamOnce(
 
 			var commitErr error
 			if rc.IsUpsert() {
-				commitErr = r.upsertEvents(ctx, enc, ident, entry.Name, events, curCP, nextCP)
+				commitErr = r.upsertEvents(ctx, enc, ident, entry.Name, events, curCP, &nextCP)
 			} else {
 				rec, err := enc.Encode(entry.Name, time.Now().UTC(), events)
 				if err != nil {
@@ -1099,12 +1100,16 @@ func (r *Runner) runStreamOnce(
 			}
 		}()
 
+		// A 200 response can be followed immediately by an ERROR frame.
+		// Only clear failures on progress or successful watch completion.
+		healthy := sync.OnceFunc(func() { r.markHealthy(entry.Name, rc) })
 		watchStarted := time.Now()
 		watchErr := client.WatchFrom(
 			watchCtx,
 			rc.GVR(),
 			startRV,
 			func(ev batch.Event) error {
+				healthy()
 				metrics.WatchEventsTotal.WithLabelValues(gvkLabel, ev.Op).Inc()
 				bufMu.Lock()
 				buf.Add(ev)
@@ -1116,6 +1121,7 @@ func (r *Runner) runStreamOnce(
 				return nil
 			},
 			func(rv string) error {
+				healthy()
 				metrics.WatchEventsTotal.WithLabelValues(gvkLabel, "BOOKMARK").Inc()
 				bufMu.Lock()
 				buf.SetBookmarkRV(rv)
@@ -1157,6 +1163,9 @@ func (r *Runner) runStreamOnce(
 			}
 		}
 
+		if watchErr == nil && watchOpened.Load() {
+			healthy()
+		}
 		if watchErr != nil && !errors.Is(watchErr, k8s.ErrGone) {
 			return watchErr
 		}
@@ -1202,7 +1211,7 @@ func (r *Runner) upsertEvents(
 	cluster string,
 	events []batch.Event,
 	prevCP *icebergstore.Checkpoint,
-	nextCP icebergstore.Checkpoint,
+	nextCP *icebergstore.Checkpoint,
 ) error {
 	var dataEvents []batch.Event
 	deleteUIDs := make([]string, 0, len(events))
@@ -1223,7 +1232,8 @@ func (r *Runner) upsertEvents(
 		defer rec.Release()
 		dataRecs = []arrow.RecordBatch{rec}
 	}
-	_, err := r.store.UpsertWithCheckpoint(ctx, ident, cluster, dataRecs, deleteUIDs, prevCP, nextCP)
+	nextCP.OpaqueMicros = enc.OpaqueClock()
+	_, err := r.store.UpsertWithCheckpoint(ctx, ident, cluster, dataRecs, deleteUIDs, prevCP, *nextCP)
 	return err
 }
 
@@ -1268,6 +1278,9 @@ func (r *Runner) tryResync(
 	log *slog.Logger,
 ) (*icebergstore.Checkpoint, error) {
 	if rc.IsUpsert() {
+		if prevCP != nil {
+			enc.ResumeOpaqueClock(prevCP.OpaqueMicros)
+		}
 		return r.resyncUpsertOverwrite(ctx, client, enc, ident, cluster, rc, prevCP, log)
 	}
 
@@ -1280,6 +1293,11 @@ func (r *Runner) tryResync(
 	nextCP := r.nextCheckpoint(prevCP, "")
 	if uid := client.ClusterUID(ctx); uid != "" {
 		nextCP.ClusterUID = uid
+	}
+	// Retention can remove even the last row of a restored cluster.
+	// The last committed cursor still bounds all previously written versions.
+	if prevCP != nil && prevCP.OpaqueMicros == 0 {
+		known.MaxRV = max(known.MaxRV, batch.OrderedRV(prevCP.RV, prevCP.RVOffset))
 	}
 	cp, err := r.resyncDiff(ctx, client, enc, ident, cluster, rc, known, prevCP, nextCP, log)
 	if errors.Is(err, errRVRegressed) {
@@ -1312,6 +1330,7 @@ func (r *Runner) resyncDiff(
 	enc.SetRVOffset(nextCP.RVOffset)
 	enc.ResumeOpaqueClock(nextCP.OpaqueMicros)
 	liveInIceberg := maps.Clone(known.Live)
+	opaque := enc.OpaqueClock() != 0
 
 	var (
 		chunk     []batch.Event
@@ -1357,12 +1376,12 @@ func (r *Runner) resyncDiff(
 
 	onItem := func(ev batch.Event) error {
 		ev.Synthetic = true
-		curRV := batch.ParseRV(ev.ResourceVersion)
-		if curRV > 0 {
-			curRV += nextCP.RVOffset
-			if curRV < max(known.Live[ev.UID], known.Deleted[ev.UID]) {
-				return errRVRegressed
-			}
+		curRV := batch.OrderedRV(ev.ResourceVersion, nextCP.RVOffset)
+		opaque = opaque || curRV == 0
+		if opaque {
+			curRV = 0
+		} else if curRV < max(known.Live[ev.UID], known.Deleted[ev.UID]) {
+			return errRVRegressed
 		}
 		if ev.Op == batch.OpModified || ev.Op == batch.OpDeleted {
 			// Changed while the initial WatchList sync was still streaming. Its
@@ -1403,7 +1422,7 @@ func (r *Runner) resyncDiff(
 		}
 	}
 	// The tombstones below use listRV, so it must not be behind any existing row.
-	if rv := batch.ParseRV(listRV); rv > 0 && rv+nextCP.RVOffset < known.MaxRV {
+	if rv := batch.OrderedRV(listRV, nextCP.RVOffset); !opaque && rv > 0 && rv < known.MaxRV {
 		return nil, errRVRegressed
 	}
 
@@ -1528,6 +1547,7 @@ func (r *Runner) resyncUpsertOverwrite(
 	}
 
 	nextCP := r.nextCheckpoint(prevCP, listRV)
+	nextCP.OpaqueMicros = enc.OpaqueClock()
 	if uid := client.ClusterUID(ctx); uid != "" {
 		nextCP.ClusterUID = uid
 	}
@@ -1541,7 +1561,7 @@ func (r *Runner) resyncUpsertOverwrite(
 		return nil, fmt.Errorf("commit upsert partition overwrite rv=%s: %w", listRV, err)
 	}
 	if late.Len() > 0 {
-		if err := r.upsertEvents(ctx, enc, ident, cluster, late.Drain(), &overwriteCP, nextCP); err != nil {
+		if err := r.upsertEvents(ctx, enc, ident, cluster, late.Drain(), &overwriteCP, &nextCP); err != nil {
 			return nil, fmt.Errorf("commit changes during upsert resync rv=%s: %w", listRV, err)
 		}
 	}

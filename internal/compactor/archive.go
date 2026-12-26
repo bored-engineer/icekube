@@ -79,8 +79,21 @@ func archiveClosedDays(
 			rowsByDay[dayStart] = append(rowsByDay[dayStart], int64(i))
 		}
 	}
+	archiveIdent := ArchiveTableIdent(sourceIdent, suffix)
+	clusterFilter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
 	if len(rowsByDay) == 0 {
-		return 0, 0, nil
+		// Even an open day can contain an event older than a pruned delete.
+		tbl, err := cat.LoadTable(ctx, archiveIdent)
+		if errors.Is(err, catalog.ErrNoSuchTable) {
+			return 0, 0, nil
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := CheckArchive(tbl, strings.Join(sourceIdent, ".")); err != nil {
+			return 0, 0, err
+		}
+		return 0, 0, state.loadPriorDeletes(ctx, tbl, clusterFilter, arrowTbl, tss, cutoffDayMicros)
 	}
 
 	// Cover every day up to the cutoff, including days without events: they still
@@ -90,7 +103,6 @@ func archiveClosedDays(
 		firstDay = min(firstDay, d)
 	}
 
-	archiveIdent := ArchiveTableIdent(sourceIdent, suffix)
 	archiveTbl, err := ensureArchiveTable(ctx, cat, archiveIdent, sourceSchema, strings.Join(sourceIdent, "."))
 	if err != nil {
 		return 0, 0, err
@@ -102,11 +114,10 @@ func archiveClosedDays(
 	if cluster == "" {
 		return 0, 0, fmt.Errorf("daily archival requires a cluster checkpoint")
 	}
-	clusterFilter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
 	// The previous cutoff's retained live rows seed the next baseline. A
 	// changed fingerprint means a late write or an interrupted prune, so
 	// rebuild from archived history instead of trusting the surviving rows.
-	key := "icekube.archive.cutoff-v2." + cluster
+	key := "icekube.archive.cutoff." + cluster
 	previous, digest, _ := strings.Cut(archiveTbl.Properties()[key], "/")
 	through, parseErr := strconv.ParseInt(previous, 10, 64)
 	var carry arrow.RecordBatch
@@ -115,7 +126,7 @@ func archiveClosedDays(
 		prior, seed := archiveSeed(arrowTbl, tss, through)
 		if seed != nil && seed.digest() == digest {
 			maps.Copy(state, seed)
-			if err := state.loadPriorDeletes(ctx, archiveTbl, clusterFilter, arrowTbl, tss, through, cutoffDayMicros); err != nil {
+			if err := state.loadPriorDeletes(ctx, archiveTbl, clusterFilter, arrowTbl, tss, through); err != nil {
 				return 0, 0, err
 			}
 			incremental = true
@@ -230,13 +241,13 @@ func archiveSeed(tbl arrow.Table, tss []int64, cutoff int64) ([]int64, archiveSt
 	return rows, state
 }
 
-// An unseen UID in a newly closed day might have been deleted in an
+// An unseen UID in the live table might have been deleted in an
 // earlier archive. Read only the ordering columns of matching tombstones.
-func (s archiveState) loadPriorDeletes(ctx context.Context, tbl *table.Table, cluster iceberg.BooleanExpression, live arrow.Table, tss []int64, through, cutoff int64) error {
+func (s archiveState) loadPriorDeletes(ctx context.Context, tbl *table.Table, cluster iceberg.BooleanExpression, live arrow.Table, tss []int64, through int64) error {
 	uids := extractStringCol(live.Column(live.Schema().FieldIndices(schema.ColUID)[0]), len(tss))
 	missing := map[string]bool{}
 	for i, ts := range tss {
-		if ts >= through && ts < cutoff {
+		if ts >= through {
 			if _, ok := s[uids[i]]; !ok {
 				missing[uids[i]] = true
 			}
@@ -246,7 +257,7 @@ func (s archiveState) loadPriorDeletes(ctx context.Context, tbl *table.Table, cl
 		return nil
 	}
 	filter := iceberg.NewAnd(cluster, iceberg.LessThan(iceberg.Reference(schema.ColTS), through), iceberg.EqualTo(iceberg.Reference(schema.ColOp), batch.OpDeleted), iceberg.IsIn(iceberg.Reference(schema.ColUID), slices.Collect(maps.Keys(missing))...))
-	sc, records, err := tbl.Scan(table.WithRowFilter(filter), table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColTS)).ToArrowRecords(ctx)
+	sc, records, err := tbl.Scan(table.WithRowFilter(filter), table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColTS, schema.ColSynthetic)).ToArrowRecords(ctx)
 	if err != nil {
 		return err
 	}
@@ -257,8 +268,9 @@ func (s archiveState) loadPriorDeletes(ctx context.Context, tbl *table.Table, cl
 		ids := rec.Column(sc.FieldIndices(schema.ColUID)[0]).(*array.String)
 		rv := rec.Column(sc.FieldIndices(schema.ColRV)[0]).(*array.Int64)
 		ts := rec.Column(sc.FieldIndices(schema.ColTS)[0]).(*array.Timestamp)
+		syn := rec.Column(sc.FieldIndices(schema.ColSynthetic)[0]).(*array.Boolean)
 		for i := 0; i < ids.Len(); i++ {
-			s.advance(eventKey{uid: ids.Value(i), rv: rv.Value(i), ts: int64(ts.Value(i)), op: batch.OpDeleted})
+			s.advance(eventKey{uid: ids.Value(i), rv: rv.Value(i), ts: int64(ts.Value(i)), op: batch.OpDeleted, synthetic: syn.Value(i)})
 		}
 		rec.Release()
 	}
@@ -520,4 +532,33 @@ func floorDiv(a, b int64) int64 {
 		q--
 	}
 	return q
+}
+
+// deleteMarkers copies the original ordering key so replay deduplicates the
+// marker against the complete event already stored in the archive.
+func deleteMarkers(sc *arrow.Schema, cluster string, deletes archiveState) arrow.RecordBatch {
+	b := array.NewRecordBuilder(memory.DefaultAllocator, sc)
+	defer b.Release()
+	for _, uid := range slices.Sorted(maps.Keys(deletes)) {
+		k := deletes[uid]
+		for i, field := range sc.Fields() {
+			switch field.Name {
+			case schema.ColCluster:
+				b.Field(i).(*array.StringBuilder).Append(cluster)
+			case schema.ColUID:
+				b.Field(i).(*array.StringBuilder).Append(uid)
+			case schema.ColOp:
+				b.Field(i).(*array.StringBuilder).Append(batch.OpDeleted)
+			case schema.ColRV:
+				b.Field(i).(*array.Int64Builder).Append(k.rv)
+			case schema.ColTS:
+				b.Field(i).(*array.TimestampBuilder).Append(arrow.Timestamp(k.ts))
+			case schema.ColSynthetic:
+				b.Field(i).(*array.BooleanBuilder).Append(k.synthetic)
+			default:
+				b.Field(i).AppendNull()
+			}
+		}
+	}
+	return b.NewRecordBatch()
 }

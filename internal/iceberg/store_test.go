@@ -137,7 +137,7 @@ func TestEnsureCurrentStateView(t *testing.T) {
 			t.Fatalf("expected 4 SQL dialect representations, got %d", len(v.CurrentVersion().Representations))
 		}
 		sql := v.CurrentVersion().Representations[0].SQL
-		if !strings.Contains(sql, "nodeName") || !strings.Contains(sql, "ORDER BY __rv DESC") {
+		if !strings.Contains(sql, "nodeName") || !strings.Contains(sql, "ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC") {
 			t.Fatalf("unexpected view SQL:\n%s", sql)
 		}
 	}

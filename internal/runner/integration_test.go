@@ -310,7 +310,7 @@ current-context: test-cluster
 		MaxBatchBytes: 1024 * 1024,
 		BookmarkFlush: 10 * time.Minute,
 		Resources: []config.ResourceConfig{
-			{Group: "", Version: "v1", Resource: "pods"}, // Kind intentionally omitted to test auto-fill from discovery
+			{Group: "", Version: "v1", Resource: "pods"},                              // Kind intentionally omitted to test auto-fill from discovery
 			{Group: "example.io", Version: "v1", Resource: "widgets", Kind: "Widget"}, // Unsupported CRD -> should be skipped
 		},
 	}
@@ -426,8 +426,8 @@ current-context: test-cluster
 		t.Fatalf("LoadTable after removal: %v", err)
 	}
 	cpAfterRemoval, err := icebergstore.ReadCheckpoint(tblAfterRemoval, "test-cluster")
-	if err != nil || cpAfterRemoval == nil || cpAfterRemoval.RV != "" {
-		t.Fatalf("expected an empty checkpoint rv (forcing a resync) after cluster removal, got %+v err=%v", cpAfterRemoval, err)
+	if err != nil || cpAfterRemoval == nil || !cpAfterRemoval.Retired {
+		t.Fatalf("expected a retired checkpoint (forcing a resync) after cluster removal, got %+v err=%v", cpAfterRemoval, err)
 	}
 
 	// Verify k8s.icekube_clusters metadata table recorded version + discovery + skippedResources.

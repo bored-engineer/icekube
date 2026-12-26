@@ -108,7 +108,7 @@ Both metadata tables are append-only, partitioned by `(identity(__cluster), day(
 | :--- | :--- | :--- |
 | `x-kubernetes-int-or-string: true` | `targetPort`, `maxUnavailable`, `maxSurge` | `string` (canonical form: `"8080"`, `"25%"`) |
 | `resource.Quantity` / `Duration` | `requests.cpu`, `limits.memory` | `string` (wire format: `"500m"`, `"2Gi"`) |
-| Empty `object` / `x-kubernetes-preserve-unknown-fields` / `RawExtension` | Free-form CRD blocks, 0-property structs | `string` (raw JSON) — **Iceberg forbids empty `struct<>`** |
+| Empty `object` / `x-kubernetes-preserve-unknown-fields` / `RawExtension` | Free-form CRD blocks, 0-property structs, preserved subtrees with declared fields | `string` (raw JSON) — **Iceberg forbids empty `struct<>`** |
 | Recursive `$ref` cycles | `JSONSchemaProps`, recursive CRDs | Break cycle via visited `$ref` set (or `maxDepth = 16`) → `string` (raw JSON) |
 | `type: object` + `additionalProperties` | `labels`, `annotations`, `ConfigMap.data` | `map<string, T>` |
 | `type: object` + `properties` | `metadata`, `spec`, `status` | `struct<...>` |
@@ -142,7 +142,7 @@ FROM (
     SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...,
            ROW_NUMBER() OVER (
                PARTITION BY __cluster, __uid
-               ORDER BY __rv DESC, __ts DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC, __ts DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM k8s.core_pods
 ) t
@@ -253,14 +253,14 @@ icekube/
 * **Reconciliation**:
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
-  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The checkpoint `rv` is cleared to force that full resync.
+  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after the last tombstone has been archived.
   * **Removed while no worker was running**: The sweep includes unresolved contexts in the configured name set. With `staleTTL` set, checkpoints of clusters absent from the kubeconfig are swept at startup and hourly, and tombstoned once older than `staleTTL` (so clusters owned by another deployment sharing the tables are left alone).
 
 ### 7.2 Sharding & Optimistic Fencing
 * Spreads clusters across worker pods via **SHA-256 Rendezvous Hashing** (moving only `~1/N` clusters on scale):
   * **`shard.mode: statefulset`** (default): Deterministic shard ownership from pod ordinal and `shard.count` with zero coordination.
   * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover). Leases left by killed pods are deleted an hour after their last renewal. Deployments sharing a namespace are kept apart by `shard.leaseGroup` (set to the release's full name by the chart), and workers start only after successful peer discovery and Lease renewal. A timer cancels workers if either operation keeps failing for a Lease duration.
-* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` for existence, generation, owner, resource version, offset, cluster identity and opaque clock on each retry. Each new checkpoint has a random generation, including same-owner renewals. For opaque resource versions, the encoder advances the timestamp at least one microsecond per event and persists the clock in the checkpoint. If another pod changed the checkpoint during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against. When the transaction has no data changes, it stages an empty append so that the snapshot ID advances atomically with the checkpoint. This makes concurrent cleanup and stale bookmarks conflict even when only a heartbeat intervened.
+* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` for existence, generation, owner, resource version, offset, retirement state, cluster identity and opaque clock on each retry. Each new checkpoint has a random generation, including same-owner renewals. From the first opaque resource version onward, the encoder advances the timestamp at least one microsecond per event and persists the clock in the checkpoint. If another pod changed the checkpoint during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against. When the transaction has no data changes, it stages an empty append so that the snapshot ID advances atomically with the checkpoint. This makes concurrent cleanup and stale bookmarks conflict even when only a heartbeat intervened.
 
 ### 7.3 `staleTTL` & Backoff Hardening
 * Probe and stream retries use ±20% jittered exponential backoff (backing off to `2m–5m` on `401`/`403`/`timeout`, resetting to `1s` after healthy runs).

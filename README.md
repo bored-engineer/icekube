@@ -131,19 +131,9 @@ A configured context with a missing credential file remains protected from orpha
 
 The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
 
-## Upgrading existing tables
+## Table ownership
 
-Upgrade all writers before relying on the new checkpoint fence. Bookmark and heartbeat commits now publish an empty Iceberg snapshot when there are no data changes. This adds snapshot metadata without writing object rows. Plan for snapshot expiration on busy tables.
-
-The first compaction with archival enabled after upgrading from v0.1.4 rebuilds the cutoff marker from archived and surviving source events. Allow time for a one-time history scan. Events that were already removed from both tables cannot be recovered by this process.
-
-New resource tables record their write mode in the Iceberg property `icekube.mode`. Before upgrading, check existing tables and pause old writers.
-
-- **Day-partitioned append tables** pick up the mode automatically on startup.
-- **Populated tables partitioned only by cluster** require an explicit `icekube.mode` of `append` or `upsert`. Verify the original mode before setting it. An empty table with no snapshot can adopt the configured mode.
-- **Existing archives** require `icekube.archive.source` set to the original qualified table name, for example `k8s.core_pods`. Verify the destination before setting this property. The compactor rejects unmarked archives and names that collide with configured tables or views.
-
-Changing a property does not convert data. To change the mode or partition layout, use a fresh `tableName` and let the first sync populate it. Keep the old table for any history you need.
+Start with fresh tables. Resource tables must match the configured partition layout and `icekube.mode`. Archives must identify their source in `icekube.archive.source`. Use a new table name when changing the write mode or partition layout.
 
 ## Table Schema & Querying
 
@@ -153,10 +143,12 @@ Every resource table injects six `__`-prefixed metadata columns alongside the fu
 |---|---|---|
 | `__cluster` | `string` | Kubeconfig context name (partition key). |
 | `__uid` | `string` | Kubernetes `metadata.uid`. |
-| `__rv` | `int64` | Numeric `metadata.resourceVersion` (`0` if not numeric). Offset to keep increasing if the cluster is rebuilt or restored from a backup. |
+| `__rv` | `int64` | Numeric `metadata.resourceVersion` with an offset after a restore. From the first opaque version onwards, the stream uses `0` and orders by monotonic `__ts`. Zero sorts ahead of numeric history. |
 | `__op` | `string` | `LIST`, `ADDED`, `MODIFIED`, or `DELETED`. |
 | `__synthetic` | `boolean` | `true` when inferred during `410 Gone` resync, cluster removal, `staleTTL`, or archive baseline. |
 | `__ts` | `timestamptz` | UTC ingestion timestamp. |
+
+Subtrees marked `x-kubernetes-preserve-unknown-fields` are stored as JSON strings. When the flag applies to the root, `__raw` contains the complete JSON object alongside the declared columns.
 
 ### Query Examples (DuckDB / Trino / Spark)
 
@@ -172,7 +164,8 @@ SELECT __cluster, metadata.namespace, metadata.name, status.phase
 FROM k8s.core_pods
 QUALIFY row_number() OVER (
   PARTITION BY __cluster, __uid
-  ORDER BY __rv DESC, __ts DESC
+  ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC, __ts DESC,
+           CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
 ) = 1
 AND __op != 'DELETED';
 ```

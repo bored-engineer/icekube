@@ -1,6 +1,9 @@
 package batch
 
-import "strconv"
+import (
+	"math"
+	"strconv"
+)
 
 const (
 	OpList     = "LIST"
@@ -24,16 +27,26 @@ type Event struct {
 }
 
 // ParseRV parses a Kubernetes resourceVersion string (etcd modRevision) into
-// an int64. Returns 0 if empty or non-numeric.
+// an int64. Returns 0 for tokens without a positive numeric revision.
 func ParseRV(rv string) int64 {
 	if rv == "" {
 		return 0
 	}
 	n, err := strconv.ParseInt(rv, 10, 64)
-	if err != nil {
+	if err != nil || n <= 0 {
 		return 0
 	}
 	return n
+}
+
+// OrderedRV returns the storage key for a numeric revision, or zero when
+// the token (including its epoch offset) requires timestamp ordering.
+func OrderedRV(token string, offset int64) int64 {
+	n := ParseRV(token)
+	if n == 0 || n > math.MaxInt64-offset {
+		return 0
+	}
+	return n + offset
 }
 
 // Buffer accumulates Events for a single (cluster, GVK) stream before flushing

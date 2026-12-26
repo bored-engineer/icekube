@@ -29,7 +29,7 @@ func CurrentStateViewIdent(sourceTable table.Identifier) table.Identifier {
 
 // CurrentStateSelectSQL generates an ANSI-compatible SQL SELECT statement that
 // projects the exact live state of an append-only icekube resource table,
-// ordering each (__cluster, __uid) by numeric __rv DESC (then __ts DESC) and excluding deleted objects.
+// ordering each (__cluster, __uid) as in Supersedes and excluding deleted objects.
 func CurrentStateSelectSQL(sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
 	return currentStateSelectSQL("ansi", sourceTable, tblSchema)
 }
@@ -84,7 +84,7 @@ FROM (
     SELECT %s,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM %s
 ) t
@@ -103,7 +103,7 @@ FROM (
     SELECT *,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM %s
 )

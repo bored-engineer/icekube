@@ -151,14 +151,18 @@ func checkpoint(t *testing.T, cat catalog.Catalog, cluster string) *icebergstore
 func ensurePods(t *testing.T, store *icebergstore.Store, appendMode bool) *encoder.BatchEncoder {
 	t.Helper()
 	str, long := iceberg.PrimitiveTypes.String, iceberg.PrimitiveTypes.Int64
-	tbl, err := store.EnsureTable(context.Background(), podsIdent, iceberg.NewSchema(0,
+	mode := "upsert"
+	if appendMode {
+		mode = "append"
+	}
+	tbl, err := store.EnsureResourceTable(context.Background(), podsIdent, iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "__cluster", Type: str, Required: true},
 		iceberg.NestedField{ID: 2, Name: "__uid", Type: str, Required: true},
 		iceberg.NestedField{ID: 3, Name: "__rv", Type: long, Required: true},
 		iceberg.NestedField{ID: 4, Name: "__op", Type: str, Required: true},
 		iceberg.NestedField{ID: 5, Name: "__synthetic", Type: iceberg.PrimitiveTypes.Bool, Required: true},
 		iceberg.NestedField{ID: 6, Name: "__ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
-	), appendMode)
+	), appendMode, mode)
 	if err != nil {
 		t.Fatalf("EnsureTable: %v", err)
 	}
@@ -200,7 +204,7 @@ func TestObjectsReturnAfterStaleTTL(t *testing.T) {
 		t.Fatalf("still live after tombstoning: %v", live)
 	}
 	cp := checkpoint(t, cat, "c")
-	if cp == nil || cp.RV != "" {
+	if cp == nil || !cp.Retired || cp.RV != "100" {
 		t.Fatalf("checkpoint %+v must not allow resuming the watch", cp)
 	}
 	if _, err := r.resyncFullList(ctx, client, enc, podsIdent, "c", rc, cp, r.logger); err != nil {

@@ -212,6 +212,7 @@ type rewrite struct {
 	newFiles   []iceberg.DataFile
 	rowsBefore int64
 	rowsAfter  int64
+	restored   int64
 }
 
 func filePaths(groups ...[]iceberg.DataFile) map[string]struct{} {
@@ -274,7 +275,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 		}
 
 		if err = c.commit(ctx, tbl, cluster, pending.oldFiles, oldDeleteFiles, pending.newFiles); err == nil {
-			pruned := pending.rowsBefore - pending.rowsAfter
+			pruned := pending.rowsBefore - pending.rowsAfter + pending.restored
 			stats.ClustersScanned++
 			stats.FilesReplaced += len(pending.oldFiles)
 			stats.FilesWritten += len(pending.newFiles)
@@ -451,6 +452,7 @@ func (c *clusterCompactor) rewrite(
 			// the state as of the cutoff must survive to seed the next day's baseline.
 			cutoff = cutoff.Truncate(24 * time.Hour)
 			prune.archive = make(archiveState)
+			prune.restore = make(archiveState)
 
 			// Archive BEFORE pruning any rows from the live table.
 			daysArch, rowsArch, err := archiveClosedDays(
@@ -479,7 +481,7 @@ func (c *clusterCompactor) rewrite(
 		kept[i] = true
 	}
 	for i, key := range rowKeys {
-		if !kept[i] {
+		if !kept[i] || len(prune.restore) > 0 {
 			dirty[key] = true
 		}
 	}
@@ -509,6 +511,17 @@ func (c *clusterCompactor) rewrite(
 		return nil, fmt.Errorf("compaction of %v cluster=%q read %d rows from files containing %d", c.ident, cluster, read, recorded)
 	}
 	keepIndices = slices.DeleteFunc(keepIndices, func(i int64) bool { return !dirty[rowKeys[i]] })
+	if len(prune.restore) > 0 {
+		rec := deleteMarkers(arrowTbl.Schema(), cluster, prune.restore)
+		out.restored = rec.NumRows()
+		out.rowsAfter += out.restored
+		for df, err := range table.WriteRecords(ctx, tbl, rec.Schema(), singleRecordSeq(rec)) {
+			if err != nil {
+				return nil, fmt.Errorf("restore archived deletes: %w", err)
+			}
+			out.newFiles = append(out.newFiles, df)
+		}
+	}
 	if len(keepIndices) == 0 {
 		return out, nil
 	}
@@ -596,6 +609,7 @@ type pruneOptions struct {
 	cutoffMicros int64 // rows with __ts before this may be pruned
 	// Winners from live and archived events, including previously pruned deletes.
 	archive archiveState
+	restore archiveState // archived deletes needed to mask late arrivals
 }
 
 // selectAndSortRows computes which row indices survive retention pruning (if enabled)
@@ -636,6 +650,15 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune pruneOption
 			} else if prune.archive != nil {
 				advance(atCutoff, i)
 			}
+		}
+	}
+	// Retain the late event for history, and put the winning delete back
+	// alongside it until both are outside retention.
+	for uid := range recent {
+		i := latest[uid]
+		if k, ok := prune.archive[uid]; ok && k.op == batch.OpDeleted && ops[i] != batch.OpDeleted &&
+			icebergstore.Supersedes(k.rv, k.ts, k.op, rvs[i], tss[i], ops[i]) {
+			prune.restore[uid] = k
 		}
 	}
 	keepOld := func(i int) bool {

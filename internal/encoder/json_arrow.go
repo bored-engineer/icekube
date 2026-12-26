@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"time"
@@ -90,9 +91,11 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		// 1. Write the 6 required metadata columns.
 		rb.Field(topIdx[kschema.ColCluster]).(*array.StringBuilder).Append(cluster)
 		rb.Field(topIdx[kschema.ColUID]).(*array.StringBuilder).Append(ev.UID)
-		rv := batch.ParseRV(ev.ResourceVersion)
-		if rv > 0 {
-			rv += e.rvOffset
+		var rv int64
+		// Once a stream has opaque versions even numeric-looking tokens
+		// are opaque. Zero sorts ahead of numeric history in live views.
+		if e.opaqueMicros == 0 {
+			rv = batch.OrderedRV(ev.ResourceVersion, e.rvOffset)
 		}
 		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(rv)
 		rb.Field(topIdx[kschema.ColOp]).(*array.StringBuilder).Append(ev.Op)
@@ -135,6 +138,10 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 			for i := 0; i < e.arrowSchema.NumFields(); i++ {
 				name := e.arrowSchema.Field(i).Name
 				if isMetadataCol(name) {
+					continue
+				}
+				if name == kschema.ColRaw {
+					rb.Field(i).(*array.StringBuilder).Append(string(ev.Raw))
 					continue
 				}
 				val, ok := obj[name]
@@ -344,11 +351,11 @@ func toInt64(v any) (int64, bool) {
 			return i, true
 		}
 		// Integers may also be written like 5.0 or 1e3.
-		f, err := n.Float64()
-		if err != nil || f != math.Trunc(f) || math.Abs(f) >= 1<<63 {
+		q, ok := new(big.Rat).SetString(n.String())
+		if !ok || !q.IsInt() || !q.Num().IsInt64() {
 			return 0, false
 		}
-		return int64(f), true
+		return q.Num().Int64(), true
 	default:
 		return 0, false
 	}
