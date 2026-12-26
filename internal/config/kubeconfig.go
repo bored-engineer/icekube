@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	_ "k8s.io/client-go/plugin/pkg/client/auth" // kubeconfig auth-provider plugins (oidc)
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -102,6 +103,7 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 		CAData          []byte
 		ServerName      string
 		Insecure        bool
+		DisableCompress bool
 		ProxyURL        string // rest.Config only exposes it as an opaque func
 		ExecProvider    *clientcmdapi.ExecConfig
 		AuthProvider    *clientcmdapi.AuthProviderConfig
@@ -121,6 +123,7 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 		CAData:          rc.CAData,
 		ServerName:      rc.ServerName,
 		Insecure:        rc.Insecure,
+		DisableCompress: rc.DisableCompression,
 		ProxyURL:        proxyURL,
 		ExecProvider:    rc.ExecProvider,
 		AuthProvider:    rc.AuthProvider,

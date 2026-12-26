@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -247,7 +246,21 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxListPageRetries; attempt++ {
-		pageCtx, cancel := context.WithTimeout(ctx, timeout)
+		// Only waiting for the server counts towards the timeout. Items are handed
+		// over while the response is still being read, and uploading them to object
+		// storage may well take longer than the server needs to send them.
+		pageCtx, cancelCause := context.WithCancelCause(ctx)
+		idle := time.AfterFunc(timeout, func() { cancelCause(errListIdle) })
+		cancel := func() {
+			idle.Stop()
+			cancelCause(nil)
+		}
+		withCause := func(err error) error {
+			if ctx.Err() == nil && errors.Is(context.Cause(pageCtx), errListIdle) {
+				return fmt.Errorf("server sent nothing for %s: %w", timeout, context.DeadlineExceeded)
+			}
+			return err
+		}
 		req, err := http.NewRequestWithContext(pageCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			cancel()
@@ -264,6 +277,7 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 		reqDur := time.Since(reqStart)
 		if err != nil {
 			metrics.RecordK8sRequest("LIST", http.MethodGet, 0, reqDur)
+			err = withCause(err)
 			cancel()
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
@@ -274,15 +288,22 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 			}
 		} else {
 			metrics.RecordK8sRequest("LIST", http.MethodGet, resp.StatusCode, reqDur)
+			respBody := &idleTimeoutReader{r: resp.Body, timer: idle, timeout: timeout}
 			// Never retry a partially delivered page in place. The runner
 			// discards all staged files on a streaming decode error.
 			if resp.StatusCode == http.StatusOK && !strings.HasPrefix(resp.Header.Get("Content-Type"), batch.ContentTypeProtobuf) {
-				rv, next, err := streamJSONList(resp.Body, onItem)
+				rv, next, err := streamJSONList(respBody, onItem)
+				if err != nil {
+					err = withCause(err)
+				}
 				resp.Body.Close()
 				cancel()
 				return rv, next, err
 			}
-			body, readErr := io.ReadAll(resp.Body)
+			body, readErr := io.ReadAll(respBody)
+			if readErr != nil {
+				readErr = withCause(readErr)
+			}
 			resp.Body.Close()
 			cancel()
 			if readErr != nil {
@@ -544,7 +565,10 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	return rv, true, err
 }
 
-var errWatchListIdle = errors.New("watchlist stream idle")
+var (
+	errWatchListIdle = errors.New("watchlist stream idle")
+	errListIdle      = errors.New("list response idle")
+)
 
 // idleTimeoutReader arms timer only while blocked in Read, so time the caller
 // spends processing events does not count as the server being idle.
@@ -731,22 +755,25 @@ func (c *StreamClient) WatchFrom(
 	return err
 }
 
+// ignoreEOF treats a watch cut off by the server or a proxy, even in the middle of
+// an event, as a normal end: the next watch resumes after the last whole event.
+func ignoreEOF(err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil
+	}
+	return err
+}
+
 func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmark func(string) error) error {
 	var lenBuf [4]byte
 	for {
 		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil
-			}
-			return err
+			return ignoreEOF(err)
 		}
 		frameLen := binary.BigEndian.Uint32(lenBuf[:])
 		frame := make([]byte, frameLen)
 		if _, err := io.ReadFull(r, frame); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
+			return ignoreEOF(err)
 		}
 
 		var we metav1.WatchEvent
@@ -804,10 +831,7 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 	for {
 		var we jsonWatchEvent
 		if err := dec.Decode(&we); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
+			return ignoreEOF(err)
 		}
 
 		switch we.Type {

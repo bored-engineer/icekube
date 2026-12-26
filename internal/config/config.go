@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -186,8 +189,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	// A misspelled option must not silently fall back to its default.
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if len(cfg.Resources) == 0 {
+		return nil, fmt.Errorf("config %s: no resources configured", path)
 	}
 	if err := cfg.ApplyDefaults(); err != nil {
 		return nil, err
@@ -229,9 +238,12 @@ func (c *Config) ApplyDefaults() error {
 			c.Shard.Count = 1
 		}
 		if envCount := os.Getenv("SHARD_COUNT"); envCount != "" {
-			if n, err := strconv.Atoi(envCount); err == nil && n > 0 {
-				c.Shard.Count = n
+			// Ignoring this would leave every pod streaming all clusters.
+			n, err := strconv.Atoi(envCount)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid SHARD_COUNT %q: must be a positive integer", envCount)
 			}
+			c.Shard.Count = n
 		}
 		if envOrd := os.Getenv("SHARD_ORDINAL"); envOrd != "" {
 			n, err := strconv.Atoi(envOrd)

@@ -84,7 +84,7 @@ bookmarkFlush: 10m
 probeTimeout: 10s
 listPageTimeout: 30s
 watchTimeout: 5m
-staleTTL: 24h           # 0 disables synthetic deletes for unreachable clusters
+staleTTL: 24h           # 0s (default) disables synthetic deletes for unreachable clusters
 metricsAddr: ":9090"
 
 catalog:

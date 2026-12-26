@@ -172,7 +172,7 @@ Each cluster's cursor is persisted atomically in Iceberg Table Properties (survi
 * Bookmark RVs are carried forward in memory across watch reconnects (separately from the committed checkpoint to preserve optimistic fencing) and flushed to Iceberg every `bookmarkFlush` (default `10m`) so quiet resources stay ahead of etcd compaction.
 
 ### 5.2 `410 Gone` & Cold-Start Recovery (`mode: append`)
-`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries). If paging outlasts etcd's history (the `continue` token expires), it lists again in a single request. If the initial bookmark is missing after four times `listPageTimeout`, the stream stalls for one `listPageTimeout`, or the stream closes prematurely, the worker discards partial results and starts a fresh List. Unpaged retries stream JSON one object at a time. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
+`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with 429/5xx retries, and `listPageTimeout` limiting how long the server may stay silent, not how long rows take to upload). If paging outlasts etcd's history (the `continue` token expires), it lists again in a single request. If the initial bookmark is missing after four times `listPageTimeout`, the stream stalls for one `listPageTimeout`, or the stream closes prematurely, the worker discards partial results and starts a fresh List. Unpaged retries stream JSON one object at a time. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
 
 ```mermaid
 sequenceDiagram
@@ -219,7 +219,7 @@ If listed resourceVersions are behind existing rows in an `append` table, the re
 1. **Content Negotiation**: Sends `Accept: application/vnd.kubernetes.protobuf, application/json;q=0.9`. Core APIs stream Protobuf (`k8s\x00` + `runtime.Unknown`); CRDs fall back to JSON automatically.
 2. **Raw-Wire Buffering**: Buffers raw `[]byte` + `contentType` (~2–4x smaller in RAM than JSON), extracting only `ObjectMeta` (`uid`, `resourceVersion`) via `protowire` on ingress.
 3. **Flush-Time Arrow Encoding**:
-   * **Protobuf path**: Startup-cached `k8s.io/api` descriptor tree (supporting anonymous/inline embedded structs like `VolumeSource` and packed repeated numeric slices) walks `protowire` directly into `arrow/array.RecordBuilder`.
+   * **Protobuf path**: Startup-cached `k8s.io/api` descriptor tree (supporting anonymous/inline embedded structs like `VolumeSource` and packed repeated numeric slices) walks `protowire` directly into `arrow/array.RecordBuilder`. Protobuf also sends unset scalars as `""`, `0` or `false`; where the JSON API would omit them, they are stored as `NULL`, so both paths write the same rows.
    * **JSON fallback path**: Uses `json.NewDecoder` with `UseNumber()` (preserving 64-bit integer precision) directly into `arrow/array.RecordBuilder`.
    * **Version-skew safeguard**: `FindMissingProtoFields` compares the cluster's OpenAPI v3 schema against the compiled protobuf descriptor; if a newer cluster adds unknown fields, that `(cluster, GVK)` stream automatically falls back to JSON so zero fields are dropped.
 
@@ -254,6 +254,7 @@ icekube/
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
   * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after the last tombstone has been archived.
+  * **Failed cleanup**: The owning shard retries every minute until each table is cleaned up or the cluster is configured again.
   * **Removed while no worker was running**: The sweep includes unresolved contexts in the configured name set. With `staleTTL` set, checkpoints of clusters absent from the kubeconfig are swept at startup and hourly, and tombstoned once older than `staleTTL` (so clusters owned by another deployment sharing the tables are left alone).
 
 ### 7.2 Sharding & Optimistic Fencing

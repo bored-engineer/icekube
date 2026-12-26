@@ -21,8 +21,8 @@ data:
       leaseNamespace: {{ .Release.Namespace }}
       leaseGroup: {{ include "icekube.fullname" . | quote }}
     flushInterval: {{ .Values.config.flushInterval }}
-    maxConcurrentResyncs: {{ .Values.config.maxConcurrentResyncs }}
-    maxBatchBytes: {{ .Values.config.maxBatchBytes }}
+    maxConcurrentResyncs: {{ int64 .Values.config.maxConcurrentResyncs }}
+    maxBatchBytes: {{ int64 .Values.config.maxBatchBytes }}
     bookmarkFlush: {{ .Values.config.bookmarkFlush }}
     probeTimeout: {{ .Values.config.probeTimeout }}
     listPageTimeout: {{ .Values.config.listPageTimeout }}

@@ -21,7 +21,7 @@ probeTimeout: 10s
 listPageTimeout: 30s
 watchTimeout: 5m
 # Optional: synthetically delete a cluster/resource's objects if no successful
-# sync has occurred within this window (e.g., 24h). 0 disables.
+# sync has occurred within this window (e.g., 24h). 0s disables.
 # staleTTL: 24h
 metricsAddr: ":9090"
 

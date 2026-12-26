@@ -199,7 +199,9 @@ func TestObjectsReturnAfterStaleTTL(t *testing.T) {
 	if _, err := r.resyncFullList(ctx, client, enc, podsIdent, "c", rc, nil, r.logger); err != nil {
 		t.Fatalf("cold start: %v", err)
 	}
-	r.tombstoneResource(ctx, "c", rc, "stale_ttl")
+	if err := r.tombstoneRemovedCluster(ctx, "c"); err != nil {
+		t.Fatalf("tombstone: %v", err)
+	}
 	if live, _ := store.ScanLiveUIDs(ctx, podsIdent, "c"); len(live) != 0 {
 		t.Fatalf("still live after tombstoning: %v", live)
 	}

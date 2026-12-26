@@ -137,6 +137,7 @@ type ProtoField struct {
 	Sub        *ProtoDescriptor // non-nil for KindStruct, KindSlice of structs, KindMap of structs
 	ElemKind   ProtoFieldKind   // element kind for KindSlice / KindMap values
 	ScalarKind reflect.Kind     // Go reflect.Kind of the scalar (or scalar slice element / map value)
+	OmitZero   bool             // true when JSON omits the scalar's zero value, which protobuf still sends
 }
 
 var (
@@ -277,6 +278,8 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 		default:
 			pf.Kind = KindScalar
 			pf.ScalarKind = ft.Kind()
+			// Pointers are only sent when set, so their zero values are meaningful.
+			pf.OmitZero = sf.Type.Kind() != reflect.Pointer && hasJSONOption(jsonTag, "omitempty")
 		}
 
 		d.Fields[num] = pf
@@ -325,11 +328,13 @@ func parseJSONFieldName(tag, fallback string) string {
 	return name
 }
 
+func hasJSONOption(tag, option string) bool {
+	return slices.Contains(strings.Split(tag, ",")[1:], option)
+}
+
 func isInlineStructField(sf reflect.StructField, jsonTag string) bool {
-	for _, opt := range strings.Split(jsonTag, ",")[1:] {
-		if opt == "inline" {
-			return true
-		}
+	if hasJSONOption(jsonTag, "inline") {
+		return true
 	}
 	// Go's encoding/json flattens any anonymous embedded struct with an empty
 	// json name (e.g., `VolumeSource` with `json:""` or `json:",omitempty"`).
@@ -441,6 +446,10 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 				return nil, err
 			}
 			b = b[consumed:]
+			if pf.OmitZero && isZeroScalar(val) {
+				// Unset, and NULL in rows decoded from JSON.
+				continue
+			}
 			if pf.Inline {
 				if m, ok := val.(map[string]any); ok {
 					for k, v := range m {
@@ -453,6 +462,23 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 		}
 	}
 	return out, nil
+}
+
+func isZeroScalar(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return val == ""
+	case int64:
+		return val == 0
+	case bool:
+		return !val
+	case float64:
+		return val == 0
+	case []byte:
+		return len(val) == 0
+	default:
+		return false
+	}
 }
 
 func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.Kind, valSub *ProtoDescriptor) (string, any, error) {

@@ -88,10 +88,11 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 	probeCfg := rest.CopyConfig(restCfg)
 	probeCfg.Timeout = probeTimeout
 
-	disc, err := discovery.NewDiscoveryClientForConfig(probeCfg)
+	client, err := discovery.NewDiscoveryClientForConfig(probeCfg)
 	if err != nil {
 		return nil, fmt.Errorf("create discovery client: %w", err)
 	}
+	disc := discovery.ToAggregatedDiscoveryInterfaceWithContext(client)
 
 	var nc *NamedCluster
 	if rawCluster != nil {
@@ -121,7 +122,7 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 		Resources:    make(map[schema.GroupVersionResource]DiscoveredResource),
 	}
 
-	ver, err := disc.ServerVersion()
+	ver, err := disc.ServerVersionWithContext(ctx)
 	if err != nil {
 		if isTimeoutErr(err) {
 			return nil, fmt.Errorf("probe server version timed out after %s (check network connectivity or cluster IP allowlist): %w", probeTimeout, err)
@@ -131,7 +132,7 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 	probe.Version = ver
 
 	// Prefer Aggregated Discovery (v2) — fetches all groups & resources in 1-2 requests.
-	_, resourcesByGV, failedGVs, err := disc.GroupsAndMaybeResources()
+	_, resourcesByGV, failedGVs, err := disc.GroupsAndMaybeResourcesWithContext(ctx)
 	if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
 		if isTimeoutErr(err) {
 			return nil, fmt.Errorf("aggregated discovery timed out after %s: %w", probeTimeout, err)
@@ -144,7 +145,7 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 		probe.FailedGroupVersions = failedGVs
 	} else {
 		// Fallback for older clusters that do not serve aggregated discovery.
-		_, lists, err := disc.ServerGroupsAndResources()
+		_, lists, err := disc.ServerGroupsAndResourcesWithContext(ctx)
 		var groupErr *discovery.ErrGroupDiscoveryFailed
 		if errors.As(err, &groupErr) {
 			probe.FailedGroupVersions = groupErr.Groups

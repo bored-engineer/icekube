@@ -77,6 +77,16 @@ func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *confi
 	return nil
 }
 
+func checkCompactFlags(extra []string, retention time.Duration, archiveSuffix string) error {
+	if len(extra) > 0 {
+		return fmt.Errorf("unexpected arguments %q", extra)
+	}
+	if archiveSuffix != "" && retention <= 0 {
+		return errors.New("--archive-suffix requires --retention: only days older than it are archived")
+	}
+	return nil
+}
+
 func runCompact(args []string, logger *slog.Logger) {
 	fs := flag.NewFlagSet("compact", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.yaml", "path to icekube YAML config file")
@@ -87,6 +97,10 @@ func runCompact(args []string, logger *slog.Logger) {
 	retainLast := fs.Int("retain-last", 1, "minimum number of recent snapshots to keep when expiring snapshots")
 	expireMetadata := fs.Duration("expire-metadata", 0, "delete unreferenced table metadata files older than this duration (0 disables)")
 	_ = fs.Parse(args)
+	if err := checkCompactFlags(fs.Args(), *retention, *archiveSuffix); err != nil {
+		logger.Error("invalid arguments", "err", err)
+		os.Exit(2)
+	}
 
 	// Compaction is not sharded. Without this, a random all-digit CronJob pod name
 	// suffix would be taken for an (out of range) StatefulSet ordinal.
@@ -184,6 +198,11 @@ func runStream(args []string, logger *slog.Logger) {
 	fs := flag.NewFlagSet("icekube", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.yaml", "path to icekube YAML config file")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		// Notably "icekube -config x compact", which would start streaming.
+		logger.Error("unexpected arguments; a subcommand must come before its flags", "args", fs.Args())
+		os.Exit(2)
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {

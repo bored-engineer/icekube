@@ -33,6 +33,12 @@ app.kubernetes.io/name: {{ include "icekube.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{- /* Selects the streaming pods only, not those of the compactor CronJob. */ -}}
+{{- define "icekube.serverSelectorLabels" -}}
+{{ include "icekube.selectorLabels" . }}
+app.kubernetes.io/component: server
+{{- end -}}
+
 {{- define "icekube.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create -}}
 {{- default (include "icekube.fullname" .) .Values.serviceAccount.name -}}

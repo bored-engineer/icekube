@@ -11,7 +11,7 @@ spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "icekube.selectorLabels" . | nindent 6 }}
+      {{- include "icekube.serverSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
@@ -20,7 +20,7 @@ spec:
         {{- . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "icekube.selectorLabels" . | nindent 8 }}
+        {{- include "icekube.serverSelectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

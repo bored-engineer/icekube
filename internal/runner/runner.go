@@ -58,6 +58,11 @@ type Runner struct {
 	staleGrace time.Duration
 	mu         sync.Mutex // guards clusters; held for the whole of a reconcile
 	clusters   map[string]*activeCluster
+	// removed holds clusters gone from the kubeconfig that still have objects to
+	// tombstone (guarded by mu). Without staleTTL nothing else would retry them.
+	removed           map[string]bool
+	removedRetry      time.Duration
+	removedRetryTimer *time.Timer // at most one, however many clusters are left
 
 	// stateMu guards the desired-state inputs. It is only ever held briefly so
 	// Lease renewal never waits for a reconcile.
@@ -99,6 +104,8 @@ func New(cfg *config.Config, store *icebergstore.Store, logger *slog.Logger) *Ru
 		reprobeInterval: 10 * time.Minute,
 		staleGrace:      10 * time.Minute,
 		clusters:        make(map[string]*activeCluster),
+		removed:         make(map[string]bool),
+		removedRetry:    time.Minute,
 		activePeers:     shard.StatefulSetPeers(cfg.Shard.Count),
 		reconcileCh:     make(chan struct{}, 1),
 		lastErrors:      make(map[string]reportedError),
@@ -270,7 +277,9 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]boo
 				continue
 			}
 			if cp, err := icebergstore.ReadCheckpoint(tbl, cluster); err == nil && r.isStale(cp) {
-				r.tombstoneObserved(ctx, tbl, cluster, rc, "cluster_removed")
+				if err := r.tombstoneObserved(ctx, tbl, cluster, rc, "cluster_removed"); err != nil {
+					r.logger.Error("failed to clean up stale cluster", "cluster", cluster, "resource", rc.Resource, "err", err)
+				}
 			}
 		}
 	}
@@ -297,7 +306,7 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 	}
 
 	// Stop removed or modified clusters, canceling all before waiting for any.
-	var removedClusters, stopping []string
+	var stopping []string
 	for name, act := range r.clusters {
 		entry, stillDesired := desired[name]
 		if !stillDesired || entry.Fingerprint != act.fingerprint || (act.ctx != nil && act.ctx.Err() != nil) {
@@ -310,7 +319,7 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 			act.cancel()
 			stopping = append(stopping, name)
 			if !stillInKubeconfig {
-				removedClusters = append(removedClusters, name)
+				r.removed[name] = true
 			}
 		}
 	}
@@ -321,8 +330,23 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 
 	// For clusters actually removed from kubeconfig (not merely rebalanced to another shard),
 	// synthesize DELETED tombstones (__synthetic=true) for all remaining live objects.
-	for _, name := range removedClusters {
-		r.tombstoneRemovedCluster(parentCtx, name)
+	for name := range r.removed {
+		if _, returned := all[name]; returned {
+			delete(r.removed, name)
+			continue
+		}
+		if shard.Owner(name, peers) != self {
+			continue // Kept in case this shard becomes the owner again.
+		}
+		if err := r.tombstoneRemovedCluster(parentCtx, name); err != nil {
+			r.logger.Error("failed to clean up removed cluster; retrying", "cluster", name, "retry_in", r.removedRetry, "err", err)
+			if r.removedRetryTimer != nil {
+				r.removedRetryTimer.Stop()
+			}
+			r.removedRetryTimer = time.AfterFunc(r.removedRetry, r.requestReconcile)
+			continue
+		}
+		delete(r.removed, name)
 	}
 
 	// Start newly added or restarted clusters.
@@ -360,11 +384,25 @@ func (r *Runner) stopAll() {
 
 // tombstoneRemovedCluster emits synthetic DELETED tombstones (__synthetic=true)
 // (or drops the partition in upsert mode) for every live UID belonging to a
-// cluster that was removed from kubeconfig.
-func (r *Runner) tombstoneRemovedCluster(ctx context.Context, cluster string) {
+// cluster that was removed from kubeconfig. It is safe to repeat after an error.
+func (r *Runner) tombstoneRemovedCluster(ctx context.Context, cluster string) error {
+	var errs []error
 	for _, rc := range r.cfg.Resources {
-		r.tombstoneResource(ctx, cluster, rc, "cluster_removed")
+		ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
+		tbl, err := r.store.Catalog().LoadTable(ctx, ident)
+		if errors.Is(err, catalog.ErrNoSuchTable) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("load table %v: %w", ident, err))
+			continue
+		}
+		// Being fenced means that another worker is syncing the cluster again.
+		if err := r.tombstoneObserved(ctx, tbl, cluster, rc, "cluster_removed"); err != nil && !errors.Is(err, icebergstore.ErrFenced) {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // enforceStaleTTL checks whether the last successful sync (checkpoint.UpdatedAt)
@@ -385,50 +423,37 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 		if err != nil || !r.isStale(cp) {
 			continue
 		}
-		r.tombstoneObserved(ctx, tbl, cluster, rc, "stale_ttl")
-	}
-}
-
-func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc config.ResourceConfig, reason string) {
-	log := r.logger.With("cluster", cluster, "reason", reason)
-	ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
-	tbl, err := r.store.Catalog().LoadTable(ctx, ident)
-	if err != nil {
-		if !errors.Is(err, catalog.ErrNoSuchTable) {
-			log.Error("load table for cluster cleanup", "err", err)
+		if err := r.tombstoneObserved(ctx, tbl, cluster, rc, "stale_ttl"); err != nil {
+			r.logger.Error("failed to clean up stale cluster", "cluster", cluster, "resource", rc.Resource, "err", err)
 		}
-		return
 	}
-	r.tombstoneObserved(ctx, tbl, cluster, rc, reason)
 }
 
-func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluster string, rc config.ResourceConfig, reason string) {
+// tombstoneObserved deletes the live objects of cluster, provided that its
+// checkpoint is still the one in tbl.
+func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluster string, rc config.ResourceConfig, reason string) error {
 	log := r.logger.With("cluster", cluster, "reason", reason)
 	ident := tbl.Identifier()
 	if err := icebergstore.ValidateTableMode(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay()); err != nil {
-		log.Error("refusing incompatible cluster cleanup", "err", err)
-		return
+		return fmt.Errorf("refusing cluster cleanup: %w", err)
 	}
 	if rc.IsUpsert() {
 		if err := r.store.DeleteClusterAt(ctx, tbl, cluster); errors.Is(err, catalog.ErrNoSuchTable) {
-			return
+			return nil
 		} else if err != nil {
-			log.Error("failed to delete cluster partition", "table", ident, "err", err)
-		} else {
-			metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
-			log.Info("deleted cluster partition from upsert table", "table", ident)
+			return fmt.Errorf("delete cluster partition: %w", err)
 		}
-		return
+		metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
+		log.Info("deleted cluster partition from upsert table", "table", ident)
+		return nil
 	}
 	live, err := r.store.ScanLiveUIDs(ctx, ident, cluster)
 	if err != nil {
-		log.Error("failed to scan live UIDs for tombstoning", "table", ident, "err", err)
-		return
+		return fmt.Errorf("scan live UIDs for tombstoning in %v: %w", ident, err)
 	}
 	prevCP, err := icebergstore.ReadCheckpoint(tbl, cluster)
 	if err != nil {
-		log.Error("failed to read checkpoint for tombstoning", "table", ident, "err", err)
-		return
+		return fmt.Errorf("read checkpoint for tombstoning in %v: %w", ident, err)
 	}
 	nextCP := r.nextCheckpoint(prevCP, "")
 	nextCP.Retired = true
@@ -439,10 +464,10 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		if prevCP != nil && !prevCP.Retired {
 			// Nothing to delete, but reset the checkpoint so this is not repeated.
 			if _, err := r.store.AppendWithCheckpoint(ctx, ident, cluster, nil, prevCP, nextCP); err != nil {
-				log.Error("failed to reset checkpoint", "table", ident, "err", err)
+				return fmt.Errorf("reset checkpoint in %v: %w", ident, err)
 			}
 		}
-		return
+		return nil
 	}
 
 	// Each tombstone reuses the __rv of the row it supersedes (winning by its later
@@ -462,28 +487,26 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 
 	enc, err := encoder.NewBatchEncoder(tbl.Schema(), nil)
 	if err != nil {
-		log.Error("failed to create encoder for tombstones", "table", ident, "err", err)
-		return
+		return fmt.Errorf("create encoder for tombstones in %v: %w", ident, err)
 	}
 	enc.ResumeOpaqueClock(nextCP.OpaqueMicros)
 	rec, err := enc.Encode(cluster, time.Now().UTC(), events)
 	if err != nil {
-		log.Error("failed to encode tombstones", "table", ident, "err", err)
-		return
+		return fmt.Errorf("encode tombstones in %v: %w", ident, err)
 	}
 
 	nextCP.OpaqueMicros = enc.OpaqueClock()
 	_, commitErr := r.store.AppendWithCheckpoint(ctx, ident, cluster, []arrow.RecordBatch{rec}, prevCP, nextCP)
 	rec.Release()
 	if commitErr != nil {
-		log.Error("failed to commit synthetic DELETED tombstones", "table", ident, "err", commitErr)
-		return
+		return fmt.Errorf("commit synthetic DELETED tombstones to %v: %w", ident, commitErr)
 	}
 	metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
 	log.Info("synthesized DELETED tombstones",
 		"table", ident,
 		"deleted", len(events),
 	)
+	return nil
 }
 
 // nextCheckpoint returns a checkpoint at rv owned by this worker, carrying over
@@ -1532,6 +1555,9 @@ func (r *Runner) resyncUpsertOverwrite(
 		return nil
 	}
 
+	// Read before listing: a cluster replaced in between is then noticed later on
+	// instead of having the old cluster's objects attributed to it.
+	clusterUID := client.ClusterUID(ctx)
 	listRV, supported, err := client.WatchList(ctx, rc.GVR(), onItem)
 	if err != nil {
 		return nil, fmt.Errorf("watchlist upsert resync: %w", err)
@@ -1548,8 +1574,8 @@ func (r *Runner) resyncUpsertOverwrite(
 
 	nextCP := r.nextCheckpoint(prevCP, listRV)
 	nextCP.OpaqueMicros = enc.OpaqueClock()
-	if uid := client.ClusterUID(ctx); uid != "" {
-		nextCP.ClusterUID = uid
+	if clusterUID != "" {
+		nextCP.ClusterUID = clusterUID
 	}
 	overwriteCP := nextCP
 	if late.Len() > 0 {

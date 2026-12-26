@@ -123,9 +123,9 @@ func (b *Buffer) Drain() []Event {
 	if len(b.events) == 0 {
 		return nil
 	}
-	out := make([]Event, len(b.events))
-	copy(out, b.events)
-	b.events = b.events[:0]
+	// Hand over the slice: keeping it would pin the payloads until overwritten.
+	out := b.events
+	b.events = nil
 	b.bytes = 0
 	if b.byUID != nil {
 		clear(b.byUID)

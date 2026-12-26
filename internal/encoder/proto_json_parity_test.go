@@ -161,3 +161,45 @@ func assertSameJSON(t *testing.T, name string, a, b any) {
 		t.Errorf("%s differs:\nproto: %v\njson:  %v", name, a, b)
 	}
 }
+
+// Protobuf always sends non-pointer scalars, even when unset. Rows must not depend
+// on the wire format, which differs between clusters after a fallback to JSON.
+func TestProtoOmitsUnsetFieldsLikeJSON(t *testing.T) {
+	zero := int64(0)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "a"},
+		Spec: corev1.PodSpec{
+			TerminationGracePeriodSeconds: &zero, // explicitly zero, so it must be kept
+			Containers: []corev1.Container{{
+				Name:  "c",
+				Env:   []corev1.EnvVar{{Name: "EMPTY"}},
+				Ports: []corev1.ContainerPort{{ContainerPort: 80}},
+			}},
+		},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "c"}}},
+	}
+	fromProto, fromJSON := encodeBoth(t, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, []iceberg.NestedField{
+		structField(10, "metadata", stringField(11, "namespace"), iceberg.NestedField{ID: 12, Name: "generation", Type: iceberg.PrimitiveTypes.Int64}),
+		structField(13, "spec",
+			stringField(14, "nodeName"),
+			iceberg.NestedField{ID: 15, Name: "hostNetwork", Type: iceberg.PrimitiveTypes.Bool},
+			iceberg.NestedField{ID: 16, Name: "terminationGracePeriodSeconds", Type: iceberg.PrimitiveTypes.Int64},
+			stringField(17, "containers"),
+		),
+		structField(18, "status", stringField(19, "phase"), stringField(20, "containerStatuses")),
+	}, pod)
+	for _, parent := range []string{"metadata", "spec", "status"} {
+		p, j := fromProto[parent].(map[string]any), fromJSON[parent].(map[string]any)
+		for name := range j {
+			if name == "containers" || name == "containerStatuses" {
+				assertSameJSON(t, parent+"."+name, p[name], j[name])
+			} else if !reflect.DeepEqual(p[name], j[name]) {
+				t.Errorf("%s.%s: proto=%#v json=%#v", parent, name, p[name], j[name])
+			}
+		}
+	}
+	spec := fromProto["spec"].(map[string]any)
+	if spec["nodeName"] != nil || spec["terminationGracePeriodSeconds"] != float64(0) {
+		t.Errorf("nodeName=%#v terminationGracePeriodSeconds=%#v, want nil and 0", spec["nodeName"], spec["terminationGracePeriodSeconds"])
+	}
+}
