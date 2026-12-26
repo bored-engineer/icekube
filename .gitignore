@@ -1,0 +1,20 @@
+# Binaries & build outputs
+/icekube
+*.exe
+*.test
+*.out
+
+# Local dev / test state
+*.db
+*.db-wal
+*.db-shm
+warehouse/
+config.yaml
+
+# Helm packaged charts
+*.tgz
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/

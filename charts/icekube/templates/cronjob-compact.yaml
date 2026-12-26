@@ -1,0 +1,86 @@
+{{- if .Values.compactor.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "icekube.fullname" . }}-compact
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.compactor.schedule | quote }}
+  concurrencyPolicy: {{ .Values.compactor.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.compactor.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.compactor.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "icekube.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: compactor
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: {{ include "icekube.serviceAccountName" . }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: compact
+              image: {{ include "icekube.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - compact
+                - --config
+                - /etc/icekube/config.yaml
+                - --min-files
+                - {{ .Values.compactor.minFiles | quote }}
+                - --retain-last
+                - {{ .Values.compactor.retainLast | quote }}
+                {{- if .Values.compactor.retention }}
+                - --retention
+                - {{ .Values.compactor.retention | quote }}
+                {{- end }}
+                {{- if .Values.compactor.archiveSuffix }}
+                - --archive-suffix
+                - {{ .Values.compactor.archiveSuffix | quote }}
+                {{- end }}
+                {{- if .Values.compactor.expireSnapshots }}
+                - --expire-snapshots
+                - {{ .Values.compactor.expireSnapshots | quote }}
+                {{- end }}
+              {{- with .Values.env }}
+              env:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with .Values.envFrom }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              resources:
+                {{- toYaml .Values.compactor.resources | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/icekube/config.yaml
+                  subPath: config.yaml
+                  readOnly: true
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "icekube.fullname" . }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

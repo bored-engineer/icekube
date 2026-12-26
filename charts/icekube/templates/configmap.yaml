@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "icekube.fullname" . }}
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    kubeconfig: /etc/icekube/kubeconfig/{{ .Values.kubeconfig.secretKey }}
+    {{- if .Values.config.clusterInclude }}
+    clusterInclude:
+      {{- toYaml .Values.config.clusterInclude | nindent 6 }}
+    {{- end }}
+    {{- if .Values.config.clusterExclude }}
+    clusterExclude:
+      {{- toYaml .Values.config.clusterExclude | nindent 6 }}
+    {{- end }}
+    shard:
+      mode: {{ .Values.shard.mode }}
+      count: {{ .Values.replicaCount }}
+      leaseNamespace: {{ .Release.Namespace }}
+    flushInterval: {{ .Values.config.flushInterval }}
+    maxBatchBytes: {{ .Values.config.maxBatchBytes }}
+    bookmarkFlush: {{ .Values.config.bookmarkFlush }}
+    probeTimeout: {{ .Values.config.probeTimeout }}
+    listPageTimeout: {{ .Values.config.listPageTimeout }}
+    watchTimeout: {{ .Values.config.watchTimeout }}
+    {{- if .Values.config.staleTTL }}
+    staleTTL: {{ .Values.config.staleTTL }}
+    {{- end }}
+    metricsAddr: {{ .Values.config.metricsAddr | quote }}
+    catalog:
+      {{- toYaml .Values.config.catalog | nindent 6 }}
+    resources:
+      {{- toYaml .Values.config.resources | nindent 6 }}

@@ -1,0 +1,14 @@
+apiVersion: v2
+name: icekube
+description: Stateless Kubernetes-to-Apache Iceberg streaming service and compactor
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - kubernetes
+  - iceberg
+  - parquet
+  - analytics
+home: https://github.com/bored-engineer/icekube
+sources:
+  - https://github.com/bored-engineer/icekube

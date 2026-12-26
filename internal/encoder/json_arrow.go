@@ -1,0 +1,332 @@
+package encoder
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/table"
+
+	"github.com/bored-engineer/icekube/internal/batch"
+	kschema "github.com/bored-engineer/icekube/internal/schema"
+)
+
+// BatchEncoder converts micro-batches of raw Kubernetes Protobuf or JSON events
+// into Arrow RecordBatches aligned with an Iceberg table schema.
+type BatchEncoder struct {
+	iceSchema   *iceberg.Schema
+	arrowSchema *arrow.Schema
+	protoDesc   *ProtoDescriptor
+	alloc       memory.Allocator
+}
+
+// NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
+// optional compiled ProtoDescriptor (may be nil for CRDs / JSON-only streams).
+func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*BatchEncoder, error) {
+	arrowSchema, err := table.SchemaToArrowSchema(iceSchema, nil, true, false)
+	if err != nil {
+		return nil, fmt.Errorf("convert iceberg schema to arrow: %w", err)
+	}
+	return &BatchEncoder{
+		iceSchema:   iceSchema,
+		arrowSchema: arrowSchema,
+		protoDesc:   protoDesc,
+		alloc:       memory.DefaultAllocator,
+	}, nil
+}
+
+// ArrowSchema returns the Arrow schema produced by this encoder.
+func (e *BatchEncoder) ArrowSchema() *arrow.Schema {
+	return e.arrowSchema
+}
+
+// Encode converts a slice of Events into a single arrow.RecordBatch.
+// Callers must call rec.Release() when done.
+func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch.Event) (arrow.RecordBatch, error) {
+	rb := array.NewRecordBuilder(e.alloc, e.arrowSchema)
+	defer rb.Release()
+
+	syncedTS := arrow.Timestamp(syncedAt.UTC().UnixMicro())
+
+	// Map top-level field names to builder indices for O(1) lookup.
+	topIdx := make(map[string]int, e.arrowSchema.NumFields())
+	for i := 0; i < e.arrowSchema.NumFields(); i++ {
+		topIdx[e.arrowSchema.Field(i).Name] = i
+	}
+
+	for _, ev := range events {
+		// 1. Write the 6 required metadata columns.
+		rb.Field(topIdx[kschema.ColCluster]).(*array.StringBuilder).Append(cluster)
+		rb.Field(topIdx[kschema.ColUID]).(*array.StringBuilder).Append(ev.UID)
+		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(batch.ParseRV(ev.ResourceVersion))
+		rb.Field(topIdx[kschema.ColOp]).(*array.StringBuilder).Append(ev.Op)
+		rb.Field(topIdx[kschema.ColSynthetic]).(*array.BooleanBuilder).Append(ev.Synthetic)
+		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(syncedTS)
+
+		// 2. Write Kubernetes object payload columns (all NULL for synthetic DELETED tombstones).
+		switch {
+		case len(ev.Raw) == 0:
+			for i := 0; i < e.arrowSchema.NumFields(); i++ {
+				if isMetadataCol(e.arrowSchema.Field(i).Name) {
+					continue
+				}
+				rb.Field(i).AppendNull()
+			}
+		case ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil:
+			if err := decodeProtoTopLevel(ev.Raw, e.protoDesc, e.arrowSchema, rb); err != nil {
+				return nil, fmt.Errorf("encode protobuf event uid=%s: %w", ev.UID, err)
+			}
+		default:
+			var obj map[string]any
+			if len(ev.Raw) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(ev.Raw))
+				dec.UseNumber()
+				if err := dec.Decode(&obj); err != nil {
+					return nil, fmt.Errorf("unmarshal json event uid=%s: %w", ev.UID, err)
+				}
+			}
+			for i := 0; i < e.arrowSchema.NumFields(); i++ {
+				name := e.arrowSchema.Field(i).Name
+				if isMetadataCol(name) {
+					continue
+				}
+				val, ok := obj[name]
+				if !ok || val == nil {
+					rb.Field(i).AppendNull()
+					continue
+				}
+				if err := appendJSONValue(rb.Field(i), val); err != nil {
+					return nil, fmt.Errorf("encode json field %q (uid=%s): %w", name, ev.UID, err)
+				}
+			}
+		}
+	}
+
+	return rb.NewRecordBatch(), nil
+}
+
+func isMetadataCol(name string) bool {
+	switch name {
+	case kschema.ColCluster, kschema.ColUID, kschema.ColRV, kschema.ColOp, kschema.ColSynthetic, kschema.ColTS:
+		return true
+	default:
+		return false
+	}
+}
+
+func appendJSONValue(b array.Builder, v any) error {
+	if v == nil {
+		b.AppendNull()
+		return nil
+	}
+
+	switch builder := b.(type) {
+	case *array.StringBuilder:
+		switch val := v.(type) {
+		case string:
+			builder.Append(val)
+		case json.Number:
+			builder.Append(val.String())
+		case float64:
+			// Handles x-kubernetes-int-or-string integer values.
+			if val == float64(int64(val)) {
+				builder.Append(strconv.FormatInt(int64(val), 10))
+			} else {
+				builder.Append(strconv.FormatFloat(val, 'f', -1, 64))
+			}
+		case bool:
+			builder.Append(strconv.FormatBool(val))
+		default:
+			// Handles RawExtension, empty objects, and cycle-broken subtrees.
+			raw, err := json.Marshal(val)
+			if err != nil {
+				return err
+			}
+			builder.Append(string(raw))
+		}
+		return nil
+
+	case *array.BooleanBuilder:
+		val, ok := v.(bool)
+		if !ok {
+			builder.AppendNull()
+			return nil
+		}
+		builder.Append(val)
+		return nil
+
+	case *array.Int32Builder:
+		if n, ok := toInt64(v); ok {
+			builder.Append(int32(n))
+		} else {
+			builder.AppendNull()
+		}
+		return nil
+
+	case *array.Int64Builder:
+		if n, ok := toInt64(v); ok {
+			builder.Append(n)
+		} else {
+			builder.AppendNull()
+		}
+		return nil
+
+	case *array.Float32Builder:
+		if f, ok := toFloat64(v); ok {
+			builder.Append(float32(f))
+		} else {
+			builder.AppendNull()
+		}
+		return nil
+
+	case *array.Float64Builder:
+		if f, ok := toFloat64(v); ok {
+			builder.Append(f)
+		} else {
+			builder.AppendNull()
+		}
+		return nil
+
+	case *array.BinaryBuilder:
+		switch val := v.(type) {
+		case string:
+			decoded, err := base64.StdEncoding.DecodeString(val)
+			if err != nil {
+				builder.Append([]byte(val))
+			} else {
+				builder.Append(decoded)
+			}
+		case []byte:
+			builder.Append(val)
+		default:
+			builder.AppendNull()
+		}
+		return nil
+
+	case *array.TimestampBuilder:
+		s, ok := v.(string)
+		if !ok || s == "" {
+			builder.AppendNull()
+			return nil
+		}
+		ts, err := parseTimestampMicro(s)
+		if err != nil {
+			builder.AppendNull()
+			return nil
+		}
+		builder.Append(ts)
+		return nil
+
+	case *array.StructBuilder:
+		m, ok := v.(map[string]any)
+		if !ok {
+			builder.AppendNull()
+			return nil
+		}
+		builder.Append(true)
+		st := builder.Type().(*arrow.StructType)
+		for i := 0; i < st.NumFields(); i++ {
+			fName := st.Field(i).Name
+			fv, exists := m[fName]
+			if !exists || fv == nil {
+				builder.FieldBuilder(i).AppendNull()
+				continue
+			}
+			if err := appendJSONValue(builder.FieldBuilder(i), fv); err != nil {
+				return fmt.Errorf("%s: %w", fName, err)
+			}
+		}
+		return nil
+
+	case *array.ListBuilder:
+		arr, ok := v.([]any)
+		if !ok {
+			builder.AppendNull()
+			return nil
+		}
+		builder.Append(true)
+		vb := builder.ValueBuilder()
+		for _, elem := range arr {
+			if err := appendJSONValue(vb, elem); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case *array.MapBuilder:
+		m, ok := v.(map[string]any)
+		if !ok {
+			builder.AppendNull()
+			return nil
+		}
+		builder.Append(true)
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		kb := builder.KeyBuilder().(*array.StringBuilder)
+		ib := builder.ItemBuilder()
+		for _, k := range keys {
+			kb.Append(k)
+			if err := appendJSONValue(ib, m[k]); err != nil {
+				return fmt.Errorf("map[%s]: %w", k, err)
+			}
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported arrow builder type %T", b)
+	}
+}
+
+func toInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int64:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func parseTimestampMicro(s string) (arrow.Timestamp, error) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return arrow.Timestamp(t.UTC().UnixMicro()), nil
+}

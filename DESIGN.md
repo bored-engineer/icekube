@@ -1,0 +1,291 @@
+# `icekube` Architecture & Design Document
+
+## 1. Overview
+
+`icekube` is a stateless Go service that streams Kubernetes resources across multiple clusters into Apache Iceberg (Parquet) tables using Kubernetes `List`/`Watch` APIs. Each configured resource can run in either:
+
+* **`mode: append` (default)**: Append-only CDC event log with an automatically created Iceberg **current-state SQL view** (`<namespace>.<table>_current`).
+* **`mode: upsert` (optional)**: Direct current-state table maintained via Iceberg V2 **Equality Deletes (`RowDelta`)** and atomic partition overwrites.
+
+### Goals
+* **Stateless operation**: No local disk, embedded DB, Redis, or Postgres required. All sync offsets (`resourceVersion`, `owner`, `updated_at`) live atomically inside Iceberg table properties.
+* **Multi-cluster & multi-resource**: Ingest arbitrary core Kubernetes resources (`Pod`, `Deployment`, `DaemonSet`, etc.) and CRDs from N clusters into unified per-resource Iceberg tables with an injected `__cluster` column.
+* **Full native schemas**: Preserve the complete structured Kubernetes object schema in Parquet/Iceberg (discovered via OpenAPI v3) for full columnar pruning, predicate pushdown, and compression.
+* **Exact recovery from `410 Gone`**: Recover cleanly from expired watch histories and cold starts without leaving behind stale ("ghost") deleted resources.
+* **Low, bounded memory**: Skip `client-go` `SharedInformer` full-cluster caches; memory scales strictly with micro-batch buffer size, not total cluster object count.
+* **Built-in maintenance & archival**: Works out of the box with managed Iceberg maintenance (e.g. Amazon S3 Tables, Polaris) and also ships a zero-JVM `icekube compact` subcommand for bin-packing, sorting, safe historical row pruning, self-contained daily archival, and snapshot expiration.
+
+### Non-Goals
+* **CRD backward-incompatible schema repair**: Core Kubernetes resources evolve strictly additively; if a CRD introduces breaking type changes, `icekube` fails fast on that stream and records the error in `icekube_errors`.
+* **Sub-second OLTP latency**: Iceberg is an analytical lakehouse format; target freshness is seconds-to-minutes (micro-batched commits).
+
+---
+
+## 2. High-Level Architecture
+
+Each `(cluster, GVK)` pair runs as an isolated worker goroutine with no shared mutable state.
+
+```mermaid
+flowchart LR
+    subgraph K8s["Kubernetes Clusters"]
+        C1["Cluster A\n(Pods, Deployments, ...)"]
+        C2["Cluster B\n(Pods, Deployments, ...)"]
+    end
+
+    subgraph Icekube["icekube (Stateless Go Service)"]
+        PR["Cluster Probe\n(/version + Aggregated Discovery)"]
+        OA["OpenAPI v3\nSchema Sync"]
+        WL["Stateless WatchLoop\n(Protobuf-first WatchList/List/Watch\n+ JSON Fallback + Bookmarks)"]
+        MB["Micro-Batch Buffer\n(& UID Coalescer)"]
+        ENC["Schema-Driven\nProtobuf / JSON -> Arrow -> Parquet"]
+    end
+
+    subgraph Lakehouse["Apache Iceberg"]
+        CAT["Iceberg Catalog\n(Atomic Append / RowDelta / Overwrite\n+ Table Property Checkpoints)"]
+        META["Metadata Tables\n(icekube_clusters, icekube_errors)"]
+        OBJ["Object Storage (S3/GCS)\nParquet Data & Delete Files"]
+        VIEW["Auto-Created Iceberg Views\n(<table>_current)"]
+    end
+
+    COMP["icekube compact / Managed Maintenance\n(Compaction, Safe Pruning,\nDaily Archives, Expire Snapshots)"]
+
+    C1 --> PR
+    C2 --> PR
+    PR --> META
+    C1 --> WL
+    C2 --> WL
+    C1 -.-> OA
+    C2 -.-> OA
+    OA -.->|"Additive UnionByNameWith"| CAT
+    WL --> MB
+    MB -->|"Flush (interval / size)"| ENC
+    ENC -->|"Stage Parquet"| OBJ
+    ENC -->|"Atomic Commit"| CAT
+    CAT -.-> OBJ
+    CAT --> VIEW
+    COMP -.-> CAT
+    COMP -.-> META
+```
+
+---
+
+## 3. Iceberg Table Design & Full Native Schema
+
+### 3.1 Table Layout & Partitioning
+* **One Iceberg table per GVK** named `<namespace>.<group>_<resource>` (using `core` for the empty core group, e.g., `k8s.core_pods`, `k8s.apps_deployments`, `k8s.cert_manager_io_certificates`), with an optional per-GVK `tableName` override.
+  * Including the API group prevents CRD name collisions, while omitting the API version (`v1`) matches Kubernetes' single-storage-version model so `v1beta1 → v1` upgrades do not split tables.
+* **Partitioning**:
+  * **`mode: append`**: `(identity(__cluster), day(__ts))` default (configurable per GVK to `identity(__cluster)`).
+  * **`mode: upsert`**: Strictly `identity(__cluster)` (Iceberg Equality Deletes are partition-scoped).
+
+### 3.2 Injected Metadata Columns
+Alongside the full Kubernetes object structure (`apiVersion`, `kind`, `metadata`, `spec`, `status`, etc.), `icekube` injects six top-level metadata columns prefixed with `__` (Avro/Iceberg/SQL-safe without quoting, and guaranteed never to collide with upstream Kubernetes `camelCase` fields):
+
+| Field ID | Column | Iceberg Type | Required | Purpose |
+| :---: | :--- | :--- | :---: | :--- |
+| `1` | `__cluster` | `string` | Yes | Kubeconfig context name; partition key |
+| `2` | `__uid` | `string` | Yes | Promoted from `metadata.uid` for fast SQL `PARTITION BY` and Equality Deletes |
+| `3` | `__rv` | `long` | Yes | Numeric `metadata.resourceVersion` (etcd `modRevision`) for total ordering & cross-table point-in-time joins |
+| `4` | `__op` | `string` | Yes | Event operation: `ADDED`, `MODIFIED`, or `DELETED` |
+| `5` | `__synthetic` | `boolean` | Yes | `false` for live `Watch` events; `true` for cold-start `List`, `410 Gone` diff rows/tombstones, cluster removal / `staleTTL` tombstones, and archive baselines |
+| `6` | `__ts` | `timestamptz` | Yes | Ingestion commit timestamp (UTC) |
+
+### 3.3 Metadata Tables (`icekube_clusters` & `icekube_errors`)
+Both metadata tables are append-only, partitioned by `(identity(__cluster), day(__ts))`, and automatically maintained by `icekube compact`:
+
+* **`<namespace>.icekube_clusters`**:
+  * Before starting streams on a cluster (and on kubeconfig reload), `icekube` probes `/version` and runs **Kubernetes Aggregated Discovery (v2)** (`GroupsAndMaybeResources`, with legacy discovery fallback), bounded by `probeTimeout` (default `10s`) so IP-restricted firewalls fail fast.
+  * Any configured GVR not supported (or lacking `list`/`watch` verbs) on a cluster is skipped automatically, and missing `kind` values are auto-filled from discovery.
+  * Appends a row containing `__cluster`, `__ts`, `__owner`, `version` (`major`, `minor`, `gitVersion`, `gitCommit`, `gitTreeState`, `buildDate`, `goVersion`, `compiler`, `platform`), `namedCluster` (full kubeconfig `NamedCluster`: `name`, `cluster: {server, tlsServerName, insecureSkipTLSVerify, certificateAuthority, certificateAuthorityData, proxyURL, disableCompression, minConnectionPoolSize, extensions}`), `apiGroups` (structured groups, versions, resources, kinds, verbs, shortNames), `supportedResources`, and `skippedResources`.
+* **`<namespace>.icekube_errors`**:
+  * Records classified probe, stream, and commit failures (`__cluster`, `__ts`, `__owner`, `group`, `version`, `resource`, `kind`, `phase`, `reason`, `httpStatus`, `message`) so missing historical data (e.g., `403 Forbidden` RBAC gaps, `timeout` IP allowlist drops, `401 Unauthorized`) is directly queryable in SQL.
+  * Deduplicated per `(cluster, GVR)` with a 15-minute cooldown (reset on recovery) to prevent small-file storms on persistent errors.
+
+### 3.4 Schema Discovery: OpenAPI v3 → Iceberg
+`icekube` fetches schemas dynamically from each cluster's **OpenAPI v3** endpoint (`/openapi/v3/...`, GA since K8s 1.27), covering both core APIs and CRDs (`openAPIV3Schema`):
+
+| Kubernetes OpenAPI Construct | Examples | Iceberg Type |
+| :--- | :--- | :--- |
+| `x-kubernetes-int-or-string: true` | `targetPort`, `maxUnavailable`, `maxSurge` | `string` (canonical form: `"8080"`, `"25%"`) |
+| `resource.Quantity` / `Duration` | `requests.cpu`, `limits.memory` | `string` (wire format: `"500m"`, `"2Gi"`) |
+| Empty `object` / `x-kubernetes-preserve-unknown-fields` / `RawExtension` | Free-form CRD blocks, 0-property structs | `string` (raw JSON) — **Iceberg forbids empty `struct<>`** |
+| Recursive `$ref` cycles | `JSONSchemaProps`, recursive CRDs | Break cycle via visited `$ref` set (or `maxDepth = 16`) → `string` (raw JSON) |
+| `type: object` + `additionalProperties` | `labels`, `annotations`, `ConfigMap.data` | `map<string, T>` |
+| `type: object` + `properties` | `metadata`, `spec`, `status` | `struct<...>` |
+| `format: date-time` (`Time`, `MicroTime`) | `creationTimestamp`, `startTime` | `timestamptz` |
+| `format: byte` | `Secret.data` values | `binary` |
+| `int32` / `int64` / `float` / `double` / `boolean` | Standard scalars | `int` / `long` / `float` / `double` / `boolean` |
+
+* **Nullability**: All Kubernetes payload fields are `optional` (nullable); only the six injected metadata columns are `required`.
+* **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `__`-prefixed `snake_case` for injected metadata.
+
+### 3.5 Multi-Cluster Version Skew & Schema Evolution
+When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`.
+
+---
+
+## 4. Ingestion Modes & Current-State Querying
+
+### 4.1 Micro-Batching & Coalescing
+Each `(cluster, GVK)` worker buffers events and flushes on a wall-clock `flushInterval` (default `30s`) or `maxBatchBytes` (default `32 MiB`)—even when the watch stream goes idle.
+* **Coalescing (`coalesce: true`, default and mandatory for `mode: upsert`)**: Collapses rapid bursts per `UID` within each flush window to the latest state (reducing noisy `Pod` startup writes by ~5–10x).
+* **Raw fidelity (`coalesce: false`, `mode: append` only)**: Records every watch event verbatim.
+
+### 4.2 `mode: append` (Default) & Auto-Created Iceberg Views
+* Commits via pure Iceberg `FastAppend` (universal query-engine compatibility, minimal OCC contention).
+* Whenever an `append`-mode table is ensured on a `ViewCatalog`, `icekube` automatically creates `<namespace>.<table>_current` with multi-dialect ANSI SQL representations (`ansi`, `trino`, `spark`, `duckdb`):
+
+```sql
+CREATE OR REPLACE VIEW k8s.core_pods_current AS
+SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...
+FROM (
+    SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...,
+           ROW_NUMBER() OVER (
+               PARTITION BY __cluster, __uid
+               ORDER BY __rv DESC
+           ) AS _icekube_rn
+    FROM k8s.core_pods
+) t
+WHERE _icekube_rn = 1 AND __op != 'DELETED';
+```
+
+Analysts inspecting live watch transitions can filter `WHERE NOT __synthetic`.
+
+### 4.3 `mode: upsert` (Optional)
+* Maintains the current state of every live object directly in the table (no SQL view needed):
+  * **Watch flushes**: Writes `ADDED`/`MODIFIED` rows as DataFiles and `(__cluster, __uid)` keys as Iceberg V2 Equality Delete files (`WriteEqualityDeletes`), committing both atomically via `NewRowDelta` + `SetProperties`.
+  * **Cold start & `410 Gone`**: Replaces the cluster partition atomically via `Overwrite` filtered to `__cluster == '<cluster>'` (zero Iceberg read-back, zero ghost rows, free compaction).
+  * **Cluster removal / `staleTTL`**: Drops the cluster partition via `Delete` filtered to `__cluster == '<cluster>'`.
+
+---
+
+## 5. Stateless Checkpointing, Bookmarks, & `410 Gone` Recovery
+
+### 5.1 Atomic Checkpoints & Bookmarks
+Each cluster's cursor is persisted atomically in Iceberg Table Properties (surviving `expire_snapshots` and multi-cluster interleaving):
+
+```json
+"icekube.checkpoint.<cluster>": "{\"rv\":\"99500\",\"owner\":\"icekube-0\",\"updated_at\":\"2026-12-25T21:40:00Z\"}"
+```
+
+* `WatchFrom` enables `allowWatchBookmarks=true` and server-side `timeoutSeconds` (`watchTimeout`, default `5m`) so cloud load balancers never leave half-open TCP connections hanging.
+* Bookmark RVs are carried forward in memory across watch reconnects (separately from the committed checkpoint to preserve optimistic fencing) and flushed to Iceberg every `bookmarkFlush` (default `10m`) so quiet resources stay ahead of etcd compaction.
+
+### 5.2 `410 Gone` & Cold-Start Recovery (`mode: append`)
+`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries).
+
+```mermaid
+sequenceDiagram
+    participant W as icekube Worker (cluster-a, pods)
+    participant K as K8s API Server (cluster-a)
+    participant S3 as Object Storage
+    participant IC as Iceberg Catalog
+
+    W->>IC: Read table property icekube.checkpoint.cluster-a
+    IC-->>W: rv="12000"
+    W->>K: Watch(resourceVersion="12000", allowWatchBookmarks=true)
+    K-->>W: 410 Gone (etcd compacted)
+
+    Note over W: Scan live UIDs (__uid, __rv, __op) for cluster-a
+    W->>IC: Projected scan WHERE __cluster = 'cluster-a'
+    IC-->>W: liveInIceberg map[uid]rv
+
+    W->>K: WatchList (SendInitialEvents=true) / Paginated List
+    loop Live objects (+ listRV="99500")
+        K-->>W: Live object
+        Note over W: Missing -> ADDED(__synthetic=true)<br/>RV changed -> MODIFIED(__synthetic=true)<br/>RV unchanged -> skip
+    end
+    Note over W: Remaining UIDs in liveInIceberg -> DELETED(__synthetic=true, __rv=99500)
+
+    W->>S3: Stage diff + tombstone Parquet DataFile(s)
+    W->>IC: Single Atomic Commit: Append(diff files) + UpdateProperties(rv="99500")
+    IC-->>W: Commit OK
+
+    W->>K: Watch(resourceVersion="99500", allowWatchBookmarks=true)
+```
+
+---
+
+## 6. Go Service Internals
+
+### 6.1 Protobuf-First Wire Format & Direct-to-Arrow Encoding
+1. **Content Negotiation**: Sends `Accept: application/vnd.kubernetes.protobuf, application/json;q=0.9`. Core APIs stream Protobuf (`k8s\x00` + `runtime.Unknown`); CRDs fall back to JSON automatically.
+2. **Raw-Wire Buffering**: Buffers raw `[]byte` + `contentType` (~2–4x smaller in RAM than JSON), extracting only `ObjectMeta` (`uid`, `resourceVersion`) via `protowire` on ingress.
+3. **Flush-Time Arrow Encoding**:
+   * **Protobuf path**: Startup-cached `k8s.io/api` descriptor tree (supporting anonymous/inline embedded structs like `VolumeSource` and packed repeated numeric slices) walks `protowire` directly into `arrow/array.RecordBuilder`.
+   * **JSON fallback path**: Uses `json.NewDecoder` with `UseNumber()` (preserving 64-bit integer precision) directly into `arrow/array.RecordBuilder`.
+   * **Version-skew safeguard**: `FindMissingProtoFields` compares the cluster's OpenAPI v3 schema against the compiled protobuf descriptor; if a newer cluster adds unknown fields, that `(cluster, GVK)` stream automatically falls back to JSON so zero fields are dropped.
+
+### 6.2 Package Layout
+
+```text
+icekube/
+├── cmd/icekube/            # CLI entrypoint (stream server + `icekube compact` subcommand, /metrics, /healthz)
+├── internal/
+│   ├── config/             # YAML config, kubeconfig loader & Secret-safe fsnotify/poll/SIGHUP watcher
+│   ├── shard/              # SHA-256 Rendezvous Hashing (StatefulSet ordinal & Lease peer discovery)
+│   ├── k8s/                # Cluster probe (/version + Aggregated Discovery), WatchList/List/Watch client
+│   ├── schema/             # OpenAPI v3 fetcher & Iceberg schema translator
+│   ├── batch/              # Per-(cluster, GVK) micro-batch buffer & UID coalescer
+│   ├── encoder/            # Direct protowire -> Arrow & JSON -> Arrow encoders, version-skew detector
+│   ├── iceberg/            # Catalog store (REST/SQL), Append/RowDelta/Overwrite/Delete, Views, metadata tables
+│   ├── compactor/          # Conflict-free compaction, safe row pruning, self-contained daily archival
+│   ├── metrics/            # Prometheus metrics
+│   └── runner/             # Cluster reconciliation, stream lifecycle, error cooldowns, staleTTL enforcement
+├── config.example.yaml
+└── DESIGN.md
+```
+
+---
+
+## 7. Cluster Discovery, Sharding, & Lifecycle
+
+### 7.1 Kubeconfig Discovery & Dynamic Reload
+* Loads all clusters and auth (certs, tokens, OIDC, `exec` plugins) from a standard kubeconfig (`--kubeconfig` / `KUBECONFIG`), mapping each context name to `__cluster` (with pre-compiled `clusterInclude` / `clusterExclude` regex filters).
+* Watches the kubeconfig's **parent directory** via `fsnotify` (catching atomic `rename` and Kubernetes `..data` symlink swaps), backed by a 30s SHA-256 content poll and `SIGHUP`. Malformed files are rejected while retaining the last known-good config.
+* **Reconciliation**:
+  * **Added**: Starts cluster probe and resource workers.
+  * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
+  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`, `__rv = maxRV + 1`) tombstones in `append` mode or drops the partition in `upsert` mode.
+
+### 7.2 Sharding & Optimistic Fencing
+* Spreads clusters across worker pods via **SHA-256 Rendezvous Hashing** (moving only `~1/N` clusters on scale):
+  * **`shard.mode: statefulset`** (default): Deterministic shard ownership from pod ordinal and `shard.count` with zero coordination.
+  * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover).
+* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` (`owner`, `rv`) under OCC retry; if another pod advanced the cluster during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly.
+
+### 7.3 `staleTTL` & Backoff Hardening
+* Probe and stream retries use ±20% jittered exponential backoff (backing off to `2m–5m` on `401`/`403`/`timeout`, resetting to `1s` after healthy runs).
+* When `staleTTL` is configured (e.g., `24h`), persistent probe or stream failures check `icekube.checkpoint.<cluster>.UpdatedAt` statelessly and synthesize `DELETED` tombstones (or drop the upsert partition) once the cluster/resource exceeds `staleTTL`.
+
+---
+
+## 8. Table Maintenance & Daily Archival (`icekube compact`)
+
+`icekube` works out of the box with managed Iceberg maintenance (e.g., **Amazon S3 Tables**, Polaris, Lakekeeper) and also provides a built-in zero-JVM **`icekube compact`** subcommand for Kubernetes `CronJob`s:
+
+```bash
+icekube compact --config config.yaml \
+  --retention 168h \
+  --archive-suffix _archive \
+  --expire-snapshots 24h \
+  --retain-last 1
+```
+
+* **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows by `(__uid, __rv)` (or `(__cluster, __ts)` for metadata tables) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers.
+* **Safe historical row pruning (`--retention`)**: Prunes superseded rows and `DELETED` tombstones older than `now - retention` while **always preserving** the latest row of every live object (and the latest cluster probe per `__cluster` in `icekube_clusters`).
+* **Self-contained daily archival (`--archive-suffix`)**: Before pruning closed UTC days older than `--retention` from `append`-mode tables, writes each unarchived day `D` into `<namespace>.<table><suffix>` partitioned by `(day(__ts), identity(__cluster))`—starting with a `__synthetic = true` baseline snapshot of all objects alive at `D 00:00:00Z` followed by all events from day `D`. Previously archived days are never overwritten on re-runs.
+* **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints.
+
+---
+
+## 9. Observability
+
+Served on `metricsAddr` (default `:9090`) at `/metrics` and `/healthz`:
+* `icekube_watch_events_total{cluster, gvk, type}`
+* `icekube_resync_total{cluster, gvk, reason}` (`cold_start`, `410_gone`)
+* `icekube_batch_flush_duration_seconds{cluster, gvk}` & `icekube_batch_flush_rows_total{cluster, gvk}`
+* `icekube_iceberg_commit_errors_total{cluster, gvk, reason}` (`fenced`, `commit_error`)
+* `icekube_wire_format_fallback_total{cluster, gvk, reason}` (`proto_skew`, `crd_unregistered`, `configured_json`)
+* `icekube_kubeconfig_reloads_total{result}` (`ok`, `error`)
+* `icekube_active_clusters`

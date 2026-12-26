@@ -1,0 +1,49 @@
+kubeconfig: ~/.kube/config
+# Optional regex filters over kubeconfig context names:
+# clusterInclude:
+#   - "^prod-.*"
+# clusterExclude:
+#   - ".*-sandbox$"
+
+shard:
+  # "statefulset" (deterministic ordinal) or "lease" (Deployment HA via K8s Leases)
+  mode: statefulset
+  ordinal: 0
+  count: 1
+  # leaseNamespace: icekube
+
+flushInterval: 30s
+maxBatchBytes: 33554432 # 32 MiB
+bookmarkFlush: 10m
+probeTimeout: 10s
+listPageTimeout: 30s
+watchTimeout: 5m
+# Optional: synthetically delete a cluster/resource's objects if no successful
+# sync has occurred within this window (e.g., 24h). 0 disables.
+# staleTTL: 24h
+metricsAddr: ":9090"
+
+catalog:
+  name: icekube
+  namespace: k8s
+  properties:
+    type: rest
+    uri: http://localhost:8181
+    warehouse: s3://my-bucket/icekube
+
+resources:
+  - group: ""
+    version: v1
+    resource: pods
+    kind: Pod
+    # mode: append (default CDC log) or upsert (direct current-state table via Iceberg V2 Equality Deletes)
+    mode: append
+  - group: apps
+    version: v1
+    resource: deployments
+    kind: Deployment
+    mode: upsert
+  - group: apps
+    version: v1
+    resource: daemonsets
+    kind: DaemonSet
