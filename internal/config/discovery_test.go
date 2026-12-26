@@ -122,18 +122,33 @@ func TestOwnExecPluginRunsInProcess(t *testing.T) {
 
 func TestDiscoveryValidation(t *testing.T) {
 	for discovery, want := range map[string]string{
-		"eks: [{regions: [a]}, {regions: [b]}]":                                "",
-		"eks: [{regions: [a], accountRole: r, accounts: [012345678901]}]":      "",
-		"eks: [{regions: [a]}, {}]":                                            "eks[1]: regions",
-		"eks: [{regions: [a], externalID: x}]":                                 "roleARN",
-		"eks: [{regions: [a], accounts: ['012345678901']}]":                    "accountRole",
-		"eks: [{regions: [a], accountRole: r, accounts: [1.23456789012e+11]}]": "12 digits",
-		"eks: [{regions: [a], accountRole: 'arn:aws:iam::1:role/r'}]":          "not an ARN",
-		"gke: [{}]":                                 "projects or scopes",
-		"gke: [{scopes: [projects/a]}]":             "invalid scope",
-		"gke: [{projects: [a], endpoint: private}]": "invalid endpoint",
-		"aks: [{}, {tenantID: b}]":                  "",
-		"eks: {regions: [a]}":                       "cannot unmarshal",
+		"eks: [{regions: [a]}, {regions: [b]}]":                                                                                             "",
+		"eks: [{regions: [a], accountRole: r, accounts: [012345678901]}]":                                                                   "",
+		"eks: [{regions: [a]}, {}]":                                                                                                         "",
+		"eks: [{regionFilter: 'region.name != \"a\"'}]":                                                                                     "",
+		"eks: [{regions: [a]}, {regions: [a], regionFilter: 'true'}]":                                                                       "eks[1]: regions",
+		"eks: [{regions: [a], externalID: x}]":                                                                                              "roleARN",
+		"eks: [{regions: [a], accounts: ['012345678901']}]":                                                                                 "accountRole",
+		"eks: [{regions: [a], accountRole: r, accounts: [1.23456789012e+11]}]":                                                              "12 digits",
+		"eks: [{regions: [a], accountRole: 'arn:aws:iam::1:role/r'}]":                                                                       "not an ARN",
+		"gke: [{}, {accountFilter: 'true'}]":                                                                                                "",
+		"gke: [{projects: [a], accountFilter: 'true'}]":                                                                                     "mutually exclusive",
+		"eks: [{clusters: ['arn:aws:eks:us-east-1:012345678901:cluster/a']}]":                                                               "",
+		"eks: [{accountRole: r, roleARN: 'arn:aws:iam::012345678902:role/r', clusters: ['arn:aws:eks:a:012345678901:cluster/a']}]":          "",
+		"eks: [{roleARN: 'arn:aws:iam::012345678902:role/r', clusters: ['arn:aws:eks:us-east-1:012345678901:cluster/a']}]":                  "not in the account of roleARN",
+		"eks: [{clusters: [main]}]":                                                                                                         "must be an ARN",
+		"eks: [{regions: [a], clusters: ['arn:aws:eks:a:012345678901:cluster/a']}]":                                                         "cannot be combined",
+		"gke: [{clusters: [projects/a/locations/us/clusters/b]}, {projects: [a]}]":                                                          "",
+		"gke: [{clusters: [a/us/b]}]":                                                                                                       "invalid cluster",
+		"gke: [{clusters: [projects/a/locations/us/clusters/b], projects: [a]}]":                                                            "cannot be combined",
+		"aks: [{clusters: [/subscriptions/a/resourcegroups/b_(c)/providers/microsoft.containerservice/managedClusters/d]}]":                 "",
+		"aks: [{clusters: [/subscriptions/a/resourceGroups/b]}]":                                                                            "invalid cluster",
+		"aks: [{subscriptions: [a], clusters: [/subscriptions/a/resourceGroups/b/providers/Microsoft.ContainerService/managedClusters/d]}]": "cannot be combined",
+		"gke: [{scopes: [projects/a]}]":                                                                                                     "invalid scope",
+		"gke: [{projects: [a], endpoint: private}]":                                                                                         "invalid endpoint",
+		"aks: [{}, {tenantID: b}]":                                                                                                          "",
+		"aks: [{clientID: b}]":                                                                                                              "tenantID",
+		"eks: {regions: [a]}":                                                                                                               "cannot unmarshal",
 	} {
 		_, err := Load(tempFile(t, "resources: [{version: v1, resource: pods}]\ndiscovery: {"+discovery+"}\n"))
 		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
@@ -193,5 +208,23 @@ func TestClusterMetadata(t *testing.T) {
 	}
 	if moved.Fingerprint == first["a"].Fingerprint {
 		t.Error("another region does not restart the cluster")
+	}
+}
+
+func TestNoKubeconfigMeansInCluster(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	const resources = "resources: [{version: v1, resource: pods}]\n"
+	cfg, err := Load(tempFile(t, resources))
+	if err != nil || cfg.Kubeconfig != "" || cfg.ClusterName != DefaultClusterName {
+		t.Fatalf("cfg=%+v err=%v", cfg, err)
+	}
+	if _, err := InCluster(cfg.ClusterName); err == nil || !strings.Contains(err.Error(), "no kubeconfig") {
+		t.Fatalf("outside of a cluster: %v", err)
+	}
+	t.Setenv("KUBECONFIG", "/some/config")
+	if cfg, err := Load(tempFile(t, resources)); err != nil || cfg.Kubeconfig != "/some/config" {
+		t.Fatalf("KUBECONFIG ignored: %+v %v", cfg, err)
 	}
 }

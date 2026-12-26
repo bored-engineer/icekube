@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/bored-engineer/icekube/internal/filter"
 )
 
 // DiscoveryConfig configures "icekube discover", which writes a kubeconfig with the
@@ -16,6 +19,9 @@ type DiscoveryConfig struct {
 	Namespace string `yaml:"namespace"`
 	Key       string `yaml:"key"`
 
+	// Timeout ends the search. What has not been searched by then counts as failed.
+	Timeout time.Duration `yaml:"timeout"`
+
 	EKS []EKSSource `yaml:"eks"`
 	GKE []GKESource `yaml:"gke"`
 	AKS []AKSSource `yaml:"aks"`
@@ -24,27 +30,37 @@ type DiscoveryConfig struct {
 // EKSSource finds the EKS clusters of one AWS account or organization.
 type EKSSource struct {
 	// RoleARN is assumed first, with ExternalID if set. Empty uses the pod's identity.
-	RoleARN    string   `yaml:"roleARN"`
-	ExternalID string   `yaml:"externalID"`
-	Regions    []string `yaml:"regions"`
-	// AccountRole is the name of a role to assume in each of Accounts or, if there are
-	// none, in each active account of the organization except ExcludeAccounts. Without
+	RoleARN    string `yaml:"roleARN"`
+	ExternalID string `yaml:"externalID"`
+	// Clusters are ARNs. They are read directly, instead of searching accounts and regions.
+	Clusters []string `yaml:"clusters"`
+	// Regions defaults to those that are enabled in each account and RegionFilter selects.
+	Regions      []string        `yaml:"regions"`
+	RegionFilter *filter.Regions `yaml:"regionFilter"`
+	// AccountRole is the name of a role to assume in the accounts of Clusters, in each of
+	// Accounts or, if there are none, in each active account of the organization that AccountFilter selects. Without
 	// it, only the account of the identity itself is searched.
-	AccountRole     string   `yaml:"accountRole"`
-	Accounts        []string `yaml:"accounts"`
-	ExcludeAccounts []string `yaml:"excludeAccounts"`
-	// AllowEmpty accepts finding no clusters, which is otherwise an error.
+	AccountRole   string           `yaml:"accountRole"`
+	Accounts      []string         `yaml:"accounts"`
+	AccountFilter *filter.Accounts `yaml:"accountFilter"`
+	// AllowEmpty accepts finding no clusters, which otherwise counts as a failure.
 	AllowEmpty bool `yaml:"allowEmpty"`
 }
 
-// GKESource finds the GKE clusters of projects, folders and organizations.
+// GKESource finds the GKE clusters of projects, folders and organizations. Without
+// Clusters, Projects and Scopes, it searches all projects that the identity can see.
 type GKESource struct {
 	// ImpersonateServiceAccount is used instead of the pod's own identity.
-	ImpersonateServiceAccount string   `yaml:"impersonateServiceAccount"`
-	Projects                  []string `yaml:"projects"`
+	ImpersonateServiceAccount string `yaml:"impersonateServiceAccount"`
+	// Clusters are "projects/ID/locations/LOCATION/clusters/NAME". They are read directly,
+	// instead of searching Projects and Scopes.
+	Clusters []string `yaml:"clusters"`
+	Projects []string `yaml:"projects"`
 	// Scopes are "organizations/NUMBER" or "folders/NUMBER", searched through the Cloud
 	// Asset API.
 	Scopes []string `yaml:"scopes"`
+	// AccountFilter selects from the projects that are not listed in Projects.
+	AccountFilter *filter.Accounts `yaml:"accountFilter"`
 	// Endpoint is "ip" (default) or "dns".
 	Endpoint   string `yaml:"endpoint"`
 	AllowEmpty bool   `yaml:"allowEmpty"`
@@ -54,27 +70,52 @@ type GKESource struct {
 type AKSSource struct {
 	// TenantID defaults to the tenant of the pod's identity.
 	TenantID string `yaml:"tenantID"`
-	// Subscriptions defaults to all that the identity can see.
-	Subscriptions []string `yaml:"subscriptions"`
-	AllowEmpty    bool     `yaml:"allowEmpty"`
+	// ClientID is an application that trusts the tokens of the pod's ServiceAccount, to use
+	// instead of the pod's own identity. It needs TenantID.
+	ClientID string `yaml:"clientID"`
+	// Clusters are resource IDs. They are read directly, instead of searching subscriptions.
+	Clusters []string `yaml:"clusters"`
+	// Subscriptions defaults to all that the identity can see and AccountFilter selects.
+	Subscriptions []string         `yaml:"subscriptions"`
+	AccountFilter *filter.Accounts `yaml:"accountFilter"`
+	AllowEmpty    bool             `yaml:"allowEmpty"`
 }
 
 var (
 	awsAccountID = regexp.MustCompile(`^[0-9]{12}$`)
 	gkeScope     = regexp.MustCompile(`^(organizations|folders)/[0-9]+$`)
+
+	eksCluster = regexp.MustCompile(`^arn:aws[a-z-]*:eks:[a-z0-9-]+:([0-9]{12}):cluster/[0-9A-Za-z_-]+$`)
+	gkeCluster = regexp.MustCompile(`^projects/[a-z][a-z0-9.:-]*/locations/[a-z0-9-]+/clusters/[a-z0-9-]+$`)
+	aksCluster = regexp.MustCompile(`(?i)^/subscriptions/[0-9a-z-]+/resourceGroups/[\w.()-]+/providers/Microsoft\.ContainerService/managedClusters/[\w-]+$`)
 )
 
 func (d *DiscoveryConfig) applyDefaults() error {
 	if d.ConfigMap == "" {
 		d.ConfigMap = "icekube-clusters"
 	}
+	if d.Timeout <= 0 {
+		d.Timeout = DefaultDiscoveryTimeout
+	}
 	if d.Key == "" {
 		d.Key = "kubeconfig"
 	}
 	for i, s := range d.EKS {
 		fail := func(msg string) error { return fmt.Errorf("discovery.eks[%d]: %s", i, msg) }
-		if len(s.Regions) == 0 {
-			return fail("regions are required")
+		if len(s.Clusters) > 0 && (len(s.Accounts)+len(s.Regions) > 0 || s.AccountFilter != nil || s.RegionFilter != nil) {
+			return fail("clusters cannot be combined with accounts, regions and their filters; use another entry for those")
+		}
+		for _, id := range s.Clusters {
+			m := eksCluster.FindStringSubmatch(id)
+			if m == nil {
+				return fail(fmt.Sprintf("invalid cluster %q: must be an ARN like arn:aws:eks:REGION:ACCOUNT:cluster/NAME", id))
+			}
+			if s.AccountRole == "" && s.RoleARN != "" && !strings.Contains(s.RoleARN, "::"+m[1]+":") {
+				return fail(fmt.Sprintf("cluster %q is not in the account of roleARN; set accountRole to a role in its account", id))
+			}
+		}
+		if len(s.Regions) > 0 && s.RegionFilter != nil {
+			return fail("regions and regionFilter are mutually exclusive")
 		}
 		if s.ExternalID != "" && s.RoleARN == "" {
 			return fail("externalID needs roleARN")
@@ -82,22 +123,47 @@ func (d *DiscoveryConfig) applyDefaults() error {
 		if strings.Contains(s.AccountRole, ":") {
 			return fail("accountRole must be the name of a role, not an ARN")
 		}
-		if s.AccountRole == "" && len(s.Accounts)+len(s.ExcludeAccounts) > 0 {
-			return fail("accounts and excludeAccounts need accountRole")
+		if s.AccountRole == "" && (len(s.Accounts) > 0 || s.AccountFilter != nil) {
+			return fail("accounts and accountFilter need accountRole")
 		}
-		if len(s.Accounts) > 0 && len(s.ExcludeAccounts) > 0 {
-			return fail("accounts and excludeAccounts are mutually exclusive")
+		if len(s.Accounts) > 0 && s.AccountFilter != nil {
+			return fail("accounts and accountFilter are mutually exclusive")
 		}
-		for _, account := range append(append([]string(nil), s.Accounts...), s.ExcludeAccounts...) {
+		for _, account := range s.Accounts {
 			if !awsAccountID.MatchString(account) {
 				return fail(fmt.Sprintf("invalid account %q: must be a quoted string of 12 digits", account))
 			}
 		}
 	}
+	for i, s := range d.AKS {
+		if len(s.Clusters) > 0 && (len(s.Subscriptions) > 0 || s.AccountFilter != nil) {
+			return fmt.Errorf("discovery.aks[%d]: clusters cannot be combined with subscriptions and accountFilter; use another entry for those", i)
+		}
+		for _, id := range s.Clusters {
+			if !aksCluster.MatchString(id) {
+				return fmt.Errorf("discovery.aks[%d]: invalid cluster %q: must be a resource ID like "+
+					"/subscriptions/ID/resourceGroups/GROUP/providers/Microsoft.ContainerService/managedClusters/NAME", i, id)
+			}
+		}
+		if len(s.Subscriptions) > 0 && s.AccountFilter != nil {
+			return fmt.Errorf("discovery.aks[%d]: subscriptions and accountFilter are mutually exclusive", i)
+		}
+		if s.ClientID != "" && s.TenantID == "" {
+			return fmt.Errorf("discovery.aks[%d]: clientID needs tenantID", i)
+		}
+	}
 	for i := range d.GKE {
 		s := &d.GKE[i]
-		if len(s.Projects)+len(s.Scopes) == 0 {
-			return fmt.Errorf("discovery.gke[%d]: projects or scopes are required", i)
+		if len(s.Clusters) > 0 && (len(s.Projects)+len(s.Scopes) > 0 || s.AccountFilter != nil) {
+			return fmt.Errorf("discovery.gke[%d]: clusters cannot be combined with projects, scopes and accountFilter; use another entry for those", i)
+		}
+		for _, id := range s.Clusters {
+			if !gkeCluster.MatchString(id) {
+				return fmt.Errorf("discovery.gke[%d]: invalid cluster %q: must be projects/ID/locations/LOCATION/clusters/NAME", i, id)
+			}
+		}
+		if s.AccountFilter != nil && len(s.Projects) > 0 && len(s.Scopes) == 0 {
+			return fmt.Errorf("discovery.gke[%d]: projects and accountFilter are mutually exclusive without scopes", i)
 		}
 		for _, scope := range s.Scopes {
 			if !gkeScope.MatchString(scope) {

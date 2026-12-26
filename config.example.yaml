@@ -1,9 +1,8 @@
+# Defaults to KUBECONFIG. Without either, only the cluster that icekube runs in is
+# streamed, with "clusterName" (default: in-cluster) as __cluster.
 kubeconfig: ~/.kube/config
-# Optional regex filters over kubeconfig context names:
-# clusterInclude:
-#   - "^prod-.*"
-# clusterExclude:
-#   - ".*-sandbox$"
+# Optional CEL expression that selects clusters of the kubeconfig and of discovery:
+# clusterFilter: cluster.tags["env"] == "prod" && !cluster.context.endsWith("-sandbox")
 
 shard:
   # "statefulset" (deterministic ordinal) or "lease" (Deployment HA via K8s Leases)
@@ -35,12 +34,25 @@ metricsAddr: ":9090"
 #   eks:
 #     - roleARN: arn:aws:iam::111111111111:role/icekube
 #       accountRole: icekube # assumed in every account of the organization
-#       excludeAccounts: ["111111111111"]
-#       regions: [us-east-1]
+#       accountFilter: account.tags["env"] == "prod" # default: all active accounts
+#       regionFilter: region.name.startsWith("us-") # default: all enabled regions
+#     - clusters: ["arn:aws:eks:us-east-1:222222222222:cluster/prod"] # only these
 #   gke:
 #     - scopes: [organizations/123456789]
 #   aks:
 #     - tenantID: 00000000-0000-0000-0000-000000000001
+
+# Who to become in each cloud with the tokens that Kubernetes issues for the pod. Not used
+# for clouds that give the pod an identity themselves, e.g. with EKS Pod Identity.
+# cloudAuth:
+#   tokenDir: /var/run/secrets/icekube/tokens # with files "aws" and "azure"
+#   aws:
+#     roleARN: arn:aws:iam::111111111111:role/icekube
+#   gcp:
+#     credentialsFile: /path/from/gcloud-iam-workload-identity-pools-create-cred-config.json
+#   azure:
+#     clientID: 00000000-0000-0000-0000-000000000001
+#     tenantID: 00000000-0000-0000-0000-000000000002
 
 catalog:
   name: icekube

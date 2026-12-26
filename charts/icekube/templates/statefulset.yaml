@@ -82,9 +82,14 @@ spec:
               mountPath: /etc/icekube/config.yaml
               subPath: config.yaml
               readOnly: true
+            {{- if not (include "icekube.inCluster" .) }}
             - name: kubeconfig
               mountPath: /etc/icekube/kubeconfig
               readOnly: true
+            {{- end }}
+            {{- if .Values.cloudAuth.enabled }}
+            {{- include "icekube.cloudAuthVolumeMount" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -92,6 +97,10 @@ spec:
         - name: config
           configMap:
             name: {{ include "icekube.fullname" . }}
+        {{- if .Values.cloudAuth.enabled }}
+        {{- include "icekube.cloudAuthVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if not (include "icekube.inCluster" .) }}
         - name: kubeconfig
           {{- with include "icekube.kubeconfigConfigMap" . }}
           configMap:
@@ -100,6 +109,7 @@ spec:
           secret:
             secretName: {{ .Values.kubeconfig.existingSecret }}
           {{- end }}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

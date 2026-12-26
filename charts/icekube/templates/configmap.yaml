@@ -5,15 +5,32 @@ metadata:
   labels:
     {{- include "icekube.labels" . | nindent 4 }}
 data:
+  {{- with .Values.cloudAuth.gcp }}
+  {{- if and $.Values.cloudAuth.enabled .workloadIdentityProvider }}
+  gcp-credentials.json: |
+    {
+      "type": "external_account",
+      "audience": "//iam.googleapis.com/{{ .workloadIdentityProvider }}",
+      "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+      "token_url": "https://sts.googleapis.com/v1/token",
+      {{- with .serviceAccount }}
+      "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{{ . }}:generateAccessToken",
+      {{- end }}
+      "credential_source": {"file": "/var/run/secrets/icekube/tokens/gcp"}
+    }
+  {{- end }}
+  {{- end }}
   config.yaml: |
+    {{- if include "icekube.inCluster" . }}
+    clusterName: {{ .Values.config.clusterName | quote }}
+    {{- else }}
     kubeconfig: /etc/icekube/kubeconfig/{{ .Values.kubeconfig.key }}
-    {{- if .Values.config.clusterInclude }}
-    clusterInclude:
-      {{- toYaml .Values.config.clusterInclude | nindent 6 }}
     {{- end }}
-    {{- if .Values.config.clusterExclude }}
-    clusterExclude:
-      {{- toYaml .Values.config.clusterExclude | nindent 6 }}
+    {{- with include "icekube.cloudAuthConfig" . }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    {{- with .Values.config.clusterFilter }}
+    clusterFilter: {{ . | quote }}
     {{- end }}
     shard:
       mode: {{ .Values.shard.mode }}

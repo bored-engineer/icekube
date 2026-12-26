@@ -48,17 +48,15 @@ docker run --rm \
 # Authenticate to GHCR if pulling from a private registry
 helm registry login ghcr.io
 
-# Create a Secret containing your multi-cluster kubeconfig
-kubectl create secret generic icekube-kubeconfig \
-  --from-file=kubeconfig=/path/to/kubeconfig
-
-# Install the chart
+# Install the chart, which streams the cluster it is installed in
 helm install icekube oci://ghcr.io/bored-engineer/charts/icekube \
   --version 0.1.0 \
   -f values.yaml
 ```
 
-The kubeconfig can also come from a ConfigMap (`kubeconfig.existingConfigMap`) or be generated from your cloud accounts (`discovery.enabled`), see [Cluster Discovery](#cluster-discovery).
+To stream other clusters, set `kubeconfig.existingSecret` or `kubeconfig.existingConfigMap` to one with a kubeconfig, or generate it from your cloud accounts with `discovery.enabled`, see [Cluster Discovery](#cluster-discovery) and [Authentication](#authentication). The cluster of the installation is then only included if the kubeconfig has it.
+
+If several installations without a kubeconfig share tables, give each its own `config.clusterName`.
 
 See [charts/icekube/values.yaml](charts/icekube/values.yaml) for all Helm options, including `shard.mode` (`statefulset` or `lease`), `envFrom` for S3/catalog credentials, and the optional `compactor` CronJob.
 
@@ -69,11 +67,8 @@ See [charts/icekube/values.yaml](charts/icekube/values.yaml) for all Helm option
 See [config.example.yaml](config.example.yaml) for a full template:
 
 ```yaml
-kubeconfig: /etc/icekube/kubeconfig
-clusterInclude:
-  - "^prod-.*"
-clusterExclude:
-  - ".*-sandbox$"
+kubeconfig: /etc/icekube/kubeconfig # default: KUBECONFIG, or else only the cluster icekube runs in
+clusterFilter: cluster.tags["env"] == "prod" # default: all clusters
 
 shard:
   mode: statefulset # "statefulset" or "lease"
@@ -136,6 +131,37 @@ A configured context with a missing credential file remains protected from orpha
 
 The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
 
+## Selecting Clusters
+
+Filters are [CEL](https://cel.dev) expressions. `clusterFilter` selects clusters, both of the kubeconfig and of [discovery](#cluster-discovery). `accountFilter` and `regionFilter` (AWS only) belong to a discovery source and select which accounts and regions to search, which saves requests and avoids errors where the necessary permissions are missing.
+
+```yaml
+clusterFilter: cluster.tags["env"] in ["prod", "staging"] && !cluster.context.matches("sandbox")
+```
+
+| Variable | Value |
+|---|---|
+| `cluster.context`, `cluster.server` | Context name (`__cluster`) and API server address |
+| `cluster.name` | Name in the cloud, or of the cluster entry in the kubeconfig |
+| `cluster.provider` | `eks`, `gke` or `aks` |
+| `cluster.id`, `cluster.account`, `cluster.location` | ARN or resource ID; account, project or subscription; region or zone |
+| `cluster.resourceGroup` | AKS only |
+| `cluster.createdAt` | Timestamp, e.g. `cluster.createdAt > timestamp("2025-01-01T00:00:00Z")`; 1970 if unknown |
+| `cluster.tags` | Tags or labels of the cluster |
+| `account.provider`, `account.id`, `account.name` | As above; `account.id` is the project ID or subscription ID |
+| `account.email` | AWS only |
+| `account.paths` | AWS: paths of organizational units, e.g. `account.paths.exists(p, p.contains("/ou-abcd-12345678/"))`. Google Cloud: `folders/NUMBER` and `organizations/NUMBER` above the project |
+| `account.tags` | Tags of the AWS account or Azure subscription, or labels of the project |
+| `region.name` | e.g. `us-east-1` |
+
+Tags of AWS accounts, and names and labels of Google Cloud projects found through `scopes`, take a request per account. Without `scopes`, `account.paths` takes one per folder that has projects. icekube only makes those if `accountFilter` uses them.
+
+- To select from a list, use `in`, e.g. `cluster.context in ["prod-a", "prod-b"]` or `!(account.id in ["111111111111"])`.
+- A missing tag is an empty string, so `cluster.tags["env"] != "prod"` also selects clusters without that tag. Use `"env" in cluster.tags` to tell the difference.
+- Everything except `context`, `name` and `server` comes from the metadata that discovery adds, and is empty for clusters of other kubeconfigs.
+- Misspelled variables and wrong types are errors at startup. If an expression fails for a single cluster, such as `int()` of a tag that is not a number, the cluster stays as it was and the error is logged.
+- **A cluster that is no longer selected counts as removed**, for example after its tag changed: its objects are marked as deleted after `removalGrace`.
+
 ## Cluster Discovery
 
 `icekube discover` finds EKS, GKE and AKS clusters and writes a kubeconfig for them to a ConfigMap. The chart runs it as a CronJob with `discovery.enabled`. Each provider has a list of sources, with one entry per organization, account or tenant, and each entry can use its own identity:
@@ -147,8 +173,8 @@ discovery:
     # All accounts of an organization: roleARN lists the accounts, accountRole is assumed in each.
     - roleARN: arn:aws:iam::111111111111:role/icekube
       accountRole: icekube
-      excludeAccounts: ["111111111111"]
-      regions: [us-east-1, eu-west-1]
+      accountFilter: account.tags["env"] == "prod" && account.id != "111111111111"
+      regionFilter: region.name.startsWith("us-") || region.name.startsWith("eu-")
     # A single account of another organization.
     - roleARN: arn:aws:iam::222222222222:role/icekube
       externalID: example
@@ -157,22 +183,51 @@ discovery:
     - scopes: [organizations/123456789]
     - projects: [other-org-project]
       impersonateServiceAccount: icekube@other-org-project.iam.gserviceaccount.com
+    - accountFilter: account.tags["env"] == "prod" # of all visible projects
   aks:
     - tenantID: 00000000-0000-0000-0000-000000000001
     - tenantID: 00000000-0000-0000-0000-000000000002
       subscriptions: [00000000-0000-0000-0000-000000000003]
 ```
 
+Each entry can either list exactly what to use, or find it and optionally filter it:
+
+| Provider | Listed | Found, if there is no list | Filter |
+|---|---|---|---|
+| `eks` | `accounts` (IDs, with `accountRole`) | With `accountRole`, all active accounts of the organization, or else only the account of the identity | `accountFilter` |
+| | `regions` | All regions enabled in the account | `regionFilter` |
+| `gke` | `projects` (IDs) | Projects with clusters in `scopes`, or without those all projects that the identity can see | `accountFilter` |
+| `aks` | `subscriptions` (IDs) | All subscriptions that the identity can see | `accountFilter` |
+| all | `clusters` (ARNs or resource IDs) | All clusters in the above | [`clusterFilter`](#selecting-clusters), for all entries |
+
+Clusters listed by ID are read directly, without permission to list anything:
+
+```yaml
+discovery:
+  eks:
+    - accountRole: icekube # optional, assumed in the account of each cluster
+      clusters: ["arn:aws:eks:us-east-1:222222222222:cluster/prod"]
+  gke:
+    - clusters: [projects/my-project/locations/us-central1/clusters/prod]
+  aks:
+    - clusters: [/subscriptions/ID/resourceGroups/GROUP/providers/Microsoft.ContainerService/managedClusters/prod]
+```
+
+Such an entry cannot also search accounts or regions, but other entries of the same provider can.
+
 | Provider | Context name (`__cluster`) | Permissions of the identity |
 |---|---|---|
-| `eks` | `aws/<account>/<region>/<name>` | `eks:ListClusters` and `eks:DescribeCluster`; with `accountRole`, `sts:AssumeRole` on those roles and, without `accounts`, `organizations:ListAccounts` |
-| `gke` | `gcp/<project>/<location>/<name>` | `container.clusters.list`; for `scopes`, `cloudasset.assets.searchAllResources` and the Cloud Asset API enabled |
+| `eks` | `aws/<account>/<region>/<name>` | `eks:DescribeCluster`; without `clusters`, `eks:ListClusters`; without `regions` either, `account:ListRegions`; with `accountRole`, `sts:AssumeRole` on those roles and, without `accounts` and `clusters`, `organizations:ListAccounts`, plus `organizations:ListTagsForResource` if `accountFilter` uses tags |
+| `gke` | `gcp/<project>/<location>/<name>` | `container.clusters.list`, or `container.clusters.get` for listed `clusters`; for `scopes`, `cloudasset.assets.searchAllResources` and the Cloud Asset API enabled, plus `resourcemanager.projects.get` and the Cloud Resource Manager API if `accountFilter` uses names or tags. Without a list or `scopes`, only `resourcemanager.projects.get` and the Cloud Resource Manager API |
 | `aks` | `azure/<subscription>/<resource group>/<name>` | Read access to the clusters and the "Azure Kubernetes Service Cluster User" role |
 
-- icekube logs in to each cluster with the identity that found it, which also needs permission to `list` and `watch` the configured resources there.
-- **If any request of any source fails, nothing is written** and the job fails, so that an outage or a lost permission does not look like removed clusters. A source without any clusters is an error too, unless it sets `allowEmpty: true`. Azure hides subscriptions that an identity may not read instead of failing, so list `subscriptions` to notice when access to one is lost.
+- **AWS regions:** without `regions`, icekube searches all regions that are enabled in each account and that `regionFilter` selects. Exclude regions that a service control policy blocks or that have no EKS, as they would count as failed. Roles are assumed in the region of the pod (`AWS_REGION`, or else `us-east-1`); in AWS GovCloud or China, set `AWS_REGION` or list `regions`.
+- icekube logs in to each cluster with the identity that found it (see [Authentication](#authentication)), which also needs permission to `list` and `watch` the configured resources there.
+- **Failures stay local.** Temporary errors are retried. If an account, region, project, subscription or single cluster still cannot be read, everything else is updated, and the clusters known from before are kept for the part that failed. A cluster is only dropped if a successful search no longer finds it. The job is then marked as failed and logs each `search failed` with its `scope`, so that you can alert on failed jobs. Exclude accounts that are not supposed to work with `accountFilter`.
+- **Google Cloud without the Cloud Asset API:** an entry without `scopes`, `projects` and `clusters` asks the Cloud Resource Manager API for all projects that the identity can see, and lists the clusters of each. Projects where the GKE API is disabled count as having none. This takes a request per project instead of one per 500 clusters, so with thousands of projects, narrow it down with `accountFilter`, e.g. `"folders/123456789" in account.paths && !account.id.startsWith("sys-")` (the latter are Apps Script projects). The identity needs `container.clusters.list` in every selected project that uses GKE.
+- A source without any clusters also counts as failed, unless it sets `allowEmpty: true`. Azure and the project search of Google Cloud hide what an identity may not read instead of failing, so list `subscriptions` or `projects` to keep the clusters of one when access to it is lost.
 - A cluster that is missing from the kubeconfig for longer than `removalGrace` counts as removed, and all of its objects are marked as deleted. Until then it is streamed as before. If icekube restarts in the meantime, the cluster is no longer streamed, and is only cleaned up once `staleTTL` has passed (never if that is `0s`).
-- `clusterInclude` and `clusterExclude` also apply to discovery. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters, or fewer if they have many tags.
+- [Filters](#selecting-clusters) select which accounts are searched and which clusters are written. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters, or fewer if they have many tags.
 - AKS clusters without Microsoft Entra ID authentication are skipped with a warning.
 
 Each cluster in the kubeconfig carries metadata from the cloud API as the extension `client.authentication.k8s.io/exec`:
@@ -209,11 +264,59 @@ To see what it finds, run `icekube discover -config config.yaml -output -`, with
 
 ### Using your own job
 
-Any other job can write the kubeconfig instead, to the Secret or ConfigMap set in `kubeconfig`. Changes are picked up within about a minute, without a restart, and only affect the clusters whose entries changed. Such a job should write nothing if any request fails, use stable and unique context names, and not write short-lived tokens, since every change restarts the streams of that cluster. Restrict write access to it: a kubeconfig can make icekube run commands with its own cloud permissions.
+Any other job can write the kubeconfig instead, to the Secret or ConfigMap set in `kubeconfig`. Changes are picked up within about a minute, without a restart, and only affect the clusters whose entries changed. Such a job should keep the previous entries of whatever it could not read, use stable and unique context names, and not write short-lived tokens, since every change restarts the streams of that cluster. Restrict write access to it: a kubeconfig can make icekube run commands with its own cloud permissions.
 
-### Authentication
+---
 
-The image does not contain the exec plugins of the cloud providers. Kubeconfigs can use `icekube token` instead, which authenticates as the identity of the pod (e.g. through IRSA or workload identity, set up with `serviceAccount.annotations` and `podLabels`):
+## Authentication
+
+Without a kubeconfig, icekube streams only the cluster it runs in, with the ServiceAccount of its pod. Every other cluster needs a login in its kubeconfig. `icekube token` provides that for EKS, GKE and AKS, and `icekube discover` uses it.
+
+### Cloud credentials
+
+For each cloud, icekube uses the first of these that exists. The choice is logged at startup, and also applies to the Iceberg catalog and storage:
+
+| | AWS | Google Cloud | Azure |
+|---|---|---|---|
+| 1. What the cloud set up for the pod | EKS Pod Identity, IRSA, `AWS_*` variables | GKE Workload Identity, `GOOGLE_APPLICATION_CREDENTIALS` | AKS Workload Identity, client secret or certificate in `AZURE_*` variables |
+| 2. Token issued by Kubernetes | `AssumeRoleWithWebIdentity` | Workload Identity Federation | Federated credential |
+| 3. SDK default | Role of the node | Service account of the node | Managed identity of the node |
+
+Static AWS keys for the storage of the catalog, such as `AWS_ACCESS_KEY_ID` in `envFrom`, count as the first and are then used for EKS too. Set them as catalog properties instead if EKS needs another identity.
+
+The chart mounts tokens for the ServiceAccount, each valid for one cloud only, and `cloudAuth` says who to become with them:
+
+```yaml
+cloudAuth:
+  aws:
+    roleARN: arn:aws:iam::111111111111:role/icekube # optional, see below
+  gcp:
+    workloadIdentityProvider: projects/123456789/locations/global/workloadIdentityPools/icekube/providers/cluster
+    serviceAccount: icekube@example.iam.gserviceaccount.com # optional
+  azure:
+    clientID: 00000000-0000-0000-0000-000000000001
+    tenantID: 00000000-0000-0000-0000-000000000002
+```
+
+Each cloud has to trust the OIDC issuer of the cluster that icekube runs in (`kubectl get --raw /.well-known/openid-configuration`), which it must be able to reach, or whose keys you upload where the cloud supports that:
+
+| | Trust to set up | Subject | Audience |
+|---|---|---|---|
+| AWS | IAM OIDC provider, and a role that allows `sts:AssumeRoleWithWebIdentity` | `system:serviceaccount:<namespace>:<name>` | `sts.amazonaws.com` |
+| Google Cloud | Workload identity pool with an OIDC provider | `system:serviceaccount:<namespace>:<name>` | The default of the provider |
+| Azure | Federated credential on an application or user-assigned identity | `system:serviceaccount:<namespace>:<name>` | `api://AzureADTokenExchange` |
+
+Always restrict the subject. Otherwise, every ServiceAccount of the cluster can use the role.
+
+For several organizations:
+
+- **AWS**: without `cloudAuth.aws.roleARN`, the `roleARN` of each source is assumed directly with the token, so each organization trusts the OIDC issuer. With it, or with a native identity, that role assumes the others, so each organization trusts the role. `externalID` only works with the latter.
+- **Google Cloud**: grant each organization's roles to the same identity, or use `impersonateServiceAccount`.
+- **Azure**: use one multi-tenant application, or set `clientID` for each source.
+
+### Logins in a kubeconfig
+
+The image does not contain the exec plugins of the cloud providers. Use `icekube token` instead:
 
 ```yaml
 users:
@@ -225,14 +328,14 @@ users:
         command: icekube
         args: [token, eks, --cluster, my-cluster, --region, us-east-1] # optional: --role-arn (repeatable), --external-id
         # args: [token, gke] # optional: --impersonate-service-account
-        # args: [token, aks] # optional: --tenant-id, --server-id
+        # args: [token, aks] # optional: --tenant-id, --client-id, --server-id
 ```
 
 With `provideClusterInfo: true`, `--cluster`, `--region` and `--server-id` default to the metadata in the extension described above, so clusters with the same identity can share a user.
 
 icekube recognizes this command and gets the token itself instead of starting a process, unless `env` is set. The same kubeconfig works with `kubectl` if `icekube` is installed. The identity needs permission to `list` and `watch` the configured resources in each cluster.
 
-To reach clusters of another cloud, add a projected service account token with `extraVolumes` and `extraVolumeMounts`, and point that cloud's SDK to it with `env`. Other exec plugins can be copied into a shared volume by `initContainers`.
+Other exec plugins can be copied into a shared volume by `initContainers`.
 
 ---
 

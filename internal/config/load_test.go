@@ -1,8 +1,10 @@
 package config
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -67,5 +69,51 @@ contexts: [{name: c, context: {cluster: c, user: u}}]
 	}
 	if _, err := rest.HTTPClientFor(clusters["c"].RestConfig); err != nil {
 		t.Fatalf("HTTPClientFor: %v", err)
+	}
+}
+
+// The same filter has to work for discovered clusters and other kubeconfigs.
+func TestClusterFilter(t *testing.T) {
+	kubeconfig := tempFile(t, `
+apiVersion: v1
+kind: Config
+clusters:
+  - {name: a, cluster: {server: "https://a", extensions: [{name: client.authentication.k8s.io/exec, extension: {provider: eks, name: main, tags: {env: prod}}}]}}
+  - {name: b, cluster: {server: "https://b"}}
+  - {name: c, cluster: {server: "https://c", extensions: [{name: client.authentication.k8s.io/exec, extension: {audience: other plugin}}]}}
+users: [{name: u, user: {token: t}}]
+contexts:
+  - {name: ctx-a, context: {cluster: a, user: u}}
+  - {name: ctx-b, context: {cluster: b, user: u}}
+  - {name: ctx-c, context: {cluster: c, user: u}}
+`)
+	for filter, want := range map[string]struct{ clusters, invalid string }{
+		`true`:                                                {"ctx-a ctx-b ctx-c", ""},
+		`cluster.tags["env"] == "prod"`:                       {"ctx-a", ""},
+		`cluster.name in ["main", "b"]`:                       {"ctx-a ctx-b", ""},
+		`cluster.context != "ctx-b"`:                          {"ctx-a ctx-c", ""},
+		`cluster.server == "https://c"`:                       {"ctx-c", ""},
+		`cluster.name == "b" || int(cluster.tags["env"]) > 0`: {"ctx-b", "ctx-a ctx-c"},
+	} {
+		cfg, err := Load(tempFile(t, "resources: [{version: v1, resource: pods}]\nclusterFilter: '"+filter+"'"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		clusters, invalid, err := LoadClustersFromKubeconfig(kubeconfig, cfg.MatchCluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(slices.Sorted(maps.Keys(clusters)), " "); got != want.clusters {
+			t.Errorf("%s: %q, want %q", filter, got, want.clusters)
+		}
+		// Clusters are kept while they are invalid, rather than removed.
+		if got := strings.Join(slices.Sorted(maps.Keys(invalid)), " "); got != want.invalid {
+			t.Errorf("%s: invalid %q, want %q", filter, got, want.invalid)
+		}
+	}
+	for _, bad := range []string{"clusterFilter: 'cluster.typo == \"\"'", "clusterInclude: [a]"} {
+		if _, err := Load(tempFile(t, "resources: [{version: v1, resource: pods}]\n"+bad)); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
 	}
 }

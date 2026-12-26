@@ -1,6 +1,7 @@
 // Package discover finds the managed Kubernetes clusters of cloud accounts and writes a
-// kubeconfig for them. Any failed request fails the whole run, since clusters that are
-// missing from the result count as removed.
+// kubeconfig for them. Failures only affect the part of a cloud where they happen: its
+// clusters are taken over from the previous kubeconfig, since those that are missing from
+// the result count as removed.
 package discover
 
 import (
@@ -10,29 +11,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
 	"github.com/bored-engineer/icekube/internal/cloudauth"
 	"github.com/bored-engineer/icekube/internal/config"
-)
-
-const (
-	// maxParallel bounds the simultaneous requests per source.
-	maxParallel = 8
-	// maxConfigMapBytes is the limit of the API server on all data of a ConfigMap.
-	maxConfigMapBytes = 1 << 20
 )
 
 // cluster is an entry of the kubeconfig.
@@ -49,6 +36,7 @@ type finder struct {
 	http      *http.Client
 	gke       string
 	assets    string
+	projects  string
 	azure     string
 	retryWait time.Duration
 	logger    *slog.Logger
@@ -56,198 +44,179 @@ type finder struct {
 
 type source struct {
 	name       string
+	provider   string
 	allowEmpty bool
-	find       func(context.Context) ([]cluster, error)
+	find       func(context.Context) result
 }
 
-// Kubeconfig returns a kubeconfig with the clusters of all sources that the
-// configuration does not exclude.
-func Kubeconfig(ctx context.Context, cfg *config.Config, logger *slog.Logger) ([]byte, error) {
+// Run searches all sources and updates the kubeconfig in the store. If parts of the search
+// failed, it still does that, but returns an error.
+func Run(ctx context.Context, cfg *config.Config, store Store, logger *slog.Logger) error {
 	f := &finder{
 		http:      &http.Client{Timeout: time.Minute},
 		gke:       "https://container.googleapis.com",
 		assets:    "https://cloudasset.googleapis.com",
+		projects:  "https://cloudresourcemanager.googleapis.com",
 		azure:     "https://management.azure.com",
 		retryWait: time.Second,
 		logger:    logger,
 	}
-	return f.kubeconfig(ctx, cfg)
+	return f.run(ctx, cfg, store)
 }
 
-func (f *finder) kubeconfig(ctx context.Context, cfg *config.Config) ([]byte, error) {
+func (f *finder) run(ctx context.Context, cfg *config.Config, store Store) error {
 	if err := cfg.Discovery.Validate(); err != nil {
-		return nil, err
+		return err
 	}
+	raw, err := store.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("read the previous kubeconfig: %w", err)
+	}
+	previous, err := clientcmd.Load(raw)
+	if err != nil {
+		return fmt.Errorf("parse the previous kubeconfig: %w", err)
+	}
+
+	searchCtx, cancel := context.WithTimeout(ctx, cfg.Discovery.Timeout)
+	found := f.search(searchCtx, cfg.Discovery)
+	cancel()
+	if ctx.Err() != nil {
+		return ctx.Err() // stopped from outside, which says nothing about the clusters
+	}
+	out, err := f.merge(cfg, &found, previous)
+	if err != nil {
+		return err
+	}
+	kubeconfig, err := clientcmd.Write(*out)
+	if err != nil {
+		return err
+	}
+	if err := store.Save(ctx, kubeconfig); err != nil {
+		return err
+	}
+	if len(found.failed) > 0 {
+		return fmt.Errorf("discovery is incomplete: %d searches failed; the clusters known from before were kept for those", len(found.failed))
+	}
+	return nil
+}
+
+func (f *finder) search(ctx context.Context, d config.DiscoveryConfig) result {
 	var sources []source
-	for i, s := range cfg.Discovery.EKS {
-		sources = append(sources, source{fmt.Sprintf("eks[%d]", i), s.AllowEmpty,
-			func(ctx context.Context) ([]cluster, error) { return f.findEKS(ctx, s) }})
+	for i, s := range d.EKS {
+		sources = append(sources, source{fmt.Sprintf("eks[%d]", i), "eks", s.AllowEmpty,
+			func(ctx context.Context) result { return f.findEKS(ctx, s) }})
 	}
-	for i, s := range cfg.Discovery.GKE {
-		sources = append(sources, source{fmt.Sprintf("gke[%d]", i), s.AllowEmpty,
-			func(ctx context.Context) ([]cluster, error) { return f.findGKE(ctx, s) }})
+	for i, s := range d.GKE {
+		sources = append(sources, source{fmt.Sprintf("gke[%d]", i), "gke", s.AllowEmpty,
+			func(ctx context.Context) result { return f.findGKE(ctx, s) }})
 	}
-	for i, s := range cfg.Discovery.AKS {
-		sources = append(sources, source{fmt.Sprintf("aks[%d]", i), s.AllowEmpty,
-			func(ctx context.Context) ([]cluster, error) { return f.findAKS(ctx, s) }})
+	for i, s := range d.AKS {
+		sources = append(sources, source{fmt.Sprintf("aks[%d]", i), "aks", s.AllowEmpty,
+			func(ctx context.Context) result { return f.findAKS(ctx, s) }})
 	}
-
-	// All sources run to the end, so that one run reports the problems of every one.
-	found := make([][]cluster, len(sources))
-	errs := make([]error, len(sources))
-	var g errgroup.Group
+	results := make([]result, len(sources))
+	var wg sync.WaitGroup
 	for i, s := range sources {
-		g.Go(func() error {
-			clusters, err := s.find(ctx)
-			if err == nil && len(clusters) == 0 && !s.allowEmpty {
-				// Some APIs leave out what the identity may not see.
-				err = errors.New("no clusters found; check the permissions, or set allowEmpty")
-			}
-			if err != nil {
-				errs[i] = fmt.Errorf("discovery.%s: %w", s.name, err)
-			}
-			found[i] = clusters
-			return nil
-		})
+		wg.Go(func() { results[i] = s.find(ctx) })
 	}
-	_ = g.Wait()
-	if err := errors.Join(errs...); err != nil {
-		return nil, err
-	}
+	wg.Wait()
 
-	out := clientcmdapi.NewConfig()
+	var all result
 	for i, s := range sources {
-		added := 0
-		for _, c := range found[i] {
-			if !cfg.MatchCluster(c.name) {
-				continue
+		r := results[i]
+		if len(r.clusters) == 0 && len(r.failed) == 0 && !s.allowEmpty {
+			// Some APIs leave out what the identity may not see.
+			err := errors.New("no clusters found; check the permissions and accountFilter, or set allowEmpty")
+			for _, searched := range r.searched {
+				r.fail(searched, err)
 			}
-			if _, dup := out.Contexts[c.name]; dup {
-				f.logger.Warn("cluster found more than once; using the first source", "context", c.name, "source", s.name)
-				continue
+			if len(r.searched) == 0 {
+				r.fail(scope{provider: s.provider}, err)
 			}
-			added++
-			extensions, err := c.meta.Extension()
-			if err != nil {
-				return nil, fmt.Errorf("metadata of %s: %w", c.name, err)
+			r.searched = nil
+			f.logger.Error("search failed", "source", s.name, "err", err) // once for all scopes
+		} else {
+			for _, failed := range r.failed {
+				f.logger.Error("search failed", "source", s.name, "scope", failed.scope.String(), "err", failed.err)
 			}
-			// Clusters with the same identity share a user; the rest is in the metadata.
-			user := strings.Join(c.login, " ")
-			out.Clusters[c.name] = &clientcmdapi.Cluster{Server: c.server, CertificateAuthorityData: c.ca, Extensions: extensions}
-			out.Contexts[c.name] = &clientcmdapi.Context{Cluster: c.name, AuthInfo: user}
-			out.AuthInfos[user] = &clientcmdapi.AuthInfo{Exec: &clientcmdapi.ExecConfig{
-				APIVersion:         "client.authentication.k8s.io/v1",
-				InteractiveMode:    clientcmdapi.NeverExecInteractiveMode,
-				Command:            "icekube",
-				Args:               append([]string{"token"}, c.login...),
-				ProvideClusterInfo: true,
-			}}
 		}
-		f.logger.Info("searched source", "source", s.name, "found", len(found[i]), "added", added)
+		f.logger.Info("searched source", "source", s.name, "found", len(r.clusters), "failed", len(r.failed))
+		all.add(r)
+	}
+	return all
+}
+
+// merge returns a kubeconfig with the clusters that were found and those of the previous
+// one that may still exist, except for clusters that the configuration excludes.
+func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi.Config) (*clientcmdapi.Config, error) {
+	out := clientcmdapi.NewConfig()
+	seen := make(map[string]bool)
+	excluded, kept := 0, 0
+	for _, c := range found.clusters {
+		if seen[c.name] {
+			f.logger.Warn("cluster found more than once; using the first source", "context", c.name)
+			continue
+		}
+		seen[c.name] = true
+		extensions, err := c.meta.Extension()
+		if err != nil {
+			return nil, fmt.Errorf("metadata of %s: %w", c.name, err)
+		}
+		// Clusters with the same identity share a user; the rest is in the metadata.
+		user := strings.Join(c.login, " ")
+		entry := &clientcmdapi.Cluster{Server: c.server, CertificateAuthorityData: c.ca, Extensions: extensions}
+		if selected, err := cfg.MatchCluster(c.name, c.name, entry); err != nil {
+			f.logger.Error("cannot tell whether clusterFilter selects a cluster", "context", c.name, "err", err)
+			found.fail(scope{c.meta.Provider, c.meta.Account, c.meta.Location, c.meta.Name, c.meta.ResourceGroup}, err)
+			seen[c.name] = false // so that it is kept if it was selected before
+			continue
+		} else if !selected {
+			excluded++
+			continue
+		}
+		out.Clusters[c.name] = entry
+		out.Contexts[c.name] = &clientcmdapi.Context{Cluster: c.name, AuthInfo: user}
+		out.AuthInfos[user] = &clientcmdapi.AuthInfo{Exec: &clientcmdapi.ExecConfig{
+			APIVersion:         "client.authentication.k8s.io/v1",
+			InteractiveMode:    clientcmdapi.NeverExecInteractiveMode,
+			Command:            "icekube",
+			Args:               append([]string{"token"}, c.login...),
+			ProvideClusterInfo: true,
+		}}
+	}
+	for name, old := range previous.Contexts {
+		c, user := previous.Clusters[old.Cluster], previous.AuthInfos[old.AuthInfo]
+		if seen[name] || c == nil || user == nil {
+			continue
+		}
+		meta, _ := cloudauth.MetadataOf(c) // without it, the cluster is kept if anything failed
+		if !found.mayStillExist(meta) {
+			continue
+		}
+		if selected, err := cfg.MatchCluster(name, old.Cluster, c); err == nil && !selected {
+			continue
+		}
+		kept++
+		f.logger.Warn("keeping a cluster that could not be checked", "context", name)
+		out.Clusters[old.Cluster], out.Contexts[name] = c, old
+		if _, ok := out.AuthInfos[old.AuthInfo]; !ok {
+			out.AuthInfos[old.AuthInfo] = user
+		}
+	}
+	if len(out.Contexts) == 0 && len(found.failed) > 0 {
+		return nil, fmt.Errorf("%d searches failed and no clusters are known; nothing was written", len(found.failed))
 	}
 	if len(out.Contexts) == 0 {
-		return nil, errors.New("no clusters left after clusterInclude and clusterExclude")
+		return nil, errors.New("no clusters found that clusterFilter selects; nothing was written")
 	}
-	return clientcmd.Write(*out)
+	f.logger.Info("discovered clusters", "total", len(out.Contexts), "kept_from_before", kept, "excluded", excluded, "failed_searches", len(found.failed))
+	return out, nil
 }
 
-// parallel calls fn for each item and returns the results in the same order.
-func parallel[T any](ctx context.Context, items []T, fn func(context.Context, T) ([]cluster, error)) ([]cluster, error) {
-	results := make([][]cluster, len(items))
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(maxParallel)
-	for i, item := range items {
-		g.Go(func() (err error) {
-			results[i], err = fn(ctx, item)
-			return err
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-	var all []cluster
-	for _, r := range results {
-		all = append(all, r...)
-	}
-	return all, nil
-}
-
-func decodeCA(name, data string) ([]byte, error) {
+func decodeCA(data string) ([]byte, error) {
 	ca, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
-		return nil, fmt.Errorf("certificate authority of %s: %w", name, err)
+		return nil, fmt.Errorf("certificate authority: %w", err)
 	}
 	return ca, nil
-}
-
-// WriteFile atomically replaces a file, or writes to stdout if path is "-".
-func WriteFile(path string, kubeconfig []byte) error {
-	if path == "-" {
-		_, err := os.Stdout.Write(kubeconfig)
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kubeconfig-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(kubeconfig); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
-}
-
-// WriteConfigMap updates the ConfigMap in the cluster this process runs in.
-func WriteConfigMap(ctx context.Context, d config.DiscoveryConfig, kubeconfig []byte, logger *slog.Logger) error {
-	restCfg, err := rest.InClusterConfig()
-	if err != nil {
-		return fmt.Errorf("writing a ConfigMap (use --output for a file): %w", err)
-	}
-	client, err := kubernetes.NewForConfig(restCfg)
-	if err != nil {
-		return err
-	}
-	if d.Namespace == "" {
-		raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-		if err != nil {
-			return fmt.Errorf("find namespace of the pod: %w", err)
-		}
-		d.Namespace = strings.TrimSpace(string(raw))
-	}
-	return writeConfigMap(ctx, client, d, string(kubeconfig), logger)
-}
-
-func writeConfigMap(ctx context.Context, client kubernetes.Interface, d config.DiscoveryConfig, kubeconfig string, logger *slog.Logger) error {
-	if len(kubeconfig) > maxConfigMapBytes {
-		return fmt.Errorf("the kubeconfig has %d bytes, more than the %d that fit into a ConfigMap; "+
-			"split the clusters between several installations", len(kubeconfig), maxConfigMapBytes)
-	}
-	api := client.CoreV1().ConfigMaps(d.Namespace)
-	cm, err := api.Get(ctx, d.ConfigMap, metav1.GetOptions{})
-	switch {
-	case apierrors.IsNotFound(err):
-		_, err = api.Create(ctx, &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: d.ConfigMap},
-			Data:       map[string]string{d.Key: kubeconfig},
-		}, metav1.CreateOptions{})
-	case err != nil:
-	case cm.Data[d.Key] == kubeconfig:
-		logger.Info("kubeconfig is unchanged", "configmap", d.ConfigMap)
-		return nil
-	default:
-		if cm.Data == nil {
-			cm.Data = make(map[string]string)
-		}
-		cm.Data[d.Key] = kubeconfig
-		_, err = api.Update(ctx, cm, metav1.UpdateOptions{})
-	}
-	if err != nil {
-		return fmt.Errorf("write ConfigMap %s/%s: %w", d.Namespace, d.ConfigMap, err)
-	}
-	logger.Info("wrote kubeconfig", "configmap", d.ConfigMap, "bytes", len(kubeconfig))
-	return nil
 }

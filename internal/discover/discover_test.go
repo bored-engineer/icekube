@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,8 +35,14 @@ import (
 
 var ca = base64.StdEncoding.EncodeToString([]byte("ca"))
 
-// run discovers the clusters of a config in which SRV is the address of the handler.
+// run discovers clusters without a previous kubeconfig.
 func run(t *testing.T, discovery string, handler http.HandlerFunc) (*clientcmdapi.Config, error) {
+	t.Helper()
+	return rerun(t, filepath.Join(t.TempDir(), "kubeconfig"), discovery, handler)
+}
+
+// rerun updates a kubeconfig, and returns nil if there is none afterwards.
+func rerun(t *testing.T, kubeconfig, discovery string, handler http.HandlerFunc) (*clientcmdapi.Config, error) {
 	t.Helper()
 	srv := httptest.NewTLSServer(handler)
 	t.Cleanup(srv.Close)
@@ -45,14 +54,12 @@ func run(t *testing.T, discovery string, handler http.HandlerFunc) (*clientcmdap
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &finder{http: srv.Client(), gke: srv.URL, assets: srv.URL, azure: srv.URL,
+	f := &finder{http: srv.Client(), gke: srv.URL, assets: srv.URL, projects: srv.URL, azure: srv.URL,
 		retryWait: time.Millisecond, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	raw, err := f.kubeconfig(t.Context(), cfg)
+	runErr := f.run(t.Context(), cfg, File(kubeconfig))
+	raw, err := os.ReadFile(kubeconfig)
 	if err != nil {
-		if raw != nil {
-			t.Error("kubeconfig returned despite an error")
-		}
-		return nil, err
+		return nil, runErr
 	}
 	out, err := clientcmd.Load(raw)
 	if err != nil {
@@ -64,7 +71,14 @@ func run(t *testing.T, discovery string, handler http.HandlerFunc) (*clientcmdap
 			t.Errorf("%s: login not usable: %v", name, err)
 		}
 	}
-	return out, nil
+	return out, runErr
+}
+
+func names(cfg *clientcmdapi.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return strings.Join(slices.Sorted(maps.Keys(cfg.Contexts)), " ")
 }
 
 // login returns the login of a context, combined with the metadata of its cluster.
@@ -111,16 +125,23 @@ func check(t *testing.T, got *clientcmdapi.Config, err error, want map[string]st
 	}
 }
 
-// fakeAWS has an organization per role "orgN", reached through STS like the real one:
-// the access key of a request tells which role signed it.
-func fakeAWS(t *testing.T, fail string) {
-	t.Helper()
-	none := filepath.Join(t.TempDir(), "none")
-	for k, v := range map[string]string{"AWS_ACCESS_KEY_ID": "pod", "AWS_SECRET_ACCESS_KEY": "x", "AWS_SESSION_TOKEN": "",
-		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_MAX_ATTEMPTS": "1", "AWS_PROFILE": ""} {
-		t.Setenv(k, v)
-	}
+// awsFaults has regular expressions for "account/region/cluster" of requests, where the
+// cluster is only set to describe one.
+type awsFaults struct{ denied, deleted, hangs string }
+
+func (f *awsFaults) hit(pattern, request string) bool {
+	return pattern != "" && regexp.MustCompile("^(?:"+pattern+")$").MatchString(request)
+}
+
+var (
+	currentFaults atomic.Pointer[awsFaults]
+	assumedRoles  atomic.Int32
+)
+
+// awsServer is shared by all tests, as AWS logins are cached for the process.
+var awsServer = sync.OnceValue(func() string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		faults := currentFaults.Load()
 		_ = r.ParseForm()
 		_, scope, _ := strings.Cut(r.Header.Get("Authorization"), "Credential=")
 		parts := strings.Split(scope, "/")
@@ -133,6 +154,7 @@ func fakeAWS(t *testing.T, fail string) {
 		}
 		switch {
 		case r.Form.Get("Action") == "AssumeRole":
+			assumedRoles.Add(1)
 			role := r.Form.Get("RoleArn")
 			account := strings.Split(role, ":")[4]
 			// Only the first role may be assumed by the pod, and only it has the external ID.
@@ -143,7 +165,13 @@ func fakeAWS(t *testing.T, fail string) {
 			}
 			fmt.Fprintf(w, `<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>x</SecretAccessKey><SessionToken>x</SessionToken><Expiration>%s</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`,
 				account, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case r.Form.Get("Action") == "GetCallerIdentity":
+			fmt.Fprint(w, `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>444444444444</Account></GetCallerIdentityResult></GetCallerIdentityResponse>`)
 		case strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".ListAccounts"):
+			if faults.hit(faults.denied, caller+"/organization") {
+				denied()
+				return
+			}
 			body, _ := io.ReadAll(r.Body)
 			n := caller[11:] // the management account 90000000000N
 			if !strings.Contains(string(body), "NextToken") {
@@ -153,8 +181,42 @@ func fakeAWS(t *testing.T, fail string) {
 			}
 			reply(map[string]any{"Accounts": []any{
 				map[string]string{"Id": "22222222222" + n, "State": "ACTIVE"}, map[string]string{"Id": "333333333333", "State": "SUSPENDED"}}})
-		case caller+"/"+region == fail:
+		case strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".ListTagsForResource"):
+			var req struct{ ResourceId, NextToken string }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if faults.hit(faults.denied, caller+"/tags/"+req.ResourceId) {
+				denied()
+				return
+			}
+			if req.NextToken == "" {
+				reply(map[string]any{"NextToken": "2", "Tags": []any{map[string]string{"Key": "a", "Value": "b"}}})
+				return
+			}
+			env := map[bool]string{true: "prod", false: "dev"}[strings.HasPrefix(req.ResourceId, "1")]
+			reply(map[string]any{"Tags": []any{map[string]string{"Key": "env", "Value": env}}})
+		case faults.hit(faults.denied, caller+"/"+region+strings.TrimPrefix(r.URL.Path, "/clusters")):
 			denied()
+		case faults.hit(faults.hangs, caller+"/"+region+strings.TrimPrefix(r.URL.Path, "/clusters")):
+			<-r.Context().Done()
+		case r.URL.Path == "/listRegions":
+			var req struct {
+				NextToken               string
+				RegionOptStatusContains []string
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			region := func(name string) any { return map[string]string{"RegionName": name, "RegionOptStatus": "ENABLED"} }
+			switch {
+			case !slices.Equal(req.RegionOptStatusContains, []string{"ENABLED", "ENABLED_BY_DEFAULT"}):
+				w.WriteHeader(http.StatusBadRequest)
+			case req.NextToken == "":
+				reply(map[string]any{"NextToken": "2", "Regions": []any{region("auto-1")}})
+			case caller == "111111111111": // enabled more than the others
+				reply(map[string]any{"Regions": []any{region("auto-2"), region("auto-3")}})
+			default:
+				reply(map[string]any{"Regions": []any{region("auto-2")}})
+			}
+		case faults.hit(faults.deleted, caller+"/"+region):
+			reply(map[string]any{"clusters": []string{}})
 		case r.URL.Path == "/clusters":
 			reply(map[string]any{"clusters": []string{"main", "creating", "gone"}})
 		case r.URL.Path == "/clusters/gone":
@@ -172,20 +234,35 @@ func fakeAWS(t *testing.T, fail string) {
 				"createdAt": 1700000000, "tags": map[string]string{"env": "prod", "a": "y", "b": "1e3", "c": "null", "d": "a: b\n#"}}})
 		}
 	}))
-	t.Cleanup(srv.Close)
-	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
+	return srv.URL
+})
+
+// fakeAWS has an organization per role "orgN", reached through STS like the real one:
+// the access key of a request tells which role signed it.
+func fakeAWS(t *testing.T) *awsFaults {
+	t.Helper()
+	faults := &awsFaults{}
+	none := filepath.Join(t.TempDir(), "none")
+	for k, v := range map[string]string{"AWS_ACCESS_KEY_ID": "pod", "AWS_SECRET_ACCESS_KEY": "x", "AWS_SESSION_TOKEN": "",
+		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_MAX_ATTEMPTS": "1", "AWS_PROFILE": "",
+		"AWS_REGION": "", "AWS_DEFAULT_REGION": ""} {
+		t.Setenv(k, v)
+	}
+	currentFaults.Store(faults)
+	t.Setenv("AWS_ENDPOINT_URL", awsServer())
+	return faults
 }
 
 const twoOrganizations = `
 discovery:
   eks:
-    - {roleARN: "arn:aws:iam::900000000001:role/a", externalID: ext, accountRole: view, excludeAccounts: ["900000000001"], regions: [REGION-1, REGION-2]}
+    - {roleARN: "arn:aws:iam::900000000001:role/a", externalID: ext, accountRole: view, accountFilter: 'account.id != "900000000001"', regions: [REGION-1, REGION-2]}
     - {roleARN: "arn:aws:iam::900000000002:role/b", externalID: ext, accountRole: view, accounts: ["222222222222"], regions: [REGION-1]}
     - {regions: [REGION-1]}
 `
 
 func TestEKSOrganizations(t *testing.T) {
-	fakeAWS(t, "")
+	fakeAWS(t)
 	// AWS configs are cached for the process, so each test has its own regions.
 	got, err := run(t, strings.ReplaceAll(twoOrganizations, "REGION", "ok"), nil)
 	login := func(region, org, account string) string {
@@ -212,12 +289,206 @@ func TestEKSOrganizations(t *testing.T) {
 	}
 }
 
-// Leaving out a single account would delete its clusters from the tables.
-func TestEKSFailureFailsAll(t *testing.T) {
-	fakeAWS(t, "222222222221/bad-2")
-	_, err := run(t, strings.ReplaceAll(twoOrganizations, "REGION", "bad"), nil)
-	if err == nil || !strings.Contains(err.Error(), "discovery.eks[0]") || !strings.Contains(err.Error(), "bad-2") {
-		t.Fatalf("err = %v", err)
+// Dropping clusters because of a failure would delete all of their rows.
+func TestEKSFailuresAreIsolated(t *testing.T) {
+	// The first organization has two accounts with two regions each.
+	const all = "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main aws/444444444444/R-1/main"
+	const without444, without111 = "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main",
+		"aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main aws/444444444444/R-1/main"
+	defer func(d time.Duration) { searchTimeout = d }(searchTimeout)
+	for i, tc := range []struct {
+		name, first, second string
+		faults              awsFaults
+		failures            string
+	}{
+		{"region denied", "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222222/R-1/main aws/444444444444/R-1/main",
+			all, awsFaults{denied: "222222222221/R-2"}, "1 searches"},
+		{"cluster denied", "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222222/R-1/main aws/444444444444/R-1/main",
+			all, awsFaults{denied: "222222222221/R-2/main"}, "1 searches"},
+		{"region hangs", "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222222/R-1/main aws/444444444444/R-1/main",
+			all, awsFaults{hangs: "222222222221/R-2"}, "1 searches"},
+		{"organization denied", "aws/222222222222/R-1/main aws/444444444444/R-1/main", all, awsFaults{denied: "900000000001/organization"}, "1 searches"},
+		{"account of the pod denied", without444, all, awsFaults{denied: "pod/R-1"}, "1 searches"},
+		{"deleted next to a failure", "aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222222/R-1/main aws/444444444444/R-1/main",
+			without111, awsFaults{denied: "222222222221/R-2", deleted: "111111111111/R-1"}, "1 searches"},
+		{"everything denied", "", all, awsFaults{denied: ".*"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faults := fakeAWS(t)
+			region := func(s string) string { return strings.ReplaceAll(s, "R-", fmt.Sprintf("iso%d-", i)) }
+			sources := strings.ReplaceAll(twoOrganizations, "REGION", fmt.Sprintf("iso%d", i))
+			path := filepath.Join(t.TempDir(), "kubeconfig")
+			if got, err := rerun(t, path, sources, nil); err != nil || names(got) != region(all) {
+				t.Fatalf("healthy: %s, %v", names(got), err)
+			}
+			before, _ := os.ReadFile(path)
+			*faults = awsFaults{denied: region(tc.faults.denied), deleted: region(tc.faults.deleted), hangs: region(tc.faults.hangs)}
+			if tc.faults.hangs != "" {
+				searchTimeout = time.Second
+			}
+			got, err := run(t, sources, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.failures) || names(got) != region(tc.first) {
+				t.Errorf("without previous kubeconfig: %s, %v", names(got), err)
+			}
+			got, err = rerun(t, path, sources, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.failures) || names(got) != region(tc.second) {
+				t.Errorf("with previous kubeconfig: %s, %v", names(got), err)
+			}
+			if after, _ := os.ReadFile(path); tc.second == all && string(after) != string(before) {
+				t.Error("kept clusters changed, which would restart their streams")
+			}
+			*faults = awsFaults{}
+			if got, err := rerun(t, path, sources, nil); err != nil || names(got) != region(all) {
+				t.Errorf("recovered: %s, %v", names(got), err)
+			}
+		})
+	}
+}
+
+// A source that suddenly finds nothing probably lost a permission.
+func TestEmptySourceKeepsClusters(t *testing.T) {
+	faults := fakeAWS(t)
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	const source = "discovery: {eks: [{regions: [empty-1]}]}"
+	const want = "aws/444444444444/empty-1/main"
+	if got, err := rerun(t, path, source, nil); err != nil || names(got) != want {
+		t.Fatalf("%s, %v", names(got), err)
+	}
+	faults.deleted = "pod/empty-1"
+	if got, err := rerun(t, path, source, nil); err == nil || names(got) != want {
+		t.Errorf("%s, %v", names(got), err)
+	}
+}
+
+func TestEKSAccountTags(t *testing.T) {
+	faults := fakeAWS(t)
+	const source = `discovery: {eks: [{roleARN: "arn:aws:iam::900000000001:role/a", externalID: ext, accountRole: view, regions: [tags-1],
+		accountFilter: 'account.id.startsWith("9") ? false : account.tags["env"] == "ENV"'}]}`
+	prod, dev := strings.Replace(source, "ENV", "prod", 1), strings.Replace(source, "ENV", "dev", 1)
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if got, err := run(t, dev, nil); err != nil || names(got) != "aws/222222222221/tags-1/main" {
+		t.Errorf("dev: %s, %v", names(got), err)
+	}
+	const want = "aws/111111111111/tags-1/main"
+	if got, err := rerun(t, path, prod, nil); err != nil || names(got) != want {
+		t.Fatalf("prod: %s, %v", names(got), err)
+	}
+	// Without its tags, nobody knows whether the account is still selected.
+	faults.denied = "900000000001/tags/111111111111"
+	if got, err := rerun(t, path, prod, nil); err == nil || names(got) != want {
+		t.Errorf("tags denied: %s, %v", names(got), err)
+	}
+	// Tags are only requested if the filter needs them.
+	faults.denied = ".*/tags/.*"
+	if got, err := run(t, strings.Replace(source, `account.tags["env"] == "ENV"`, "true", 1), nil); err != nil || len(got.Contexts) != 2 {
+		t.Errorf("without tags: %s, %v", names(got), err)
+	}
+}
+
+func TestEKSRegions(t *testing.T) {
+	faults := fakeAWS(t)
+	// Logins are cached for the process, so counting them takes roles that are new.
+	source := `discovery: {eks: [{roleARN: "arn:aws:iam::900000000001:role/UNIQUE", externalID: ext, accountRole: UNIQUE,
+		accountFilter: '!account.id.startsWith("9")'FILTER}]}`
+	source = strings.ReplaceAll(source, "UNIQUE", fmt.Sprintf("r%d", time.Now().UnixNano()))
+	all, two := strings.Replace(source, "FILTER", "", 1), strings.Replace(source, "FILTER", `, regionFilter: 'region.name != "auto-2"'`, 1)
+	const wantAll = "aws/111111111111/auto-1/main aws/111111111111/auto-2/main aws/111111111111/auto-3/main aws/222222222221/auto-1/main aws/222222222221/auto-2/main"
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	before := assumedRoles.Load()
+	if got, err := rerun(t, path, all, nil); err != nil || names(got) != wantAll {
+		t.Fatalf("all: %s, %v", names(got), err)
+	}
+	if n := assumedRoles.Load() - before; n != 3 {
+		t.Errorf("assumed %d roles, want one login per account and one for the organization", n)
+	}
+	if got, err := run(t, two, nil); err != nil || names(got) != "aws/111111111111/auto-1/main aws/111111111111/auto-3/main aws/222222222221/auto-1/main" {
+		t.Errorf("filtered: %s, %v", names(got), err)
+	}
+	// One account does not say what its regions are.
+	faults.denied = "111111111111/.*listRegions"
+	if got, err := run(t, all, nil); err == nil || names(got) != "aws/222222222221/auto-1/main aws/222222222221/auto-2/main" {
+		t.Errorf("denied: %s, %v", names(got), err)
+	}
+	if got, err := rerun(t, path, all, nil); err == nil || names(got) != wantAll {
+		t.Errorf("denied with previous kubeconfig: %s, %v", names(got), err)
+	}
+	// Given regions do not need that permission.
+	faults.denied = ".*listRegions"
+	if got, err := run(t, "discovery: {eks: [{regions: [auto-1]}]}", nil); err != nil || names(got) != "aws/444444444444/auto-1/main" {
+		t.Errorf("given region: %s, %v", names(got), err)
+	}
+	faults.denied = ""
+	if got, err := run(t, "discovery: {eks: [{}]}", nil); err != nil || names(got) != "aws/444444444444/auto-1/main aws/444444444444/auto-2/main" {
+		t.Errorf("own account: %s, %v", names(got), err)
+	}
+}
+
+func TestEKSListedClusters(t *testing.T) {
+	faults := fakeAWS(t)
+	const source = `discovery: {eks: [
+		{roleARN: "arn:aws:iam::900000000001:role/a", externalID: ext, accountRole: view, clusters: ["arn:aws:eks:list-1:111111111111:cluster/main", "arn:aws:eks:list-2:222222222221:cluster/main"]},
+		{clusters: ["arn:aws:eks:list-1:444444444444:cluster/main", "arn:aws:eks:list-1:444444444444:cluster/gone"]}]}`
+	const want = "aws/111111111111/list-1/main aws/222222222221/list-2/main aws/444444444444/list-1/main"
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	// No permission to list anything is needed.
+	faults.denied = ".*/organization|.*/listRegions|[^/]*/[^/]*"
+	if got, err := rerun(t, path, source, nil); err != nil || names(got) != want {
+		t.Fatalf("%s, %v", names(got), err)
+	}
+	faults.denied = "111111111111/list-1/main"
+	if got, err := run(t, source, nil); err == nil || names(got) != "aws/222222222221/list-2/main aws/444444444444/list-1/main" {
+		t.Errorf("denied: %s, %v", names(got), err)
+	}
+	if got, err := rerun(t, path, source, nil); err == nil || names(got) != want {
+		t.Errorf("denied with previous kubeconfig: %s, %v", names(got), err)
+	}
+	// In the wrong account, a cluster does not exist or, worse, is another one.
+	faults.denied = ""
+	for _, name := range []string{"main", "gone"} {
+		own := `discovery: {eks: [{regions: [list-1]}, {clusters: ["arn:aws:eks:list-1:555555555555:cluster/` + name + `"]}]}`
+		if got, err := run(t, own, nil); err == nil || names(got) != "aws/444444444444/list-1/main" {
+			t.Errorf("wrong account, %s: %s, %v", name, names(got), err)
+		}
+	}
+}
+
+func TestClusterFilter(t *testing.T) {
+	faults := fakeAWS(t)
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	const both = "aws/444444444444/filter-1/main aws/444444444444/filter-2/main"
+	discover := func(filter string) (string, error) {
+		got, err := rerun(t, path, "clusterFilter: '"+filter+"'\ndiscovery: {eks: [{regions: [filter-1, filter-2]}]}", nil)
+		return names(got), err
+	}
+	if got, err := discover(`cluster.tags["env"] == "prod"`); err != nil || got != both {
+		t.Fatalf("by tag: %s, %v", got, err)
+	}
+	// It is unknown whether these are selected, so nothing changes.
+	if got, err := discover(`int(cluster.tags["env"]) > 1`); err == nil || got != both {
+		t.Errorf("evaluation error: %s, %v", got, err)
+	}
+	if _, err := discover(`cluster.tags["env"] == "dev"`); err == nil {
+		t.Error("filter without any match not reported")
+	}
+	// Deselected clusters go away even if their region cannot be searched.
+	faults.denied = "pod/filter-2"
+	if got, err := discover(`cluster.location != "filter-2"`); err == nil || got != "aws/444444444444/filter-1/main" {
+		t.Errorf("deselected: %s, %v", got, err)
+	}
+}
+
+func TestStoppedRunWritesNothing(t *testing.T) {
+	fakeAWS(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := &config.Config{Discovery: config.DiscoveryConfig{Timeout: time.Minute, EKS: []config.EKSSource{{Regions: []string{"stop-1"}}}}}
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	f := &finder{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := f.run(ctx, cfg, File(path)); err == nil {
+		t.Error("no error")
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("a stopped run wrote a kubeconfig")
 	}
 }
 
@@ -243,7 +514,9 @@ func TestGKE(t *testing.T) {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32
-	missing := ""
+	var once sync.Once
+	var labelRequests atomic.Int32
+	missing, location, flaky := "", "us", 0
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 			http.Error(w, "no token", http.StatusUnauthorized)
@@ -252,33 +525,53 @@ func TestGKE(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/organizations/1:searchAllResources":
 			if r.URL.Query().Get("pageToken") == "" {
-				fmt.Fprint(w, `{"nextPageToken":"2","results":[{"name":"//container.googleapis.com/projects/one/locations/us/clusters/x"}]}`)
+				fmt.Fprint(w, `{"nextPageToken":"2","results":[{"name":"//container.googleapis.com/projects/one/locations/us/clusters/x","folders":["folders/7"],"organization":"organizations/1"}]}`)
 			} else {
 				fmt.Fprint(w, `{"results":[{"name":"//container.googleapis.com/projects/two/zones/us-a/clusters/x"}]}`)
 			}
 		case "/v1/folders/2:searchAllResources":
 			fmt.Fprint(w, `{"results":[{"name":"//container.googleapis.com/projects/three/locations/us/clusters/x"}]}`)
-		case "/v1/projects/denied/locations/-/clusters":
-			calls.Add(1)
-			http.Error(w, "denied", http.StatusForbidden)
+		case "/v3/projects/one", "/v3/projects/two":
+			labelRequests.Add(1)
+			name := strings.TrimPrefix(r.URL.Path, "/v3/projects/")
+			if name == "two" && flaky != 0 {
+				w.WriteHeader(flaky)
+				return
+			}
+			fmt.Fprintf(w, `{"projectId":%q,"displayName":"The %s","labels":{"n":%q}}`, name, name, name)
+		case "/v1/projects/one/locations/us/clusters/main", "/v1/projects/two/locations/us/clusters/main":
+			if strings.Contains(r.URL.Path, "/two/") && flaky != 0 {
+				w.WriteHeader(flaky)
+				return
+			}
+			fmt.Fprintf(w, `{"name":"main","location":"us","endpoint":"10.0.0.1","masterAuth":{"clusterCaCertificate":%q}}`, ca)
+		case "/v1/projects/one/locations/us/clusters/gone":
+			w.WriteHeader(http.StatusNotFound)
 		case "/v1/projects/empty/locations/-/clusters":
 			fmt.Fprint(w, `{}`)
 		default:
-			if calls.Add(1) == 1 {
+			interrupted := false
+			once.Do(func() { interrupted = true })
+			if interrupted {
 				http.Error(w, "try again", http.StatusServiceUnavailable)
 				return
 			}
 			project := strings.Split(r.URL.Path, "/")[3]
+			if project == "flaky" && flaky != 0 {
+				calls.Add(1)
+				w.WriteHeader(flaky)
+				return
+			}
 			if project == "123" {
 				project = "one" // selected by its number
 			}
-			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating"},{"name":"main","location":"us","endpoint":"10.0.0.1","createTime":"2024-01-02T03:04:05+00:00","resourceLabels":{"env":"prod"},
+			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating"},{"name":"main","location":%q,"endpoint":"10.0.0.1","createTime":"2024-01-02T03:04:05+00:00","resourceLabels":{"env":"prod"},
 				"selfLink":"https://container.googleapis.com/v1/projects/%s/locations/us/clusters/main","masterAuth":{"clusterCaCertificate":%q},
-				"controlPlaneEndpointsConfig":{"dnsEndpointConfig":{"endpoint":"gke-x.us.gke.goog"}}}]}`, missing, project, ca)
+				"controlPlaneEndpointsConfig":{"dnsEndpointConfig":{"endpoint":"gke-x.us.gke.goog"}}}]}`, missing, location, project, ca)
 		}
 	}
 	got, err := run(t, `
-clusterExclude: ["/three/"]
+clusterFilter: 'cluster.account != "three"'
 discovery:
   gke:
     - {scopes: [organizations/1], projects: ["123"]}
@@ -297,16 +590,171 @@ discovery:
 		t.Errorf("wrong DNS cluster: %+v", c)
 	}
 
-	calls.Store(1)
-	if _, err := run(t, "discovery: {gke: [{projects: [one]}, {projects: [denied]}]}", handler); err == nil || !strings.Contains(err.Error(), "gke[1]") || calls.Load() != 3 {
-		t.Errorf("denied project: err=%v after %d calls", err, calls.Load())
+	filterPath := filepath.Join(t.TempDir(), "kubeconfig")
+	for _, tc := range []struct {
+		filter, want string
+		lookups      int32 // only for what the filter needs
+	}{
+		{`true`, "gcp/one/us/main gcp/two/us/main", 0},
+		{`account.id == "one"`, "gcp/one/us/main", 0},
+		{`account.tags["n"] == "one"`, "gcp/one/us/main", 2},
+		{`account.name == "The two"`, "gcp/two/us/main", 2},
+		{`"folders/7" in account.paths && "organizations/1" in account.paths`, "gcp/one/us/main", 0},
+	} {
+		labelRequests.Store(0)
+		source := "discovery: {gke: [{scopes: [organizations/1], accountFilter: '" + tc.filter + "'}]}"
+		if got, err := rerun(t, filterPath, source, handler); err != nil || names(got) != tc.want {
+			t.Errorf("%s: %s, %v", tc.filter, names(got), err)
+		}
+		if n := labelRequests.Load(); n != tc.lookups {
+			t.Errorf("%s: %d requests for project details, want %d", tc.filter, n, tc.lookups)
+		}
 	}
-	if _, err := run(t, "discovery: {gke: [{projects: [one]}, {projects: [empty]}]}", handler); err == nil || !strings.Contains(err.Error(), "allowEmpty") {
-		t.Errorf("empty source: err=%v", err)
+
+	listedPath := filepath.Join(t.TempDir(), "kubeconfig")
+	const listed = "discovery: {gke: [{clusters: [projects/one/locations/us/clusters/main, projects/two/locations/us/clusters/main, projects/one/locations/us/clusters/gone]}]}"
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{{0, "gcp/one/us/main gcp/two/us/main"}, {http.StatusForbidden, "gcp/one/us/main gcp/two/us/main"}, {http.StatusNotFound, "gcp/one/us/main"}} {
+		flaky = tc.status
+		if got, err := rerun(t, listedPath, listed, handler); (err != nil) != (tc.status == http.StatusForbidden) || names(got) != tc.want {
+			t.Errorf("listed clusters, status %d: %s, %v", tc.status, names(got), err)
+		}
 	}
-	missing = `"us-b"`
-	if _, err := run(t, "discovery: {gke: [{projects: [one]}]}", handler); err == nil || !strings.Contains(err.Error(), "us-b") {
-		t.Errorf("incomplete response: err=%v", err)
+	flaky = 0
+
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	const three = "discovery: {gke: [{projects: [one, two]}, {projects: [flaky]}]}"
+	const wantThree = "gcp/flaky/us/main gcp/one/us/main gcp/two/us/main"
+	if got, err := rerun(t, path, three, handler); err != nil || names(got) != wantThree {
+		t.Fatalf("%s, %v", names(got), err)
+	}
+	flaky = http.StatusForbidden
+	calls.Store(0)
+	if got, err := rerun(t, path, three, handler); err == nil || names(got) != wantThree {
+		t.Errorf("denied project: %s, %v", names(got), err)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("%d requests, but permissions do not come back by retrying", n)
+	}
+	flaky = http.StatusServiceUnavailable
+	calls.Store(0)
+	if got, err := rerun(t, path, three, handler); err == nil || names(got) != wantThree || calls.Load() != 5 {
+		t.Errorf("unavailable project: %s, %v after %d requests", names(got), err, calls.Load())
+	}
+	flaky = 0
+	if _, err := run(t, "discovery: {gke: [{projects: [one]}, {projects: [empty]}]}", handler); err == nil {
+		t.Error("empty source not reported")
+	}
+	// Clusters in a zone that did not respond, or its region, may still exist.
+	missing, location = `"us-b"`, "eu"
+	if got, err := rerun(t, path, three, handler); err == nil || names(got) != "gcp/flaky/eu/main gcp/flaky/us/main gcp/one/eu/main gcp/one/us/main gcp/two/eu/main gcp/two/us/main" {
+		t.Errorf("missing zone: %s, %v", names(got), err)
+	}
+	missing = `"asia-b"`
+	if got, err := rerun(t, path, three, handler); err == nil || strings.Contains(names(got), "/us/") {
+		t.Errorf("missing zone elsewhere: %s, %v", names(got), err)
+	}
+}
+
+func TestGKEVisibleProjects(t *testing.T) {
+	googleCredentials(t)
+	if _, err := cloudauth.GoogleTokenSource(""); err != nil {
+		t.Fatal(err)
+	}
+	var ancestry, listed atomic.Int32
+	disabledIn, denied, hidden := "projects/3", "", ""
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		fail := func(details string) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprintf(w, `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[%s]}}`, details)
+		}
+		project := func(number int, name, parent, state string) string {
+			if name == hidden {
+				state = "DELETE_REQUESTED"
+			}
+			return fmt.Sprintf(`{"name":"projects/%d","projectId":%q,"displayName":"The %s","parent":%q,"state":%q,"labels":{"n":%q}}`, number, name, name, parent, state, name)
+		}
+		switch {
+		case r.URL.Path == "/v3/projects:search" && denied == "search":
+			fail("")
+		case r.URL.Path == "/v3/projects:search" && r.URL.Query().Get("pageToken") == "":
+			fmt.Fprintf(w, `{"nextPageToken":"2","projects":[%s,%s]}`, project(1, "one", "folders/7", "ACTIVE"), project(2, "two", "folders/7", "ACTIVE"))
+		case r.URL.Path == "/v3/projects:search":
+			fmt.Fprintf(w, `{"projects":[%s,%s,%s]}`, project(3, "off", "organizations/1", "ACTIVE"), project(4, "deleted", "folders/7", "DELETE_REQUESTED"),
+				project(5, "alone", "", "ACTIVE"))
+		case strings.HasSuffix(r.URL.Path, ":getAncestry"):
+			ancestry.Add(1)
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			folders := `{"resourceId":{"type":"folder","id":"7"}},{"resourceId":{"type":"folder","id":"6"}},`
+			if strings.Contains(r.URL.Path, "/off:") {
+				folders = ""
+			}
+			fmt.Fprintf(w, `{"ancestor":[{"resourceId":{"type":"project","id":"x"}},%s{"resourceId":{"type":"organization","id":"1"}}]}`, folders)
+		default:
+			listed.Add(1)
+			name := strings.Split(r.URL.Path, "/")[3]
+			switch {
+			case name == "off":
+				fail(`{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SERVICE_DISABLED","domain":"googleapis.com","metadata":{"consumer":"` + disabledIn + `","service":"container.googleapis.com"}}`)
+			case name == denied:
+				fail("")
+			case name == "deleted":
+				t.Error("searched a deleted project")
+			default:
+				fmt.Fprintf(w, `{"clusters":[{"name":"main","location":"us","endpoint":"10.0.0.1","selfLink":"https://container.googleapis.com/v1/projects/%s/locations/us/clusters/main","masterAuth":{"clusterCaCertificate":%q}}]}`, name, ca)
+			}
+		}
+	}
+	const all = "gcp/alone/us/main gcp/one/us/main gcp/two/us/main"
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if got, err := rerun(t, path, "discovery: {gke: [{}]}", handler); err != nil || names(got) != all {
+		t.Fatalf("%s, %v", names(got), err)
+	}
+	if ancestry.Load() != 0 {
+		t.Error("requested ancestors that no filter needs")
+	}
+	for _, tc := range []struct {
+		filter, want       string
+		ancestry, searched int32
+	}{
+		{`account.tags["n"] == "one"`, "gcp/one/us/main", 0, 1},
+		{`account.name != "The one" && account.id != "off"`, "gcp/alone/us/main gcp/two/us/main", 0, 2},
+		{`"folders/6" in account.paths`, "gcp/one/us/main gcp/two/us/main", 2, 2}, // a request per parent
+		{`"organizations/1" in account.paths`, "gcp/one/us/main gcp/two/us/main", 2, 3},
+		{`size(account.paths) == 0`, "gcp/alone/us/main", 2, 1},
+	} {
+		ancestry.Store(0)
+		listed.Store(0)
+		got, err := run(t, "discovery: {gke: [{accountFilter: '"+tc.filter+"'}]}", handler)
+		if err != nil || names(got) != tc.want || ancestry.Load() != tc.ancestry || listed.Load() != tc.searched {
+			t.Errorf("%s: %s, %v, %d ancestry requests, %d projects searched", tc.filter, names(got), err, ancestry.Load(), listed.Load())
+		}
+	}
+	for _, name := range []string{"two", "search"} {
+		denied = name
+		if got, err := rerun(t, path, "discovery: {gke: [{}]}", handler); err == nil || names(got) != all {
+			t.Errorf("%s denied: %s, %v", name, names(got), err)
+		}
+	}
+	denied = ""
+	// The API can also be disabled for the credentials rather than the project.
+	disabledIn = "projects/999"
+	if got, err := rerun(t, path, "discovery: {gke: [{}]}", handler); err == nil || names(got) != all {
+		t.Errorf("disabled for the credentials: %s, %v", names(got), err)
+	}
+	disabledIn = "projects/3"
+	// A listed project is supposed to have clusters.
+	if _, err := run(t, "discovery: {gke: [{projects: [one, off]}]}", handler); err == nil {
+		t.Error("disabled API of a listed project not reported")
+	}
+	hidden = "two"
+	if got, err := rerun(t, path, "discovery: {gke: [{}]}", handler); err != nil || names(got) != "gcp/alone/us/main gcp/one/us/main" {
+		t.Errorf("deleted project: %s, %v", names(got), err)
 	}
 }
 
@@ -318,8 +766,9 @@ func (f tenantToken) GetToken(context.Context, policy.TokenRequestOptions) (azco
 
 func TestAKSTenants(t *testing.T) {
 	defer func() { azureCredential = cloudauth.AzureCredential }()
-	azureCredential = func(tenant string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
 	denied := false
+	listed := make(map[string]int) // failures by resource group
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		tenant := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer tenant-")
 		w.Header().Set("Content-Type", "application/json")
@@ -330,7 +779,7 @@ func TestAKSTenants(t *testing.T) {
 		case r.URL.Path == "/subscriptions" && r.URL.Query().Get("page") == "":
 			fmt.Fprintf(w, `{"value":[{"subscriptionId":"S1","state":"Enabled"},{"subscriptionId":"off","state":"Disabled"}],"nextLink":"https://%s/subscriptions?page=2"}`, r.Host)
 		case r.URL.Path == "/subscriptions":
-			fmt.Fprint(w, `{"value":[{"subscriptionId":"S2","state":"Enabled"}]}`)
+			fmt.Fprint(w, `{"value":[{"subscriptionId":"S2","state":"Enabled","displayName":"Second","tags":{"env":"prod"}}]}`)
 		case strings.HasSuffix(r.URL.Path, "/managedClusters"):
 			sub := strings.Split(r.URL.Path, "/")[2]
 			if (sub == "S3") != (tenant == "b") || sub == "off" || denied && sub == "S2" {
@@ -341,6 +790,12 @@ func TestAKSTenants(t *testing.T) {
 				"properties":{"provisioningState":"Succeeded","aadProfile":{"serverAppID":"custom"}}},
 				{"id":%q,"properties":{"provisioningState":"Succeeded"}},{"id":%q,"properties":{"provisioningState":"Creating","aadProfile":{}}}]}`,
 				id(sub, "Main"), id(sub, "local"), id(sub, "new"))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/Main"):
+			if parts := strings.Split(r.URL.Path, "/"); listed[parts[4]] != 0 {
+				w.WriteHeader(listed[parts[4]])
+				return
+			}
+			fmt.Fprintf(w, `{"id":%q,"name":"Main","location":"westeurope","properties":{"provisioningState":"Succeeded","aadProfile":{}}}`, r.URL.Path)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Main/listClusterUserCredential"):
 			kc := fmt.Sprintf("clusters: [{name: x, cluster: {server: 'https://%s.example.com', certificate-authority-data: %s}}]\nusers: [{name: u, user: {exec: {command: kubelogin}}}]",
 				strings.Split(r.URL.Path, "/")[2], ca)
@@ -361,9 +816,39 @@ func TestAKSTenants(t *testing.T) {
 	}
 	checkMetadata(t, got, "azure/s3/rg/main", `{"provider":"aks","id":"/subscriptions/S3/resourcegroups/RG/providers/Microsoft.ContainerService/managedClusters/Main",
 		"account":"s3","resourceGroup":"rg","location":"westeurope","name":"Main","createdAt":"2024-01-02T03:04:05Z","serverID":"custom","tags":{"env":"prod"}}`)
+	for _, filter := range []string{`account.tags["env"] == "prod"`, `account.name == "Second"`} {
+		if got, err := run(t, "discovery: {aks: [{tenantID: a, accountFilter: '"+filter+"'}]}", handler); err != nil || names(got) != "azure/s2/rg/main" {
+			t.Errorf("%s: %s, %v", filter, names(got), err)
+		}
+	}
+	// Azure has clusters with the same name in different resource groups.
+	const twoGroups = "discovery: {aks: [{tenantID: a, clusters: [/subscriptions/S1/resourceGroups/x/providers/Microsoft.ContainerService/managedClusters/Main, " +
+		"/subscriptions/S1/resourceGroups/y/providers/Microsoft.ContainerService/managedClusters/Main]}]}"
+	listedPath := filepath.Join(t.TempDir(), "kubeconfig")
+	for _, tc := range []struct {
+		x, y int
+		want string
+	}{
+		{0, 0, "azure/s1/x/main azure/s1/y/main"},
+		{http.StatusForbidden, 0, "azure/s1/x/main azure/s1/y/main"},
+		{http.StatusForbidden, http.StatusNotFound, "azure/s1/x/main"},
+	} {
+		listed["x"], listed["y"] = tc.x, tc.y
+		if got, err := rerun(t, listedPath, twoGroups, handler); (err != nil) != (tc.x != 0) || names(got) != tc.want {
+			t.Errorf("listed clusters %+v: %s, %v", tc, names(got), err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	want := names(got)
+	if got, err := rerun(t, path, tenants, handler); err != nil || names(got) != want {
+		t.Fatalf("%s, %v", names(got), err)
+	}
 	denied = true
-	if _, err := run(t, tenants, handler); err == nil || !strings.Contains(err.Error(), "aks[0]") {
-		t.Errorf("denied subscription: err=%v", err)
+	if got, err := run(t, tenants, handler); err == nil || names(got) != "azure/s1/rg/main azure/s3/rg/main" {
+		t.Errorf("denied subscription: %s, %v", names(got), err)
+	}
+	if got, err := rerun(t, path, tenants, handler); err == nil || names(got) != want {
+		t.Errorf("denied subscription with previous kubeconfig: %s, %v", names(got), err)
 	}
 }
 
@@ -373,8 +858,7 @@ func TestNoSources(t *testing.T) {
 	}
 }
 
-func TestWriteConfigMap(t *testing.T) {
-	d := config.DiscoveryConfig{ConfigMap: "clusters", Namespace: "ns", Key: "kubeconfig"}
+func TestConfigMap(t *testing.T) {
 	for name, existing := range map[string]*corev1.ConfigMap{
 		"absent": nil,
 		"empty":  {ObjectMeta: metav1.ObjectMeta{Name: "clusters", Namespace: "ns"}},
@@ -384,41 +868,51 @@ func TestWriteConfigMap(t *testing.T) {
 		if existing != nil {
 			client = fake.NewClientset(existing)
 		}
-		for range 2 {
-			if err := writeConfigMap(t.Context(), client, d, "new", slog.Default()); err != nil {
+		store := func() *configMap {
+			return &configMap{client: client, namespace: "ns", name: "clusters", key: "kubeconfig", logger: slog.Default()}
+		}
+		for i := range 2 {
+			s := store()
+			old, err := s.Load(t.Context())
+			if want := map[bool]string{true: "new", false: map[bool]string{true: "old"}[name == "filled"]}[i == 1]; err != nil || string(old) != want {
+				t.Fatalf("%s: loaded %q, %v, want %q", name, old, err, want)
+			}
+			if err := s.Save(t.Context(), []byte("new")); err != nil {
 				t.Fatalf("%s: %v", name, err)
+			}
+			if err := s.Save(t.Context(), make([]byte, maxConfigMapBytes+1)); err == nil {
+				t.Errorf("%s: oversized kubeconfig accepted", name)
 			}
 		}
 		cm, err := client.CoreV1().ConfigMaps("ns").Get(t.Context(), "clusters", metav1.GetOptions{})
 		if err != nil || cm.Data["kubeconfig"] != "new" || existing != nil && cm.Data["other"] != existing.Data["other"] {
 			t.Errorf("%s: %v %v", name, cm, err)
 		}
-		var writes []string
+		writes := 0
 		for _, a := range client.Actions() {
 			if a.GetVerb() != "get" {
-				writes = append(writes, a.GetVerb())
+				writes++
 			}
 		}
-		if len(writes) != 1 {
-			t.Errorf("%s: an unchanged kubeconfig was written again: %v", name, writes)
-		}
-		if err := writeConfigMap(t.Context(), client, d, strings.Repeat("x", maxConfigMapBytes+1), slog.Default()); err == nil {
-			t.Errorf("%s: oversized kubeconfig accepted", name)
+		if writes != 1 {
+			t.Errorf("%s: %d writes, want only the first", name, writes)
 		}
 	}
 }
 
-func TestWriteFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "kubeconfig")
-	for _, content := range []string{"a", "b"} {
-		if err := WriteFile(path, []byte(content)); err != nil {
-			t.Fatal(err)
+func TestFile(t *testing.T) {
+	file := File(filepath.Join(t.TempDir(), "kubeconfig"))
+	for _, content := range []string{"", "a", "b"} {
+		if content != "" {
+			if err := file.Save(t.Context(), []byte(content)); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if got, _ := os.ReadFile(path); !slices.Equal(got, []byte(content)) {
-			t.Fatalf("got %q", got)
+		if got, err := file.Load(t.Context()); err != nil || string(got) != content {
+			t.Fatalf("got %q, %v", got, err)
 		}
 	}
-	if left, _ := os.ReadDir(filepath.Dir(path)); len(left) != 1 {
+	if left, _ := os.ReadDir(filepath.Dir(string(file))); len(left) != 1 {
 		t.Fatalf("temporary files left: %v", left)
 	}
 }

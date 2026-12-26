@@ -59,7 +59,8 @@ jobs:
             --set 'discovery.eks[0].regions[0]=us-east-1' \
             --set 'discovery.eks[1].regions[0]=eu-west-1' \
             --set 'discovery.gke[0].projects[0]=example' \
-            --set 'discovery.aks[0].tenantID=example' > /dev/null
+            --set 'discovery.aks[0].tenantID=example' \
+            --set cloudAuth.gcp.workloadIdentityProvider=example > /dev/null
 
   docker:
     name: Docker Build Check

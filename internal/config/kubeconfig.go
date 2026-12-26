@@ -35,11 +35,14 @@ type ClusterEntry struct {
 	Metadata string
 }
 
+// MatchFunc reports whether to use a context, given its name and those of its cluster.
+type MatchFunc func(contextName, clusterName string, cluster *clientcmdapi.Cluster) (bool, error)
+
 // LoadClustersFromKubeconfig parses a kubeconfig file and returns a map of
 // context name -> ClusterEntry for all contexts matching the filter function.
 // Contexts that cannot be resolved (e.g. an unreadable certificate file) are returned
 // in invalid rather than failing the clusters that are usable.
-func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters map[string]ClusterEntry, invalid map[string]error, err error) {
+func LoadClustersFromKubeconfig(path string, match MatchFunc) (clusters map[string]ClusterEntry, invalid map[string]error, err error) {
 	rawCfg, err := clientcmd.LoadFromFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load kubeconfig %s: %w", path, err)
@@ -55,8 +58,17 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 	out := make(map[string]ClusterEntry, len(rawCfg.Contexts))
 	invalid = make(map[string]error)
 	for ctxName, ctxObj := range rawCfg.Contexts {
-		if match != nil && !match(ctxName) {
-			continue
+		if match != nil && ctxObj != nil {
+			cluster := rawCfg.Clusters[ctxObj.Cluster]
+			if cluster == nil {
+				cluster = &clientcmdapi.Cluster{}
+			}
+			if selected, err := match(ctxName, ctxObj.Cluster, cluster); err != nil {
+				invalid[ctxName] = fmt.Errorf("select context %q: %w", ctxName, err)
+				continue
+			} else if !selected {
+				continue
+			}
 		}
 		overrides := &clientcmd.ConfigOverrides{CurrentContext: ctxName}
 		clientCfg := clientcmd.NewDefaultClientConfig(*rawCfg, overrides)
@@ -104,6 +116,22 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 		}
 	}
 	return out, invalid, nil
+}
+
+// InCluster returns the cluster that this process runs in, with the ServiceAccount of the
+// pod as its user.
+func InCluster(name string) (ClusterEntry, error) {
+	rc, err := rest.InClusterConfig()
+	if err != nil {
+		return ClusterEntry{}, fmt.Errorf("no kubeconfig is set, and the cluster of the pod is not available: %w", err)
+	}
+	return ClusterEntry{
+		Name:        name,
+		ClusterName: name,
+		RawCluster:  &clientcmdapi.Cluster{Server: rc.Host, CertificateAuthority: rc.CAFile},
+		RestConfig:  rc,
+		Fingerprint: fingerprintRestConfig(rc, ""),
+	}, nil
 }
 
 func hashExtensions(c *clientcmdapi.Cluster) string {
@@ -181,7 +209,7 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 // validated cluster map changes.
 type KubeconfigWatcher struct {
 	Path         string
-	Match        func(string) bool
+	Match        MatchFunc
 	Debounce     time.Duration
 	PollInterval time.Duration
 	// RemovalGrace is how long a context that disappeared is still published, in case

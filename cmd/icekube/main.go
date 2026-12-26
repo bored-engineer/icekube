@@ -66,18 +66,25 @@ func runDiscover(args []string) {
 		logger.Error("failed to load config", "path", *cfgPath, "err", err)
 		os.Exit(1)
 	}
+	setupCloudAuth(cfg, logger)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	kubeconfig, err := discover.Kubeconfig(ctx, cfg, logger)
-	if err == nil {
-		if *output != "" {
-			err = discover.WriteFile(*output, kubeconfig)
-		} else {
-			err = discover.WriteConfigMap(ctx, cfg.Discovery, kubeconfig, logger)
+	var store discover.Store = discover.File(*output)
+	if *output == "" {
+		if store, err = discover.NewConfigMap(cfg.Discovery, logger); err != nil {
+			logger.Error("cluster discovery failed", "err", err)
+			os.Exit(1)
 		}
 	}
-	if err != nil {
-		logger.Error("cluster discovery failed; nothing was written", "err", err)
+	if err := discover.Run(ctx, cfg, store, logger); err != nil {
+		logger.Error("cluster discovery failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func setupCloudAuth(cfg *config.Config, logger *slog.Logger) {
+	if err := cloudauth.Setup(context.Background(), cfg.CloudAuth, logger); err != nil {
+		logger.Error("failed to set up cloud credentials", "err", err)
 		os.Exit(1)
 	}
 }
@@ -140,6 +147,7 @@ func runCompact(args []string, logger *slog.Logger) {
 		logger.Error("failed to load config", "path", *cfgPath, "err", err)
 		os.Exit(1)
 	}
+	setupCloudAuth(cfg, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -249,6 +257,7 @@ func runStream(args []string, logger *slog.Logger) {
 		logger.Error("failed to load config", "path", *cfgPath, "err", err)
 		os.Exit(1)
 	}
+	setupCloudAuth(cfg, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

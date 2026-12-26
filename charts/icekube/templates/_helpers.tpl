@@ -56,6 +56,60 @@ app.kubernetes.io/component: server
 {{- end -}}
 {{- end -}}
 
+{{- /* Not empty if there is no kubeconfig, so that only this cluster is streamed. */ -}}
+{{- define "icekube.inCluster" -}}
+{{- if not (or (include "icekube.kubeconfigConfigMap" .) .Values.kubeconfig.existingSecret) -}}true{{- end -}}
+{{- end -}}
+
+{{- /* cloudAuth section of config.yaml. */ -}}
+{{- define "icekube.cloudAuthConfig" -}}
+{{- if .Values.cloudAuth.enabled -}}
+cloudAuth:
+  aws:
+    roleARN: {{ .Values.cloudAuth.aws.roleARN | quote }}
+  {{- if .Values.cloudAuth.gcp.workloadIdentityProvider }}
+  gcp:
+    credentialsFile: /var/run/secrets/icekube/tokens/gcp-credentials.json
+  {{- end }}
+  azure:
+    clientID: {{ .Values.cloudAuth.azure.clientID | quote }}
+    tenantID: {{ .Values.cloudAuth.azure.tenantID | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- define "icekube.cloudAuthVolumeMount" -}}
+- name: cloud-tokens
+  mountPath: /var/run/secrets/icekube/tokens
+  readOnly: true
+{{- end -}}
+
+{{- /* Tokens of the ServiceAccount, each only valid for one cloud. */ -}}
+{{- define "icekube.cloudAuthVolume" -}}
+{{- $expiration := int64 .Values.cloudAuth.tokenExpirationSeconds -}}
+- name: cloud-tokens
+  projected:
+    sources:
+      - serviceAccountToken:
+          path: aws
+          audience: {{ .Values.cloudAuth.aws.audience }}
+          expirationSeconds: {{ $expiration }}
+      - serviceAccountToken:
+          path: azure
+          audience: {{ .Values.cloudAuth.azure.audience }}
+          expirationSeconds: {{ $expiration }}
+      {{- with .Values.cloudAuth.gcp.workloadIdentityProvider }}
+      - serviceAccountToken:
+          path: gcp
+          audience: https://iam.googleapis.com/{{ . }}
+          expirationSeconds: {{ $expiration }}
+      - configMap:
+          name: {{ include "icekube.fullname" $ }}
+          items:
+            - key: gcp-credentials.json
+              path: gcp-credentials.json
+      {{- end }}
+{{- end -}}
+
 {{- define "icekube.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}

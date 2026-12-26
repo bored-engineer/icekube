@@ -168,22 +168,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.reconcileLoop(ctx)
 	}()
 
-	watcher := &config.KubeconfigWatcher{
-		Path:     r.cfg.Kubeconfig,
-		Match:    r.cfg.MatchCluster,
-		ReloadCh: r.reloadCh,
-		Logger:   r.logger,
-	}
-	if r.cfg.RemovalGrace != nil {
-		watcher.RemovalGrace = *r.cfg.RemovalGrace
-	}
-
-	err := watcher.RunWithConfigured(ctx, func(allClusters map[string]config.ClusterEntry, names map[string]bool) {
+	onClusters := func(allClusters map[string]config.ClusterEntry, names map[string]bool) {
 		r.stateMu.Lock()
 		r.lastAll, r.configured = allClusters, names
 		r.stateMu.Unlock()
 		r.requestReconcile()
-	})
+	}
+	err := r.watchClusters(ctx, onClusters)
 
 	cancel()
 	<-reconcileDone
@@ -195,6 +186,31 @@ func (r *Runner) Run(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// watchClusters reports the clusters to stream until ctx is done: those of the kubeconfig
+// or, if none is set, only the one that the pod runs in.
+func (r *Runner) watchClusters(ctx context.Context, onChange func(map[string]config.ClusterEntry, map[string]bool)) error {
+	if r.cfg.Kubeconfig == "" {
+		entry, err := config.InCluster(r.cfg.ClusterName)
+		if err != nil {
+			return err
+		}
+		r.logger.Info("no kubeconfig is set; streaming the cluster of this pod", "cluster", entry.Name, "server", entry.RestConfig.Host)
+		onChange(map[string]config.ClusterEntry{entry.Name: entry}, map[string]bool{entry.Name: true})
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	watcher := &config.KubeconfigWatcher{
+		Path:     r.cfg.Kubeconfig,
+		Match:    r.cfg.MatchCluster,
+		ReloadCh: r.reloadCh,
+		Logger:   r.logger,
+	}
+	if r.cfg.RemovalGrace != nil {
+		watcher.RemovalGrace = *r.cfg.RemovalGrace
+	}
+	return watcher.RunWithConfigured(ctx, onChange)
 }
 
 // orphanSweepInterval is how often checkpoints are scanned for clusters that are

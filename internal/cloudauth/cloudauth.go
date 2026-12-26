@@ -4,6 +4,7 @@
 package cloudauth
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,7 +41,7 @@ const (
 	Usage = `usage:
   icekube token eks --cluster NAME --region REGION [--role-arn ARN]... [--external-id ID]
   icekube token gke [--impersonate-service-account EMAIL]
-  icekube token aks [--tenant-id ID] [--server-id ID]
+  icekube token aks [--tenant-id ID] [--client-id ID] [--server-id ID]
 --cluster, --region and --server-id default to the metadata from "icekube discover", if
 the kubeconfig sets provideClusterInfo. Several --role-arn are assumed one after the other; --external-id is for the first.`
 
@@ -60,8 +63,7 @@ func (f tokenFunc) Token() (*oauth2.Token, error) {
 }
 
 // New returns the source of tokens described by the arguments of "icekube token" and the
-// metadata of the cluster, if any. It
-// only validates them; credentials are first looked up when a token is requested.
+// metadata of the cluster, if any. It only validates them; credentials are first looked up when a token is requested.
 func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
 	args, err := withMetadata(args, metadata)
 	if err != nil {
@@ -100,7 +102,10 @@ func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
 	case "aks":
 		serverID := fs.String("server-id", AKSServerID, "")
 		tenantID := fs.String("tenant-id", "", "")
-		source = func(ctx context.Context) (*oauth2.Token, error) { return aksToken(ctx, *tenantID, *serverID) }
+		clientID := fs.String("client-id", "", "")
+		source = func(ctx context.Context) (*oauth2.Token, error) {
+			return aksToken(ctx, *tenantID, *clientID, *serverID)
+		}
 	default:
 		return nil, fmt.Errorf("unknown provider %q: want eks, gke or aks", provider)
 	}
@@ -187,27 +192,105 @@ var (
 	azureCreds   cache[azcore.TokenCredential]
 )
 
-// AWSConfig returns the config for a region with the default credentials of the process,
-// or those of the last role after assuming all of them in order. An external ID applies
-// to the first role, the one that another organization would grant.
+// AWSConfig returns the configuration for a region, or for the one from AWSLoginRegion if
+// it is empty, with the default credentials of the process or those of the last role after
+// assuming all of them in order. Without own credentials, the first role is assumed with
+// the token issued by Kubernetes. The external ID is for the first role, the one that
+// another organization would grant. All regions share the same login.
 func AWSConfig(ctx context.Context, region, externalID string, roles ...string) (aws.Config, error) {
-	key := strings.Join(append([]string{region, externalID}, roles...), " ")
-	return awsConfigs.get(key, func() (aws.Config, error) {
-		cfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(region))
-		if err != nil {
-			return cfg, err
-		}
-		for i, role := range roles {
-			provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), role, func(o *stscreds.AssumeRoleOptions) {
-				if i == 0 && externalID != "" {
-					o.ExternalID = aws.String(externalID)
-				}
-			})
-			cfg = cfg.Copy()
-			cfg.Credentials = aws.NewCredentialsCache(provider)
-		}
-		return cfg, nil
+	login := AWSLoginRegion(region)
+	if region == "" {
+		region = login
+	}
+	cfg, err := awsConfigs.get(login, func() (aws.Config, error) {
+		return awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(login), func(o *awsconfig.LoadOptions) error {
+			if os.Getenv("AWS_MAX_ATTEMPTS") == "" {
+				o.RetryMaxAttempts = 5 // instead of 3, as many clusters share the rate limits
+			}
+			return nil
+		})
 	})
+	// Chains share the logins of the roles that they have in common.
+	for i := range roles {
+		if err != nil {
+			break
+		}
+		previous := cfg
+		key := strings.Join(append([]string{login, externalID}, roles[:i+1]...), " ")
+		cfg, err = awsConfigs.get(key, func() (aws.Config, error) {
+			if i == 0 {
+				return assumeFirstRole(previous, roles[0], externalID)
+			}
+			return assumeRole(previous, roles[i], ""), nil
+		})
+	}
+	if err != nil {
+		return cfg, err
+	}
+	cfg = cfg.Copy()
+	cfg.Region = region
+	return cfg, nil
+}
+
+// AWSLoginRegion returns the region to assume roles in for the use in another one. This is
+// not the other one itself, because its STS only accepts accounts that enabled the region,
+// which the first ones of a chain of roles may not have.
+func AWSLoginRegion(region string) string {
+	own := cmp.Or(os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION"))
+	if region == "" {
+		return cmp.Or(own, "us-east-1")
+	}
+	partition := AWSPartition(region)
+	if own != "" && AWSPartition(own) == partition {
+		return own
+	}
+	switch partition {
+	case "aws-cn":
+		return "cn-north-1"
+	case "aws-us-gov":
+		return "us-gov-west-1"
+	}
+	return "us-east-1"
+}
+
+// AWSPartition returns the partition of a region, as used in ARNs.
+func AWSPartition(region string) string {
+	switch {
+	case strings.HasPrefix(region, "cn-"):
+		return "aws-cn"
+	case strings.HasPrefix(region, "us-gov-"):
+		return "aws-us-gov"
+	}
+	return "aws"
+}
+
+func assumeFirstRole(cfg aws.Config, role, externalID string) (aws.Config, error) {
+	token, err := awsToken()
+	if err != nil {
+		return cfg, err
+	}
+	if token == "" {
+		return assumeRole(cfg, role, externalID), nil
+	}
+	if externalID != "" {
+		return cfg, fmt.Errorf("an external ID cannot be used to assume %s with a Kubernetes token; "+
+			"set cloudAuth.aws.roleARN to a role that may assume it", role)
+	}
+	web := stscreds.NewWebIdentityRoleProvider(sts.NewFromConfig(cfg), role, stscreds.IdentityTokenFile(token))
+	cfg = cfg.Copy()
+	cfg.Credentials = aws.NewCredentialsCache(web)
+	return cfg, nil
+}
+
+func assumeRole(cfg aws.Config, role, externalID string) aws.Config {
+	provider := stscreds.NewAssumeRoleProvider(sts.NewFromConfig(cfg), role, func(o *stscreds.AssumeRoleOptions) {
+		if externalID != "" {
+			o.ExternalID = aws.String(externalID)
+		}
+	})
+	cfg = cfg.Copy()
+	cfg.Credentials = aws.NewCredentialsCache(provider)
+	return cfg
 }
 
 // eksToken returns a presigned STS request, which EKS sends to learn who signed it.
@@ -265,15 +348,23 @@ func gkeToken(impersonated string) (*oauth2.Token, error) {
 }
 
 // AzureCredential returns the default credentials of the process, in the given tenant if
-// it is not empty.
-func AzureCredential(tenantID string) (azcore.TokenCredential, error) {
-	return azureCreds.get(tenantID, func() (azcore.TokenCredential, error) {
+// it is not empty. With a client ID, it returns those of that application, which has to
+// trust the token issued by Kubernetes.
+func AzureCredential(tenantID, clientID string) (azcore.TokenCredential, error) {
+	return azureCreds.get(tenantID+" "+clientID, func() (azcore.TokenCredential, error) {
+		if clientID != "" {
+			options := &azidentity.WorkloadIdentityCredentialOptions{TenantID: tenantID, ClientID: clientID}
+			if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") == "" {
+				options.TokenFilePath = filepath.Join(tokenDir(), "azure")
+			}
+			return azidentity.NewWorkloadIdentityCredential(options)
+		}
 		return azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{TenantID: tenantID})
 	})
 }
 
-func aksToken(ctx context.Context, tenantID, serverID string) (*oauth2.Token, error) {
-	cred, err := AzureCredential(tenantID)
+func aksToken(ctx context.Context, tenantID, clientID, serverID string) (*oauth2.Token, error) {
+	cred, err := AzureCredential(tenantID, clientID)
 	if err != nil {
 		return nil, fmt.Errorf("find Azure credentials: %w", err)
 	}

@@ -11,18 +11,17 @@ metadata:
     {{- include "icekube.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- with .Values.config.clusterInclude }}
-    clusterInclude:
-      {{- toYaml . | nindent 6 }}
+    {{- with .Values.config.clusterFilter }}
+    clusterFilter: {{ . | quote }}
     {{- end }}
-    {{- with .Values.config.clusterExclude }}
-    clusterExclude:
-      {{- toYaml . | nindent 6 }}
+    {{- with include "icekube.cloudAuthConfig" . }}
+    {{- . | nindent 4 }}
     {{- end }}
     discovery:
       configMap: {{ include "icekube.kubeconfigConfigMap" . }}
       namespace: {{ .Release.Namespace }}
       key: {{ .Values.kubeconfig.key }}
+      timeout: {{ .Values.discovery.timeout }}
       {{- with .Values.discovery.eks }}
       eks:
         {{- toYaml . | nindent 8 }}

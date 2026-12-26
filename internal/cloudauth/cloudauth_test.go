@@ -124,7 +124,7 @@ func (f *fakeAzure) GetToken(_ context.Context, o policy.TokenRequestOptions) (a
 
 func TestAKSToken(t *testing.T) {
 	fake := &fakeAzure{}
-	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"": fake, "tenant": fake}}
+	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{" ": fake, "tenant ": fake}}
 	defer func() { azureCreds = cache[azcore.TokenCredential]{} }()
 	for args, want := range map[string]string{"aks": AKSServerID + "/.default", "aks --tenant-id tenant": AKSServerID + "/.default", "aks --server-id custom": "custom/.default"} {
 		source, err := New(strings.Fields(args), nil)
@@ -211,6 +211,24 @@ func TestMetadata(t *testing.T) {
 	for _, info := range []string{"", `{"spec":{"interactive":false}}`} {
 		if raw, err := MetadataFromExecInfo(info); err != nil || len(raw) != 0 {
 			t.Errorf("%q: %s, %v", info, raw, err)
+		}
+	}
+}
+
+func TestAWSLoginRegion(t *testing.T) {
+	for _, tc := range []struct{ own, region, want string }{
+		{"", "", "us-east-1"},
+		{"eu-west-1", "", "eu-west-1"},
+		{"eu-west-1", "ap-east-1", "eu-west-1"}, // an opt-in region
+		{"", "ap-east-1", "us-east-1"},
+		{"eu-west-1", "us-gov-east-1", "us-gov-west-1"},
+		{"us-gov-east-1", "us-gov-west-1", "us-gov-east-1"},
+		{"eu-west-1", "cn-northwest-1", "cn-north-1"},
+	} {
+		t.Setenv("AWS_REGION", tc.own)
+		t.Setenv("AWS_DEFAULT_REGION", "")
+		if got := AWSLoginRegion(tc.region); got != tc.want {
+			t.Errorf("%+v: got %s", tc, got)
 		}
 	}
 }

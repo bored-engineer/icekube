@@ -38,6 +38,24 @@ func (m Metadata) Extension() (map[string]runtime.Object, error) {
 	return map[string]runtime.Object{MetadataExtension: &runtime.Unknown{Raw: raw, ContentType: runtime.ContentTypeJSON}}, nil
 }
 
+// MetadataOf returns the metadata of a kubeconfig cluster, which is empty if it has none.
+func MetadataOf(c *clientcmdapi.Cluster) (Metadata, error) {
+	raw, err := json.Marshal(c.Extensions[MetadataExtension])
+	if err != nil {
+		return Metadata{}, err
+	}
+	// The extension may belong to another exec plugin.
+	var kind struct{ Provider string }
+	if json.Unmarshal(raw, &kind) != nil || kind.Provider == "" {
+		return Metadata{}, nil
+	}
+	var m Metadata
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Metadata{}, fmt.Errorf("parse extension %s: %w", MetadataExtension, err)
+	}
+	return m, nil
+}
+
 // withMetadata adds what the metadata says about the cluster to the arguments of New.
 // It comes first, so that flags that are already there take precedence.
 func withMetadata(args []string, raw []byte) ([]string, error) {

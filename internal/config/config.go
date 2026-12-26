@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +15,10 @@ import (
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/bored-engineer/icekube/internal/cloudauth"
+	"github.com/bored-engineer/icekube/internal/filter"
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
 )
 
@@ -29,19 +31,25 @@ const (
 	DefaultListPageTimeout      = 30 * time.Second
 	DefaultWatchTimeout         = 5 * time.Minute
 	DefaultRemovalGrace         = time.Hour
+	DefaultDiscoveryTimeout     = 8 * time.Minute
 	DefaultNamespace            = "k8s"
+	DefaultClusterName          = "in-cluster"
 )
 
 // Config is the top-level icekube configuration loaded from YAML.
 type Config struct {
-	Kubeconfig     string           `yaml:"kubeconfig"`
-	ClusterInclude []string         `yaml:"clusterInclude"`
-	ClusterExclude []string         `yaml:"clusterExclude"`
-	Owner          string           `yaml:"owner"`
-	Shard          ShardConfig      `yaml:"shard"`
-	Catalog        CatalogConfig    `yaml:"catalog"`
-	Resources      []ResourceConfig `yaml:"resources"`
-	Discovery      DiscoveryConfig  `yaml:"discovery"`
+	// Kubeconfig defaults to KUBECONFIG. If that is not set either, only the cluster that
+	// icekube runs in is streamed, as ClusterName.
+	Kubeconfig  string `yaml:"kubeconfig"`
+	ClusterName string `yaml:"clusterName"`
+	// ClusterFilter selects clusters of the kubeconfig and those that are discovered.
+	ClusterFilter *filter.Clusters `yaml:"clusterFilter"`
+	Owner         string           `yaml:"owner"`
+	Shard         ShardConfig      `yaml:"shard"`
+	Catalog       CatalogConfig    `yaml:"catalog"`
+	Resources     []ResourceConfig `yaml:"resources"`
+	Discovery     DiscoveryConfig  `yaml:"discovery"`
+	CloudAuth     cloudauth.Config `yaml:"cloudAuth"`
 
 	// Global defaults applied when per-resource fields are omitted.
 	MaxConcurrentResyncs int           `yaml:"maxConcurrentResyncs"`
@@ -59,9 +67,6 @@ type Config struct {
 	// streamed as before. Defaults to DefaultRemovalGrace; 0 removes it immediately.
 	RemovalGrace *time.Duration `yaml:"removalGrace"`
 	MetricsAddr  string         `yaml:"metricsAddr"`
-
-	includeRegexes []*regexp.Regexp
-	excludeRegexes []*regexp.Regexp
 }
 
 // ShardConfig controls how clusters are distributed across worker pods.
@@ -225,11 +230,7 @@ func Load(path string) (*Config, error) {
 // ApplyDefaults populates default values and validates regexes and resource entries.
 func (c *Config) ApplyDefaults() error {
 	if c.Kubeconfig == "" {
-		if env := os.Getenv("KUBECONFIG"); env != "" {
-			c.Kubeconfig = env
-		} else if home, err := os.UserHomeDir(); err == nil {
-			c.Kubeconfig = filepath.Join(home, ".kube", "config")
-		}
+		c.Kubeconfig = os.Getenv("KUBECONFIG")
 	}
 	if rest, ok := strings.CutPrefix(c.Kubeconfig, "~/"); ok {
 		home, err := os.UserHomeDir()
@@ -237,6 +238,9 @@ func (c *Config) ApplyDefaults() error {
 			return fmt.Errorf("expand kubeconfig path %q: %w", c.Kubeconfig, err)
 		}
 		c.Kubeconfig = filepath.Join(home, rest)
+	}
+	if c.ClusterName == "" {
+		c.ClusterName = DefaultClusterName
 	}
 	if c.Owner == "" {
 		if pod := os.Getenv("POD_NAME"); pod != "" {
@@ -330,22 +334,6 @@ func (c *Config) ApplyDefaults() error {
 	if c.MetricsAddr == "" {
 		c.MetricsAddr = ":9090"
 	}
-	c.includeRegexes = make([]*regexp.Regexp, 0, len(c.ClusterInclude))
-	for _, pat := range c.ClusterInclude {
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return fmt.Errorf("invalid clusterInclude regex %q: %w", pat, err)
-		}
-		c.includeRegexes = append(c.includeRegexes, re)
-	}
-	c.excludeRegexes = make([]*regexp.Regexp, 0, len(c.ClusterExclude))
-	for _, pat := range c.ClusterExclude {
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return fmt.Errorf("invalid clusterExclude regex %q: %w", pat, err)
-		}
-		c.excludeRegexes = append(c.excludeRegexes, re)
-	}
 	reserved := map[string]string{
 		icebergstore.ClustersTableName: "icekube's own metadata",
 		icebergstore.ErrorsTableName:   "icekube's own metadata",
@@ -391,26 +379,20 @@ func (c *Config) ApplyDefaults() error {
 	return nil
 }
 
-// MatchCluster returns true if the cluster name passes include/exclude regex filters.
-func (c *Config) MatchCluster(name string) bool {
-	if len(c.includeRegexes) > 0 {
-		matched := false
-		for _, re := range c.includeRegexes {
-			if re.MatchString(name) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
+// MatchCluster reports whether a context of a kubeconfig, whose cluster entry is given, is
+// selected. An error says nothing about the cluster.
+func (c *Config) MatchCluster(contextName, clusterName string, cluster *clientcmdapi.Cluster) (bool, error) {
+	if c.ClusterFilter == nil {
+		return true, nil
 	}
-	for _, re := range c.excludeRegexes {
-		if re.MatchString(name) {
-			return false
-		}
+	meta, err := cloudauth.MetadataOf(cluster)
+	if err != nil {
+		return false, err
 	}
-	return true
+	if meta.Name == "" {
+		meta.Name = clusterName
+	}
+	return c.ClusterFilter.Match(filter.Cluster{Context: contextName, Server: cluster.Server, Metadata: meta})
 }
 
 func parseTrailingOrdinal(name string) (int, bool) {

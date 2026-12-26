@@ -1,0 +1,33 @@
+{{- if and .Values.rbac.create (include "icekube.inCluster" .) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "icekube.fullname" . }}
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+rules:
+  {{- range .Values.config.resources }}
+  - apiGroups: [{{ .group | default "" | quote }}]
+    resources: [{{ .resource | quote }}]
+    verbs: ["list", "watch"]
+  {{- end }}
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"] # its UID identifies the cluster
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ include "icekube.fullname" . }}
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-{{ include "icekube.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "icekube.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

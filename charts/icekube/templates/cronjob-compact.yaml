@@ -70,6 +70,9 @@ spec:
                   mountPath: /etc/icekube/config.yaml
                   subPath: config.yaml
                   readOnly: true
+                {{- if .Values.cloudAuth.enabled }}
+                {{- include "icekube.cloudAuthVolumeMount" . | nindent 16 }}
+                {{- end }}
                 {{- with .Values.extraVolumeMounts }}
                 {{- toYaml . | nindent 16 }}
                 {{- end }}
@@ -77,6 +80,9 @@ spec:
             - name: config
               configMap:
                 name: {{ include "icekube.fullname" . }}
+            {{- if .Values.cloudAuth.enabled }}
+            {{- include "icekube.cloudAuthVolume" . | nindent 12 }}
+            {{- end }}
             {{- with .Values.extraVolumes }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

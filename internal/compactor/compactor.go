@@ -254,10 +254,10 @@ func filePaths(groups ...[]iceberg.DataFile) map[string]struct{} {
 // the already written rewrite instead of starting over.
 func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *TableStats) error {
 	var (
-		pending     *rewrite
-		pendingTbl  *table.Table
-		ambiguous   bool // true if ErrCommitDiverged made pending's commit status unknown
-		lastErr     error
+		pending    *rewrite
+		pendingTbl *table.Table
+		ambiguous  bool // true if ErrCommitDiverged made pending's commit status unknown
+		lastErr    error
 	)
 	cleanupPending := func() {
 		if pending == nil || ambiguous || len(pending.newFiles) == 0 || pendingTbl == nil {

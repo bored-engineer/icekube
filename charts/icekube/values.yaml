@@ -14,11 +14,38 @@ serviceAccount:
   name: ""
   annotations: {}
 
+# Allows the serviceAccount to list and watch config.resources in this cluster. Only
+# created if no kubeconfig is set below.
+rbac:
+  create: true
+
+# How to authenticate to AWS, Google Cloud and Azure, for clusters as well as for the
+# Iceberg catalog and storage. What a cloud set up for the pod is used first, e.g. EKS Pod
+# Identity, IRSA, or Workload Identity on GKE and AKS. Otherwise, icekube uses tokens that
+# Kubernetes issues for the serviceAccount above. The clouds have to trust the OIDC issuer
+# of this cluster for that.
+cloudAuth:
+  enabled: true # mounts the tokens
+  tokenExpirationSeconds: 3600
+  aws:
+    # Role of the pod, which then assumes the roles in "discovery". Without it, the first
+    # role of each entry is assumed with the token, and has to trust it.
+    roleARN: ""
+    audience: sts.amazonaws.com
+  gcp:
+    # projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER
+    workloadIdentityProvider: ""
+    serviceAccount: "" # optional, to impersonate
+  azure:
+    clientID: "" # application or user-assigned identity with a federated credential
+    tenantID: ""
+    audience: api://AzureADTokenExchange
+
 # Existing Secret or ConfigMap containing the multi-cluster kubeconfig file. Changes to
 # it are picked up without a restart. Restrict who can write to it: a kubeconfig can
-# make icekube run commands.
+# make icekube run commands. Without either, only the cluster of this release is streamed.
 kubeconfig:
-  existingSecret: "icekube-kubeconfig"
+  existingSecret: ""
   existingConfigMap: "" # used instead of existingSecret if set; not for credentials.
                         # With discovery.enabled, a ConfigMap is created unless this is set.
   key: "kubeconfig"
@@ -44,8 +71,10 @@ initContainers: []
 
 # icekube YAML configuration rendered into /etc/icekube/config.yaml.
 config:
-  clusterInclude: []
-  clusterExclude: []
+  clusterName: in-cluster # __cluster if no kubeconfig is set; must be unique in the tables
+  # CEL expression that selects clusters, also for discovery (see "Selecting Clusters" in
+  # the README), e.g. cluster.tags["env"] == "prod"
+  clusterFilter: ""
   flushInterval: 30s
   maxConcurrentResyncs: 2
   maxBatchBytes: 33554432
@@ -145,29 +174,40 @@ compactor:
 # Finds clusters through the APIs of cloud providers and writes their kubeconfig, which
 # replaces kubeconfig.existingSecret. Every list can have several entries, e.g. one per
 # organization, and all of them end up in the same kubeconfig. The job and the streaming
-# pods both use the serviceAccount above.
+# pods both use the serviceAccount above. If a part of the search fails, the clusters known
+# from before are kept for it, all others are updated, and the job is marked as failed.
 discovery:
   enabled: false
   schedule: "*/15 * * * *"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
-  activeDeadlineSeconds: 600
+  timeout: 8m # of the search; what is left then keeps its known clusters
+  activeDeadlineSeconds: 600 # must be longer than timeout, or nothing is written
   eks: []
   # - roleARN: arn:aws:iam::111111111111:role/icekube # optional, assumed first
   #   externalID: ""                # optional, for roleARN
   #   accountRole: icekube          # optional: also assume this role in each account below
   #   accounts: []                  # default: all active accounts of the organization
-  #   excludeAccounts: ["111111111111"] # quote account IDs
-  #   regions: [us-east-1, eu-west-1]
+  #   accountFilter: account.id != "111111111111" # optional CEL expression
+  #   clusters: []                  # ARNs, instead of searching accounts and regions
+  #   regions: []                   # default: all that are enabled in each account
+  #   regionFilter: region.name.startsWith("us-") # optional, instead of regions
   gke: []
-  # - scopes: [organizations/123456789] # or folders/NUMBER; uses the Cloud Asset API
+  # - {}                            # all projects that the identity can see
+  # - scopes: [organizations/123456789] # or folders/NUMBER; needs the Cloud Asset API, but
+  #                                 # far fewer requests
+  #   accountFilter: ""             # optional, for all projects but those listed
   #   projects: []
+  #   clusters: []                  # projects/ID/locations/LOCATION/clusters/NAME, instead
   #   impersonateServiceAccount: "" # optional
   #   endpoint: ip                  # or dns
   aks: []
   # - tenantID: ""                  # default: tenant of the identity
+  #   clientID: ""                  # default: identity of the pod; needs tenantID
+  #   clusters: []                  # resource IDs, instead of searching subscriptions
   #   subscriptions: []             # default: all that the identity can see
+  #   accountFilter: ""             # optional, instead of subscriptions
   resources:
     requests:
       cpu: 50m
