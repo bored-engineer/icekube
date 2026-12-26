@@ -37,6 +37,7 @@ data:
       count: {{ .Values.replicaCount }}
       leaseNamespace: {{ .Release.Namespace }}
       leaseGroup: {{ include "icekube.fullname" . | quote }}
+      leaseDuration: {{ .Values.shard.leaseDuration }}
     flushInterval: {{ .Values.config.flushInterval }}
     maxConcurrentResyncs: {{ int64 .Values.config.maxConcurrentResyncs }}
     maxBatchBytes: {{ int64 .Values.config.maxBatchBytes }}
@@ -44,6 +45,18 @@ data:
     probeTimeout: {{ .Values.config.probeTimeout }}
     listPageTimeout: {{ .Values.config.listPageTimeout }}
     watchTimeout: {{ .Values.config.watchTimeout }}
+    listPageSize: {{ int64 .Values.config.listPageSize }}
+    kubeconfigPollInterval: {{ .Values.config.kubeconfigPollInterval }}
+    reprobeInterval: {{ .Values.config.reprobeInterval }}
+    errorInterval: {{ .Values.config.errorInterval }}
+    maxStreamBackoff: {{ .Values.config.maxStreamBackoff }}
+    maxClusterBackoff: {{ .Values.config.maxClusterBackoff }}
+    staleGrace: {{ .Values.config.staleGrace }}
+    orphanSweepInterval: {{ .Values.config.orphanSweepInterval }}
+    {{- with .Values.config.tableProperties }}
+    tableProperties:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if .Values.config.staleTTL }}
     staleTTL: {{ .Values.config.staleTTL }}
     {{- end }}

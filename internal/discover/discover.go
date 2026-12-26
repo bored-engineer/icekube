@@ -5,6 +5,7 @@
 package discover
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -39,6 +40,7 @@ type finder struct {
 	projects  string
 	azure     string
 	retryWait time.Duration
+	limits    limits
 	logger    *slog.Logger
 }
 
@@ -67,6 +69,11 @@ func Run(ctx context.Context, cfg *config.Config, store Store, logger *slog.Logg
 func (f *finder) run(ctx context.Context, cfg *config.Config, store Store) error {
 	if err := cfg.Discovery.Validate(); err != nil {
 		return err
+	}
+	f.limits = limits{
+		timeout:  cmp.Or(cfg.Discovery.SearchTimeout, config.DefaultSearchTimeout),
+		accounts: cmp.Or(cfg.Discovery.MaxConcurrentAccounts, config.DefaultMaxConcurrentAccounts),
+		requests: cmp.Or(cfg.Discovery.MaxConcurrentRequests, config.DefaultMaxConcurrentRequests),
 	}
 	raw, err := store.Load(ctx)
 	if err != nil {

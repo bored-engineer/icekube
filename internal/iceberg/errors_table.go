@@ -69,7 +69,7 @@ func (s *Store) RecordError(ctx context.Context, namespace string, rec ErrorReco
 	defer batchRec.Release()
 
 	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			tbl, err = s.cat.LoadTable(ctx, ident)
 			if err != nil {
@@ -102,7 +102,7 @@ func (s *Store) RecordError(ctx context.Context, namespace string, rec ErrorReco
 		case <-time.After(backoff + jitter):
 		}
 	}
-	return fmt.Errorf("commit error append after %d attempts: %w", maxCommitRetries, lastErr)
+	return fmt.Errorf("commit error append after %d attempts: %w", s.maxCommitAttempts, lastErr)
 }
 
 func encodeErrorRecord(arrowSchema *arrow.Schema, rec ErrorRecord) arrow.RecordBatch {

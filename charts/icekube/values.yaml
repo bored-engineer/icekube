@@ -55,6 +55,7 @@ kubeconfig:
 # - "lease": deploys a Deployment with heartbeat Lease peer discovery + RBAC.
 shard:
   mode: statefulset
+  leaseDuration: 30s # "lease" mode: how long after its last renewal a pod counts as gone
 
 # Extra environment variables (e.g., AWS_REGION, S3/Iceberg credentials from Secrets).
 env: []
@@ -86,7 +87,25 @@ config:
   removalGrace: 1h # how long a cluster must be missing from the kubeconfig to count as removed
   metricsAddr: ":9090"
 
+  listPageSize: 500           # objects per request of a full list
+  kubeconfigPollInterval: 30s # in addition to file system events
+  reprobeInterval: 10m        # for clusters that lack some of the resources below
+  errorInterval: 15m          # how often an unchanged error is recorded in icekube_errors
+  maxStreamBackoff: 30s       # longest wait between attempts to stream a resource
+  maxClusterBackoff: 5m       # same, if a cluster times out or rejects the credentials
+  staleGrace: 10m             # how long requests must have kept failing for staleTTL to apply
+  orphanSweepInterval: 1h     # how often to look for clusters that are not configured anymore
+
+  # Iceberg properties of all tables, also used by the compactor. The defaults are:
+  #   write.target-file-size-bytes: 536870912         # 512 MiB
+  #   write.parquet.row-group-size-bytes: 134217728   # 128 MiB
+  #   write.parquet.compression-codec: zstd
+  # See "File Sizes and Table Properties" in the README for more. Entries of "resources"
+  # below can have their own tableProperties.
+  tableProperties: {}
+
   catalog:
+    maxCommitAttempts: 5 # if other pods or the compactor commit to the same table
     name: icekube
     namespace: k8s
     properties:
@@ -151,8 +170,8 @@ tolerations: []
 affinity: {}
 
 # Optional CronJob running `icekube compact` for compaction, daily snapshots,
-# retention, and Iceberg snapshot expiration. Days are closed one hour after
-# midnight UTC, so run it later than that.
+# retention, and Iceberg snapshot expiration. Schedule it later than closeGrace
+# after midnight UTC.
 compactor:
   enabled: false
   schedule: "0 2 * * *" # Daily at 02:00 UTC
@@ -160,7 +179,9 @@ compactor:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   retention: 168h        # 7d of history; live objects are always kept (0 disables)
-  minFiles: 2
+  minFiles: 2            # rewrite days with this many files below 75% of the target size
+  closeGrace: 1h         # when after midnight UTC a day is closed for its daily snapshot
+  maxAttempts: 5         # per commit, if others conflict with it
   expireSnapshots: 24h
   expireMetadata: 72h    # delete unreferenced *.metadata.json files (0 disables)
   retainLast: 1
@@ -183,6 +204,9 @@ discovery:
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   timeout: 8m # of the search; what is left then keeps its known clusters
+  searchTimeout: 2m # of each single account, region, project or cluster
+  maxConcurrentAccounts: 32 # searches per source in different accounts, regions or projects
+  maxConcurrentRequests: 8  # per source, for requests that share a rate limit
   activeDeadlineSeconds: 600 # must be longer than timeout, or nothing is written
   eks: []
   # - roleARN: arn:aws:iam::111111111111:role/icekube # optional, assumed first

@@ -41,6 +41,10 @@ spec:
                 - {{ .Values.compactor.minFiles | quote }}
                 - --retain-last
                 - {{ .Values.compactor.retainLast | quote }}
+                - --close-grace
+                - {{ .Values.compactor.closeGrace | quote }}
+                - --max-attempts
+                - {{ .Values.compactor.maxAttempts | quote }}
                 {{- if .Values.compactor.retention }}
                 - --retention
                 - {{ .Values.compactor.retention | quote }}

@@ -34,7 +34,7 @@ func (f *finder) findGKE(ctx context.Context, s config.GKESource) (out result) {
 		return out
 	}
 	if len(s.Clusters) > 0 {
-		return parallel(ctx, maxParallel, s.Clusters, func(ctx context.Context, id string) result {
+		return parallel(ctx, f.limits, f.limits.requests, s.Clusters, func(ctx context.Context, id string) result {
 			return f.listedGKE(ctx, tokens, id, s)
 		})
 	}
@@ -67,11 +67,11 @@ func (f *finder) findGKE(ctx context.Context, s config.GKESource) (out result) {
 			return nil
 		}
 	}
-	selected, failed := selectAccounts(ctx, slices.Collect(maps.Values(found)), s.AccountFilter, lookup)
+	selected, failed := selectAccounts(ctx, f.limits, slices.Collect(maps.Values(found)), s.AccountFilter, lookup)
 	out.add(failed)
 	projects = append(projects, selected...)
 	slices.Sort(projects)
-	out.add(parallel(ctx, maxParallelAccounts, slices.Compact(projects), func(ctx context.Context, project string) result {
+	out.add(parallel(ctx, f.limits, f.limits.accounts, slices.Compact(projects), func(ctx context.Context, project string) result {
 		return f.projectClusters(ctx, tokens, project, "", s)
 	}))
 	return out
@@ -111,7 +111,7 @@ func (f *finder) visibleProjects(ctx context.Context, tokens oauth2.TokenSource,
 		}
 		above := make(map[string]ancestors)
 		names := slices.Sorted(maps.Keys(examples))
-		for i, a := range each(ctx, maxParallel, names, func(ctx context.Context, parent string) ancestors {
+		for i, a := range each(ctx, f.limits, f.limits.requests, names, func(ctx context.Context, parent string) ancestors {
 			paths, err := f.projectAncestors(ctx, tokens, examples[parent])
 			return ancestors{paths, err}
 		}) {
@@ -123,16 +123,16 @@ func (f *finder) visibleProjects(ctx context.Context, tokens oauth2.TokenSource,
 			return found.err
 		}
 	}
-	selected, failed := selectAccounts(ctx, accounts, s.AccountFilter, lookup)
+	selected, failed := selectAccounts(ctx, f.limits, accounts, s.AccountFilter, lookup)
 	out.add(failed)
-	out.add(parallel(ctx, maxParallelAccounts, selected, func(ctx context.Context, project string) result {
+	out.add(parallel(ctx, f.limits, f.limits.accounts, selected, func(ctx context.Context, project string) result {
 		return f.projectClusters(ctx, tokens, project, numbers[project], s)
 	}))
 	return out
 }
 
 func (f *finder) searchProjects(ctx context.Context, tokens oauth2.TokenSource) ([]googleProject, error) {
-	ctx, cancel := limit(ctx)
+	ctx, cancel := f.limits.context(ctx)
 	defer cancel()
 	var projects []googleProject
 	query := url.Values{"pageSize": {"500"}}
@@ -176,7 +176,7 @@ func (f *finder) projectAncestors(ctx context.Context, tokens oauth2.TokenSource
 // projectsWithClusters avoids asking every project of an organization, most of which do
 // not even have the GKE API enabled.
 func (f *finder) projectsWithClusters(ctx context.Context, tokens oauth2.TokenSource, scope string) ([]filter.Account, error) {
-	ctx, cancel := limit(ctx)
+	ctx, cancel := f.limits.context(ctx)
 	defer cancel()
 	var projects []filter.Account
 	query := url.Values{"assetTypes": {"container.googleapis.com/Cluster"}, "pageSize": {"500"}}

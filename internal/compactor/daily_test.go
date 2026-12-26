@@ -224,7 +224,7 @@ func TestDailySnapshotModel(t *testing.T) {
 					}
 				}}
 				if _, err := CompactTable(context.Background(), cat, f.ident, Options{
-					Retention: 48 * time.Hour, DailySnapshots: true, Now: func() time.Time { return at },
+					Retention: 48 * time.Hour, DailySnapshots: true, CloseGrace: DefaultCloseGrace, Now: func() time.Time { return at },
 				}); err != nil {
 					t.Fatalf("step %d: %v", step, err)
 				}

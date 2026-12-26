@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -28,7 +29,9 @@ import (
 
 const (
 	CheckpointPrefix = "icekube.checkpoint."
-	maxCommitRetries = 5
+
+	// DefaultMaxCommitAttempts is how often a commit is tried if others conflict with it.
+	DefaultMaxCommitAttempts = 5
 )
 
 // ErrFenced is returned when another worker pod has already advanced the
@@ -62,7 +65,24 @@ func CheckpointKey(cluster string) string {
 // Store manages Apache Iceberg table lifecycle, additive schema evolution,
 // atomic data appends, and per-cluster checkpoint properties.
 type Store struct {
-	cat catalog.Catalog
+	cat               catalog.Catalog
+	maxCommitAttempts int
+	tableProperties   func(table.Identifier) map[string]string
+}
+
+// Options configures a Store. Zero values select the defaults.
+type Options struct {
+	MaxCommitAttempts int
+	// TableProperties returns the properties that a table should have, if any.
+	TableProperties func(table.Identifier) map[string]string
+}
+
+// Configure must be called before the store is used.
+func (s *Store) Configure(opts Options) {
+	if opts.MaxCommitAttempts > 0 {
+		s.maxCommitAttempts = opts.MaxCommitAttempts
+	}
+	s.tableProperties = opts.TableProperties
 }
 
 // Load opens an Iceberg catalog using iceberg-go's catalog registry (REST, SQL, etc.).
@@ -75,12 +95,12 @@ func Load(ctx context.Context, name string, props map[string]string) (*Store, er
 	if err != nil {
 		return nil, fmt.Errorf("load iceberg catalog %q: %w", name, err)
 	}
-	return &Store{cat: cat}, nil
+	return NewStore(cat), nil
 }
 
 // NewStore wraps an existing catalog.Catalog (useful for tests).
 func NewStore(cat catalog.Catalog) *Store {
-	return &Store{cat: cat}
+	return &Store{cat: cat, maxCommitAttempts: DefaultMaxCommitAttempts}
 }
 
 // Catalog returns the underlying Iceberg catalog.
@@ -107,6 +127,8 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 	if mode != "" {
 		props["icekube.mode"] = mode
 	}
+	set, _ := s.propertyChanges(ident, nil)
+	maps.Copy(props, set)
 	tbl, err := s.cat.LoadTable(ctx, ident)
 	if IsNotFound(err) {
 		// The namespace may exist although it cannot be created, e.g. for lack of
@@ -137,7 +159,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 	// Evolve schema additively if candidateSchema has new fields, retrying OCC conflicts
 	// when multiple clusters start up concurrently.
 	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			tbl, err = s.cat.LoadTable(ctx, ident)
 			if err != nil {
@@ -153,6 +175,9 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 		if err := txn.UpdateSchema(true, false).UnionByNameWith(candidateSchema).Commit(); err != nil {
 			return nil, fmt.Errorf("stage schema evolution for %v: %w", ident, err)
 		}
+		if err := s.stageProperties(tbl, txn); err != nil {
+			return nil, err
+		}
 		updated, err := txn.Commit(ctx)
 		if err == nil {
 			return updated, nil
@@ -166,7 +191,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 		case <-time.After(backoff + jitter):
 		}
 	}
-	return nil, fmt.Errorf("commit schema evolution for %v after %d attempts: %w", ident, maxCommitRetries, lastErr)
+	return nil, fmt.Errorf("commit schema evolution for %v after %d attempts: %w", ident, s.maxCommitAttempts, lastErr)
 }
 
 // ValidateTableMode prevents accidental reuse of history as current state.
@@ -303,7 +328,7 @@ func (s *Store) commitWithCheckpoint(
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(100*(1<<(attempt-1))) * time.Millisecond
 			jitter := time.Duration(rand.IntN(100)) * time.Millisecond
@@ -348,7 +373,7 @@ func (s *Store) commitWithCheckpoint(
 		}
 		lastErr = err
 	}
-	return nil, fmt.Errorf("commit failed after %d attempts: %w", maxCommitRetries, lastErr)
+	return nil, fmt.Errorf("commit failed after %d attempts: %w", s.maxCommitAttempts, lastErr)
 }
 
 // AppendWithCheckpoint atomically appends Arrow RecordBatches (or none for a
@@ -601,7 +626,7 @@ func (s *Store) DeleteClusterAt(ctx context.Context, observed *table.Table, clus
 		}
 		return nil
 	}
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond
 			select {
@@ -646,7 +671,7 @@ func (s *Store) DeleteClusterAt(ctx context.Context, observed *table.Table, clus
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("delete cluster %q from %v failed after %d attempts: %w", cluster, ident, maxCommitRetries, lastErr)
+	return fmt.Errorf("delete cluster %q from %v failed after %d attempts: %w", cluster, ident, s.maxCommitAttempts, lastErr)
 }
 
 func retainRecordsSeq(records []arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {

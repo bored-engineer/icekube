@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	crand "crypto/rand"
 	"errors"
@@ -102,8 +103,8 @@ func New(cfg *config.Config, store *icebergstore.Store, logger *slog.Logger) *Ru
 		cfg:             cfg,
 		store:           store,
 		logger:          logger,
-		reprobeInterval: 10 * time.Minute,
-		staleGrace:      10 * time.Minute,
+		reprobeInterval: cmp.Or(cfg.ReprobeInterval, config.DefaultReprobeInterval),
+		staleGrace:      cmp.Or(cfg.StaleGrace, config.DefaultStaleGrace),
 		clusters:        make(map[string]*activeCluster),
 		removed:         make(map[string]bool),
 		removedRetry:    time.Minute,
@@ -111,7 +112,7 @@ func New(cfg *config.Config, store *icebergstore.Store, logger *slog.Logger) *Ru
 		reconcileCh:     make(chan struct{}, 1),
 		lastErrors:      make(map[string]reportedError),
 		failingSince:    make(map[string]time.Time),
-		errorCooldown:   15 * time.Minute,
+		errorCooldown:   cmp.Or(cfg.ErrorInterval, config.DefaultErrorInterval),
 	}
 }
 
@@ -206,16 +207,14 @@ func (r *Runner) watchClusters(ctx context.Context, onChange func(map[string]con
 		Match:    r.cfg.MatchCluster,
 		ReloadCh: r.reloadCh,
 		Logger:   r.logger,
+
+		PollInterval: r.cfg.KubeconfigPollInterval,
 	}
 	if r.cfg.RemovalGrace != nil {
 		watcher.RemovalGrace = *r.cfg.RemovalGrace
 	}
 	return watcher.RunWithConfigured(ctx, onChange)
 }
-
-// orphanSweepInterval is how often checkpoints are scanned for clusters that are
-// no longer configured anywhere.
-const orphanSweepInterval = time.Hour
 
 // requestReconcile schedules a reconcile without blocking.
 func (r *Runner) requestReconcile() {
@@ -229,7 +228,7 @@ func (r *Runner) requestReconcile() {
 // kubeconfig and peer set. Running it separately from the Lease heartbeat keeps
 // slow shutdowns and tombstone scans from expiring this pod's Lease.
 func (r *Runner) reconcileLoop(ctx context.Context) {
-	ticker := time.NewTicker(orphanSweepInterval)
+	ticker := time.NewTicker(cmp.Or(r.cfg.OrphanSweepInterval, config.DefaultOrphanSweepInterval))
 	defer ticker.Stop()
 	swept := false
 	for {
@@ -602,6 +601,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 	// Probe cluster /version and aggregated API discovery (retrying until cluster is reachable).
 	var probe *k8s.ClusterProbe
 	backoff := time.Second
+	maxBackoff := cmp.Or(r.cfg.MaxClusterBackoff, config.DefaultMaxClusterBackoff)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -614,8 +614,8 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			break
 		}
 		reason, httpStatus := classifyError(err)
-		if (reason == "timeout" || httpStatus == 401 || httpStatus == 403) && backoff < 2*time.Minute {
-			backoff = 2 * time.Minute
+		if reason == "timeout" || httpStatus == 401 || httpStatus == 403 {
+			backoff = max(backoff, min(2*time.Minute, maxBackoff))
 		}
 		log.Error("cluster probe failed; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
 		r.recordErrorIfNeeded(ctx, entry.Name, config.ResourceConfig{}, "probe", err)
@@ -629,12 +629,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			continue
 		case <-time.After(jitteredBackoff(backoff)):
 		}
-		if backoff < 5*time.Minute {
-			backoff *= 2
-			if backoff > 5*time.Minute {
-				backoff = 5 * time.Minute
-			}
-		}
+		backoff = min(2*backoff, maxBackoff)
 	}
 
 	var wg sync.WaitGroup
@@ -749,6 +744,8 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 	ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 
 	backoff := time.Second
+	maxBackoff := cmp.Or(r.cfg.MaxStreamBackoff, config.DefaultMaxStreamBackoff)
+	maxClusterBackoff := cmp.Or(r.cfg.MaxClusterBackoff, config.DefaultMaxClusterBackoff)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -777,8 +774,8 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "commit", err)
 		} else if err != nil {
 			reason, httpStatus := classifyError(err)
-			if (reason == "timeout" || httpStatus == 401 || httpStatus == 403) && backoff < 5*time.Minute {
-				backoff = 5 * time.Minute
+			if reason == "timeout" || httpStatus == 401 || httpStatus == 403 {
+				backoff = max(backoff, maxClusterBackoff)
 			}
 			log.Error("stream loop error; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "stream", err)
@@ -791,8 +788,8 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 			return
 		case <-time.After(jitteredBackoff(backoff)):
 		}
-		if backoff < 30*time.Second {
-			backoff *= 2
+		if backoff < maxBackoff {
+			backoff = min(2*backoff, maxBackoff)
 		}
 	}
 }
@@ -919,10 +916,7 @@ func reasonFromStatus(code int) string {
 // errSchemaChanged ends a stream so that it restarts with the new schema.
 var errSchemaChanged = errors.New("openapi schema changed")
 
-const (
-	minReconnectDelay = 100 * time.Millisecond
-	maxReconnectDelay = 30 * time.Second
-)
+const minReconnectDelay = 100 * time.Millisecond
 
 func (r *Runner) runStreamOnce(
 	ctx context.Context,
@@ -989,6 +983,7 @@ func (r *Runner) runStreamOnce(
 		return err
 	}
 	client.SetTimeouts(r.cfg.ListPageTimeout, r.cfg.WatchTimeout)
+	client.SetListPageSize(r.cfg.ListPageSize)
 	var watchOpened atomic.Bool // whether the server accepted the current watch
 	client.SetOnWatchOpen(func() {
 		watchOpened.Store(true)
@@ -1037,6 +1032,7 @@ func (r *Runner) runStreamOnce(
 		bookmarkEvery = min(bookmarkEvery, max(r.cfg.StaleTTL/3, time.Millisecond))
 	}
 	var reconnectDelay time.Duration
+	maxReconnectDelay := cmp.Or(r.cfg.MaxStreamBackoff, config.DefaultMaxStreamBackoff)
 
 	// Watch loop.
 	for {

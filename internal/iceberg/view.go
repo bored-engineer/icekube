@@ -183,7 +183,7 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	// Streams for several clusters may evolve the table and refresh its view
 	// concurrently. Always use the latest table schema, and check again afterwards,
 	// so that a slower stream does not leave the view without newer columns.
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
 		if loadErr != nil {
 			return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)

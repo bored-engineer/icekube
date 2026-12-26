@@ -108,6 +108,18 @@ func runToken(args []string) {
 	}
 }
 
+func loadStore(ctx context.Context, cfg *config.Config) (*icebergstore.Store, error) {
+	store, err := icebergstore.Load(ctx, cfg.Catalog.Name, cfg.Catalog.Properties)
+	if err != nil {
+		return nil, err
+	}
+	store.Configure(icebergstore.Options{
+		MaxCommitAttempts: cfg.Catalog.MaxCommitAttempts,
+		TableProperties:   cfg.TablePropertiesOf,
+	})
+	return store, nil
+}
+
 // Validate the entire plan before any retention or expiration can run.
 func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config) error {
 	for _, rc := range cfg.Resources {
@@ -129,13 +141,19 @@ func runCompact(args []string, logger *slog.Logger) {
 	fs := flag.NewFlagSet("compact", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.yaml", "path to icekube YAML config file")
 	retention := fs.Duration("retention", 0, "drop history older than this duration, keeping live objects (0 disables)")
-	minFiles := fs.Int("min-files", 2, "minimum data files per cluster required to trigger pure bin-pack compaction")
+	minFiles := fs.Int("min-files", 2, "minimum data files below 75% of the target size for a partition to be rewritten")
 	expireOlder := fs.Duration("expire-snapshots", 0, "expire Iceberg snapshots older than this duration (0 disables expiration)")
 	retainLast := fs.Int("retain-last", 1, "minimum number of recent snapshots to keep when expiring snapshots")
 	expireMetadata := fs.Duration("expire-metadata", 0, "delete unreferenced table metadata files older than this duration (0 disables)")
+	closeGrace := fs.Duration("close-grace", compactor.DefaultCloseGrace, "how long after midnight UTC a day is closed for its daily snapshot")
+	maxAttempts := fs.Int("max-attempts", compactor.DefaultMaxAttempts, "how often to try a commit if others conflict with it")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		logger.Error("unexpected arguments", "args", fs.Args())
+		os.Exit(2)
+	}
+	if *closeGrace < 0 || *closeGrace >= 24*time.Hour {
+		logger.Error("invalid --close-grace: must be at least 0 and less than 24h", "value", *closeGrace)
 		os.Exit(2)
 	}
 
@@ -152,7 +170,7 @@ func runCompact(args []string, logger *slog.Logger) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	store, err := icebergstore.Load(ctx, cfg.Catalog.Name, cfg.Catalog.Properties)
+	store, err := loadStore(ctx, cfg)
 	if err != nil {
 		logger.Error("failed to load iceberg catalog", "catalog", cfg.Catalog.Name, "err", err)
 		os.Exit(1)
@@ -164,6 +182,8 @@ func runCompact(args []string, logger *slog.Logger) {
 	}
 	opts := compactor.Options{
 		Retention:                *retention,
+		CloseGrace:               *closeGrace,
+		MaxAttempts:              *maxAttempts,
 		MinFilesToCompact:        *minFiles,
 		ExpireSnapshotsOlderThan: *expireOlder,
 		RetainLastSnapshots:      *retainLast,
@@ -198,6 +218,11 @@ func runCompact(args []string, logger *slog.Logger) {
 		tblOpts.DailySnapshots = tgt.daily
 		if tgt.upsert {
 			tblOpts.Retention = 0 // These tables hold live state only.
+		}
+		if err := store.ApplyTableProperties(ctx, tgt.ident); err != nil {
+			logger.Error("failed to update table properties", "table", tgt.ident, "err", err)
+			failed = true
+			continue
 		}
 		stats, err := compactor.CompactTable(ctx, store.Catalog(), tgt.ident, tblOpts)
 		if err != nil {
@@ -262,7 +287,7 @@ func runStream(args []string, logger *slog.Logger) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	store, err := icebergstore.Load(ctx, cfg.Catalog.Name, cfg.Catalog.Properties)
+	store, err := loadStore(ctx, cfg)
 	if err != nil {
 		logger.Error("failed to load iceberg catalog", "catalog", cfg.Catalog.Name, "err", err)
 		os.Exit(1)
@@ -330,6 +355,8 @@ func runStream(args []string, logger *slog.Logger) {
 			Group:     cfg.Shard.LeaseGroup,
 			Self:      cfg.Owner,
 			Logger:    logger,
+
+			LeaseDuration: cfg.Shard.LeaseDuration,
 		})
 	}
 

@@ -112,7 +112,7 @@ func (f *fixture) upsert(cluster, uid, rv string) {
 func (f *fixture) daily(now time.Time) *TableStats {
 	f.t.Helper()
 	stats, err := CompactTable(context.Background(), f.cat, f.ident, Options{
-		Retention: 7 * 24 * time.Hour, DailySnapshots: true, Now: func() time.Time { return now },
+		Retention: 7 * 24 * time.Hour, DailySnapshots: true, CloseGrace: DefaultCloseGrace, Now: func() time.Time { return now },
 	})
 	if err != nil {
 		f.t.Fatalf("CompactTable: %v", err)

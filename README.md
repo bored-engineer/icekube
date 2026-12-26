@@ -122,6 +122,25 @@ resources:
 | `dailySnapshot` | same as `partitionByDay` | Have `icekube compact` write a `SNAPSHOT` row for every live object at the start of each UTC day. Consider disabling it for high-volume, short-lived resources such as Events. |
 | `coalesce` | `true` | Coalesce rapid updates for the same UID within a micro-batch. |
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
+| `flushInterval`, `maxBatchBytes` | global values | When to commit buffered events. |
+| `tableProperties` | — | Take precedence over the global [`tableProperties`](#file-sizes-and-table-properties). |
+
+### Tuning
+
+| Field | Default | Description |
+|---|---|---|
+| `listPageSize` | `500` | Objects per request of a full list. Lower it if objects are large or API servers struggle. |
+| `maxStreamBackoff` | `30s` | Longest wait between attempts to stream a resource. |
+| `maxClusterBackoff` | `5m` | Longest wait if a cluster cannot be reached, times out or rejects the credentials. |
+| `reprobeInterval` | `10m` | How often clusters that lack some of the `resources` are checked for them. |
+| `errorInterval` | `15m` | How often an unchanged error is recorded in `icekube_errors`. |
+| `kubeconfigPollInterval` | `30s` | How often the kubeconfig and the files it refers to are checked, in addition to file system events. |
+| `staleGrace` | `10m` | How long requests must have kept failing before `staleTTL` applies. |
+| `orphanSweepInterval` | `1h` | How often tables are checked for clusters that are not configured anymore. |
+| `shard.leaseDuration` | `30s` | How long after its last renewal a pod counts as gone in `lease` mode. Renewed every third of it. At least `5s`. |
+| `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many clusters share a table. |
+| `discovery.timeout`, `discovery.searchTimeout` | `8m`, `2m` | Time for all of `icekube discover`, and for each single account, region, project or cluster. |
+| `discovery.maxConcurrentAccounts`, `discovery.maxConcurrentRequests` | `32`, `8` | Simultaneous searches per source in different accounts, regions or projects, and simultaneous requests that share a rate limit. |
 
 ---
 
@@ -432,9 +451,33 @@ icekube compact \
 
 `--expire-metadata` deletes old `*.metadata.json` files that the table no longer references; every commit leaves one behind. Skip it if your catalog already cleans them up.
 
+`--close-grace` (default `1h`) and `--max-attempts` (default `5`) set when a day is closed for its [daily snapshot](#daily-snapshots), and how often a commit is tried if others conflict with it.
+
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`.
 
 Rows are sorted by namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `metadata.namespace` and `metadata.name` can also skip more of a large file.
+
+### File Sizes and Table Properties
+
+`tableProperties` sets [Iceberg table properties](https://iceberg.apache.org/docs/latest/configuration/#write-properties) on all tables, or on one if set for an entry of `resources`. Streams, `icekube compact` and other engines all follow them:
+
+```yaml
+tableProperties:
+  write.target-file-size-bytes: 268435456      # 256 MiB
+  write.parquet.row-group-size-bytes: 67108864 # 64 MiB
+```
+
+| Property | Default | Effect |
+|---|---|---|
+| `write.target-file-size-bytes` | `536870912` (512 MiB) | Compacted files are completed once they reach this size. |
+| `write.parquet.row-group-size-bytes` | `134217728` (128 MiB) | Smaller row groups let queries skip more, but compress worse. Files can only end after a row group, so keep this below the file size. |
+| `write.parquet.row-group-limit` | `1048576` | Rows per row group. |
+| `write.parquet.page-size-bytes` | `1048576` (1 MiB) | Row groups are measured in whole pages, so their size is not exact. |
+| `write.parquet.compression-codec`, `write.parquet.compression-level` | `zstd`, codec's default | For example `9` for smaller files at the cost of more CPU time. |
+
+- Properties are updated when a stream starts and before each compaction. One that is removed from the configuration is removed from the tables as well. Properties that icekube did not set are left alone.
+- `icekube compact` rewrites a partition once it has `--min-files` files smaller than 75% of the target size. After raising the target size, existing files are therefore merged, but after lowering it, larger files are not split.
+- Files written by streams are limited by `flushInterval` and `maxBatchBytes`, and usually much smaller.
 
 ### Daily snapshots
 
@@ -446,7 +489,7 @@ For `append` tables partitioned by day, each run writes a `SNAPSHOT` row for eve
 
 Filter on `__op != 'SNAPSHOT'` when counting or listing changes. In `_current`, an object that has not changed since the last snapshot shows `__op = 'SNAPSHOT'` and midnight as its `__ts`.
 
-Run the compactor at least daily, and later than 01:00 UTC: a day is closed one hour after it ends. Missed days are made up for by the next run. Until then history is kept longer and queries read more of it, but results stay correct. Only one compactor should run at a time.
+Run the compactor at least daily, and later than 01:00 UTC: a day is closed one hour after it ends (`--close-grace`). Missed days are made up for by the next run. Until then history is kept longer and queries read more of it, but results stay correct. Only one compactor should run at a time.
 
 With `dailySnapshot: false`, `--retention` removes superseded and deleted rows individually and keeps the latest row of every live object.
 

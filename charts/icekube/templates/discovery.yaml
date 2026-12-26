@@ -22,6 +22,9 @@ data:
       namespace: {{ .Release.Namespace }}
       key: {{ .Values.kubeconfig.key }}
       timeout: {{ .Values.discovery.timeout }}
+      searchTimeout: {{ .Values.discovery.searchTimeout }}
+      maxConcurrentAccounts: {{ int64 .Values.discovery.maxConcurrentAccounts }}
+      maxConcurrentRequests: {{ int64 .Values.discovery.maxConcurrentRequests }}
       {{- with .Values.discovery.eks }}
       eks:
         {{- toYaml . | nindent 8 }}

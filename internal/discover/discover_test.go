@@ -295,7 +295,6 @@ func TestEKSFailuresAreIsolated(t *testing.T) {
 	const all = "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main aws/444444444444/R-1/main"
 	const without444, without111 = "aws/111111111111/R-1/main aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main",
 		"aws/111111111111/R-2/main aws/222222222221/R-1/main aws/222222222221/R-2/main aws/222222222222/R-1/main aws/444444444444/R-1/main"
-	defer func(d time.Duration) { searchTimeout = d }(searchTimeout)
 	for i, tc := range []struct {
 		name, first, second string
 		faults              awsFaults
@@ -324,7 +323,7 @@ func TestEKSFailuresAreIsolated(t *testing.T) {
 			before, _ := os.ReadFile(path)
 			*faults = awsFaults{denied: region(tc.faults.denied), deleted: region(tc.faults.deleted), hangs: region(tc.faults.hangs)}
 			if tc.faults.hangs != "" {
-				searchTimeout = time.Second
+				sources = strings.Replace(sources, "discovery:\n", "discovery:\n  searchTimeout: 1s\n", 1)
 			}
 			got, err := run(t, sources, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.failures) || names(got) != region(tc.first) {

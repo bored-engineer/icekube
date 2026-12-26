@@ -106,7 +106,7 @@ func (s *Store) commitDaily(ctx context.Context, ident table.Identifier, key str
 		return nil
 	}
 	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -142,7 +142,7 @@ func (s *Store) commitDaily(ctx context.Context, ident table.Identifier, key str
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("commit %s for %v failed after %d attempts: %w", operation, ident, maxCommitRetries, lastErr)
+	return fmt.Errorf("commit %s for %v failed after %d attempts: %w", operation, ident, s.maxCommitAttempts, lastErr)
 }
 
 // appendNothing advances the main branch without adding rows.

@@ -29,7 +29,7 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 		base = []string{s.RoleARN}
 	}
 	if len(s.Clusters) > 0 {
-		return parallel(ctx, maxParallelAccounts, s.Clusters, func(ctx context.Context, id string) result {
+		return parallel(ctx, f.limits, f.limits.accounts, s.Clusters, func(ctx context.Context, id string) result {
 			return f.listedEKS(ctx, id, s, base)
 		})
 	}
@@ -42,7 +42,7 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 		accounts := s.Accounts
 		if len(accounts) == 0 {
 			var err error
-			if accounts, out, err = organizationAccounts(ctx, s, region, base); err != nil {
+			if accounts, out, err = f.organizationAccounts(ctx, s, region, base); err != nil {
 				out.fail(scope{provider: "eks"}, err)
 				return out
 			}
@@ -62,7 +62,7 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 		names []string
 		err   error
 	}
-	for i, r := range each(ctx, maxParallelAccounts, chains, func(ctx context.Context, roles []string) regions {
+	for i, r := range each(ctx, f.limits, f.limits.accounts, chains, func(ctx context.Context, roles []string) regions {
 		if len(s.Regions) > 0 {
 			return regions{names: s.Regions}
 		}
@@ -76,7 +76,7 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 			searches = append(searches, search{name, chains[i]})
 		}
 	}
-	out.add(parallel(ctx, maxParallelAccounts, searches, func(ctx context.Context, q search) result {
+	out.add(parallel(ctx, f.limits, f.limits.accounts, searches, func(ctx context.Context, q search) result {
 		return regionClusters(ctx, q.region, s.ExternalID, q.roles)
 	}))
 	return out
@@ -171,13 +171,13 @@ func enabledRegions(ctx context.Context, s config.EKSSource, roles []string) ([]
 }
 
 // organizationAccounts returns the selected accounts, and failures of single ones.
-func organizationAccounts(ctx context.Context, s config.EKSSource, region string, roles []string) ([]string, result, error) {
+func (f *finder) organizationAccounts(ctx context.Context, s config.EKSSource, region string, roles []string) ([]string, result, error) {
 	cfg, err := cloudauth.AWSConfig(ctx, region, s.ExternalID, roles...)
 	if err != nil {
 		return nil, result{}, err
 	}
 	client := organizations.NewFromConfig(cfg)
-	accounts, err := listAccounts(ctx, client)
+	accounts, err := listAccounts(ctx, f.limits, client)
 	if err != nil {
 		return nil, result{}, fmt.Errorf("list accounts of the organization: %w", err)
 	}
@@ -198,12 +198,12 @@ func organizationAccounts(ctx context.Context, s config.EKSSource, region string
 			return nil
 		}
 	}
-	ids, failed := selectAccounts(ctx, accounts, s.AccountFilter, lookup)
+	ids, failed := selectAccounts(ctx, f.limits, accounts, s.AccountFilter, lookup)
 	return ids, failed, nil
 }
 
-func listAccounts(ctx context.Context, client *organizations.Client) ([]filter.Account, error) {
-	ctx, cancel := limit(ctx)
+func listAccounts(ctx context.Context, l limits, client *organizations.Client) ([]filter.Account, error) {
+	ctx, cancel := l.context(ctx)
 	defer cancel()
 	var accounts []filter.Account
 	pages := organizations.NewListAccountsPaginator(client, &organizations.ListAccountsInput{})

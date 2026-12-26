@@ -50,7 +50,8 @@ jobs:
             --set shard.mode=lease \
             --set replicaCount=3 \
             --set kubeconfig.existingConfigMap=icekube-clusters \
-            --set compactor.enabled=true > /dev/null
+            --set compactor.enabled=true \
+            --set 'config.tableProperties.write\.target-file-size-bytes=268435456' > /dev/null
 
       - name: Render Cluster Discovery
         run: |

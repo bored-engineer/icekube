@@ -40,8 +40,18 @@ type Options struct {
 	// UTC day into the table itself, which must be partitioned by day.
 	DailySnapshots bool
 
-	// MinFilesToCompact is the number of data files a partition needs before it is
-	// rewritten, unless it has delete files or rows to prune. Defaults to 2.
+	// CloseGrace is how long after midnight UTC a day is closed for DailySnapshots.
+	// Streams whose clocks are behind, or whose commits or resyncs began before midnight,
+	// have to start over if it is closed too early. The command defaults to DefaultCloseGrace.
+	CloseGrace time.Duration
+
+	// MaxAttempts bounds how often a commit is tried if others conflict with it.
+	// Defaults to 5.
+	MaxAttempts int
+
+	// MinFilesToCompact is the number of data files below the target size (see
+	// smallFileRatio) a partition needs before it is rewritten, unless it has delete
+	// files or rows to prune. Defaults to 2.
 	MinFilesToCompact int
 
 	// ExpireSnapshotsOlderThan expires Iceberg snapshots older than this duration.
@@ -106,6 +116,10 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 		retainLast = 1
 	}
 
+	if opts.MaxAttempts <= 0 {
+		opts.MaxAttempts = DefaultMaxAttempts
+	}
+
 	stats := &TableStats{Table: strings.Join(ident, ".")}
 
 	tbl, err := cat.LoadTable(ctx, ident)
@@ -158,7 +172,7 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	}
 
 	if opts.ExpireSnapshotsOlderThan > 0 {
-		if err := expireSnapshotsWithRetry(ctx, cat, ident, opts.ExpireSnapshotsOlderThan, retainLast); err != nil {
+		if err := expireSnapshotsWithRetry(ctx, cat, ident, opts.ExpireSnapshotsOlderThan, retainLast, opts.MaxAttempts); err != nil {
 			errs = append(errs, err)
 		} else {
 			stats.SnapshotsExpired = true
@@ -182,9 +196,9 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 
 // expireSnapshotsWithRetry commits ExpireSnapshots with OCC conflict retries so
 // concurrent streaming writers do not fail the compaction job.
-func expireSnapshotsWithRetry(ctx context.Context, cat catalog.Catalog, ident table.Identifier, olderThan time.Duration, retainLast int) error {
+func expireSnapshotsWithRetry(ctx context.Context, cat catalog.Catalog, ident table.Identifier, olderThan time.Duration, retainLast, maxAttempts int) error {
 	var lastErr error
-	for attempt := 0; attempt < maxCompactAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -212,12 +226,18 @@ func expireSnapshotsWithRetry(ctx context.Context, cat catalog.Catalog, ident ta
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("commit ExpireSnapshots for %v failed after %d attempts: %w", ident, maxCompactAttempts, lastErr)
+	return fmt.Errorf("commit ExpireSnapshots for %v failed after %d attempts: %w", ident, maxAttempts, lastErr)
 }
 
-// maxCompactAttempts bounds how often one cluster is retried when concurrent
-// commits conflict with its rewrite.
-const maxCompactAttempts = 5
+const (
+	DefaultMaxAttempts = 5
+	DefaultCloseGrace  = time.Hour
+
+	// smallFileRatio is the share of the target size below which a file is small. Larger
+	// ones are left alone: a partition that needs several files would otherwise be
+	// rewritten by every run.
+	smallFileRatio = 0.75
+)
 
 type clusterCompactor struct {
 	cat      catalog.Catalog
@@ -276,7 +296,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 	}
 	defer cleanupPending()
 
-	for attempt := 0; attempt < maxCompactAttempts; attempt++ {
+	for attempt := 0; attempt < c.opts.MaxAttempts; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -347,7 +367,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("gave up after %d conflicting attempts: %w", maxCompactAttempts, lastErr)
+	return fmt.Errorf("gave up after %d conflicting attempts: %w", c.opts.MaxAttempts, lastErr)
 }
 
 func (c *clusterCompactor) commit(ctx context.Context, tbl *table.Table, cluster string, oldFiles, oldDeleteFiles, newFiles []iceberg.DataFile) error {
@@ -466,7 +486,8 @@ func (c *clusterCompactor) rewrite(
 		fileKeys, byDay = make([]partitionKey, len(oldFiles)), false
 	}
 	out := &rewrite{}
-	filesIn := make(map[partitionKey]int)
+	filesIn := make(map[partitionKey]int) // small ones
+	smallerThan := int64(smallFileRatio * float64(tbl.Properties().GetInt64(table.WriteTargetFileSizeBytesKey, table.WriteTargetFileSizeBytesDefault)))
 	expired := make(map[partitionKey]bool)
 	before := c.expiredBefore(tbl, cluster)
 	for i, key := range fileKeys {
@@ -477,7 +498,11 @@ func (c *clusterCompactor) rewrite(
 			out.rowsBefore += oldFiles[i].Count()
 			continue
 		}
-		filesIn[key]++
+		if oldFiles[i].FileSizeBytes() < smallerThan {
+			filesIn[key]++
+		} else {
+			filesIn[key] += 0 // the partition must be known even without any
+		}
 	}
 	dirty := make(map[partitionKey]bool)
 	for key, files := range filesIn {
@@ -579,9 +604,11 @@ func writeRecords(ctx context.Context, tbl *table.Table, sc *arrow.Schema, recs 
 			rec.Release()
 		}
 	}()
+	rowGroupBytes := tbl.Properties().GetInt64(table.ParquetRowGroupSizeBytesKey, table.ParquetRowGroupSizeBytesDefault)
 	var files []iceberg.DataFile
-	// WriteRecords releases each batch it consumes; recordSeq retains on yield.
-	for df, err := range table.WriteRecords(ctx, tbl, sc, recordSeq(recs...)) {
+	// WriteRecords releases each batch it consumes; slicedSeq hands over ownership. More
+	// than one worker would change the order of the rows.
+	for df, err := range table.WriteRecords(ctx, tbl, sc, slicedSeq(recs, rowGroupBytes/slicesPerRowGroup), table.WithMaxWriteWorkers(1)) {
 		if err != nil {
 			return nil, err
 		}
@@ -876,12 +903,25 @@ func takeRecordBatch(ctx context.Context, arrowTbl arrow.Table, indices []int64)
 	return rec, nil
 }
 
-func recordSeq(recs ...arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
+// slicesPerRowGroup is how precisely the target sizes are met.
+const slicesPerRowGroup = 8
+
+// slicedSeq yields recs in slices of about maxBytes. Iceberg only starts another row group
+// or file between two batches, so a single large one would ignore their target sizes.
+func slicedSeq(recs []arrow.RecordBatch, maxBytes int64) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		for _, rec := range recs {
-			rec.Retain()
-			if !yield(rec, nil) {
-				return
+			rows := rec.NumRows()
+			var bytes int64
+			for _, col := range rec.Columns() {
+				bytes += int64(col.Data().SizeInBytes())
+			}
+			slices := bytes/max(maxBytes, 1) + 1
+			size := max(rows/slices, 1)
+			for from := int64(0); from < rows; from += size {
+				if !yield(rec.NewSlice(from, min(from+size, rows)), nil) {
+					return
+				}
 			}
 		}
 	}

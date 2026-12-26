@@ -185,7 +185,7 @@ func (s *Store) RecordClusterProbe(
 	defer rec.Release()
 
 	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
 			tbl, err = s.cat.LoadTable(ctx, ident)
 			if err != nil {
@@ -215,7 +215,7 @@ func (s *Store) RecordClusterProbe(
 		case <-time.After(backoff + jitter):
 		}
 	}
-	return fmt.Errorf("commit cluster probe after %d attempts: %w", maxCommitRetries, lastErr)
+	return fmt.Errorf("commit cluster probe after %d attempts: %w", s.maxCommitAttempts, lastErr)
 }
 
 func encodeClusterProbe(

@@ -10,6 +10,12 @@ import (
 	"github.com/bored-engineer/icekube/internal/filter"
 )
 
+const (
+	DefaultSearchTimeout         = 2 * time.Minute
+	DefaultMaxConcurrentAccounts = 32
+	DefaultMaxConcurrentRequests = 8
+)
+
 // DiscoveryConfig configures "icekube discover", which writes a kubeconfig with the
 // clusters found in every source. Each list may have any number of entries, with
 // different identities, to cover several organizations.
@@ -21,6 +27,14 @@ type DiscoveryConfig struct {
 
 	// Timeout ends the search. What has not been searched by then counts as failed.
 	Timeout time.Duration `yaml:"timeout"`
+	// SearchTimeout is for each single account, region, project or cluster, so that one
+	// that does not respond cannot use up the time of all others.
+	SearchTimeout time.Duration `yaml:"searchTimeout"`
+	// MaxConcurrentAccounts limits simultaneous searches per source in different accounts,
+	// regions or projects, each of which has its own rate limits. MaxConcurrentRequests is
+	// for requests that share one.
+	MaxConcurrentAccounts int `yaml:"maxConcurrentAccounts"`
+	MaxConcurrentRequests int `yaml:"maxConcurrentRequests"`
 
 	EKS []EKSSource `yaml:"eks"`
 	GKE []GKESource `yaml:"gke"`
@@ -96,6 +110,15 @@ func (d *DiscoveryConfig) applyDefaults() error {
 	}
 	if d.Timeout <= 0 {
 		d.Timeout = DefaultDiscoveryTimeout
+	}
+	if d.SearchTimeout <= 0 {
+		d.SearchTimeout = DefaultSearchTimeout
+	}
+	if d.MaxConcurrentAccounts <= 0 {
+		d.MaxConcurrentAccounts = DefaultMaxConcurrentAccounts
+	}
+	if d.MaxConcurrentRequests <= 0 {
+		d.MaxConcurrentRequests = DefaultMaxConcurrentRequests
 	}
 	if d.Key == "" {
 		d.Key = "kubeconfig"

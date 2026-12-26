@@ -11,16 +11,12 @@ import (
 	"github.com/bored-engineer/icekube/internal/filter"
 )
 
-const (
-	// maxParallel bounds the simultaneous searches per source.
-	maxParallel = 8
-	// maxParallelAccounts is for searches of different accounts, projects or regions, each
-	// of which has its own rate limits.
-	maxParallelAccounts = 32
-)
-
-// searchTimeout keeps one unresponsive region from using up the time of all others.
-var searchTimeout = 2 * time.Minute
+// limits bounds the searches of a source.
+type limits struct {
+	timeout  time.Duration // of each search
+	accounts int           // simultaneous searches of different accounts, projects or regions
+	requests int           // simultaneous requests that may share a rate limit
+}
 
 // scope is a part of a cloud, from a whole provider down to a cluster. Empty fields
 // match anything.
@@ -101,21 +97,21 @@ func (r *result) mayStillExist(m cloudauth.Metadata) bool {
 	return failed > searched
 }
 
-func limit(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(ctx, searchTimeout, errors.New("search took too long"))
+func (l limits) context(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, l.timeout, errors.New("search took too long"))
 }
 
 // parallel calls search for each item, regardless of failures of the others.
-func parallel[T any](ctx context.Context, atOnce int, items []T, search func(context.Context, T) result) result {
+func parallel[T any](ctx context.Context, l limits, atOnce int, items []T, search func(context.Context, T) result) result {
 	var all result
-	for _, r := range each(ctx, atOnce, items, search) {
+	for _, r := range each(ctx, l, atOnce, items, search) {
 		all.add(r)
 	}
 	return all
 }
 
 // each calls fn for each item with a limited time, and returns the results in order.
-func each[T, R any](ctx context.Context, atOnce int, items []T, fn func(context.Context, T) R) []R {
+func each[T, R any](ctx context.Context, l limits, atOnce int, items []T, fn func(context.Context, T) R) []R {
 	results := make([]R, len(items))
 	slots := make(chan struct{}, atOnce)
 	var wg sync.WaitGroup
@@ -123,7 +119,7 @@ func each[T, R any](ctx context.Context, atOnce int, items []T, fn func(context.
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			ctx, cancel := limit(ctx)
+			ctx, cancel := l.context(ctx)
 			defer cancel()
 			results[i] = fn(ctx, item)
 		})
@@ -135,12 +131,12 @@ func each[T, R any](ctx context.Context, atOnce int, items []T, fn func(context.
 // selectAccounts returns the IDs of the accounts that the filter selects. If it needs
 // details that are not known yet, lookup adds them. Accounts for which that fails are
 // neither searched nor forgotten.
-func selectAccounts(ctx context.Context, accounts []filter.Account, f *filter.Accounts, lookup func(context.Context, *filter.Account) error) ([]string, result) {
+func selectAccounts(ctx context.Context, l limits, accounts []filter.Account, f *filter.Accounts, lookup func(context.Context, *filter.Account) error) ([]string, result) {
 	type decision struct {
 		selected bool
 		err      error
 	}
-	decisions := each(ctx, maxParallel, accounts, func(ctx context.Context, a filter.Account) decision {
+	decisions := each(ctx, l, l.requests, accounts, func(ctx context.Context, a filter.Account) decision {
 		if lookup != nil {
 			if err := lookup(ctx, &a); err != nil {
 				return decision{err: err}

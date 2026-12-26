@@ -18,14 +18,7 @@ import (
 	"github.com/bored-engineer/icekube/internal/schema"
 )
 
-const (
-	dayMicros = int64(24 * time.Hour / time.Microsecond)
-
-	// closeGrace is how long after midnight a day is closed. Streams whose clocks are
-	// behind, or whose commits or resyncs began before midnight, would have to start
-	// over if it was closed right away.
-	closeGrace = time.Hour
-)
+const dayMicros = int64(24 * time.Hour / time.Microsecond)
 
 func startOfDay(t time.Time) int64 {
 	return floorDiv(t.UnixMicro(), dayMicros) * dayMicros
@@ -42,7 +35,8 @@ func timeRange(from, to int64) iceberg.BooleanExpression {
 // missed run is made up for by the next one.
 func (c *clusterCompactor) snapshotDays(ctx context.Context, stats *TableStats) error {
 	store := icebergstore.NewStore(c.cat)
-	today := startOfDay(c.now.Add(-closeGrace))
+	store.Configure(icebergstore.Options{MaxCommitAttempts: c.opts.MaxAttempts})
+	today := startOfDay(c.now.Add(-c.opts.CloseGrace))
 	if err := store.CloseDays(ctx, c.ident, today); err != nil {
 		return err
 	}

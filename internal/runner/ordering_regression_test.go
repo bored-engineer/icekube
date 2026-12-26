@@ -56,7 +56,7 @@ func TestRestoreAfterPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	compact := func(at time.Time) {
-		_, err := compactor.CompactTable(c, cat, podsIdent, compactor.Options{DailySnapshots: true, Retention: 24 * time.Hour, Now: func() time.Time { return at }})
+		_, err := compactor.CompactTable(c, cat, podsIdent, compactor.Options{DailySnapshots: true, CloseGrace: compactor.DefaultCloseGrace, Retention: 24 * time.Hour, Now: func() time.Time { return at }})
 		if err != nil {
 			t.Fatal(err)
 		}

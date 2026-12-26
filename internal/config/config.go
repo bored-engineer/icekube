@@ -32,6 +32,16 @@ const (
 	DefaultWatchTimeout         = 5 * time.Minute
 	DefaultRemovalGrace         = time.Hour
 	DefaultDiscoveryTimeout     = 8 * time.Minute
+	DefaultListPageSize         = 500
+	DefaultReprobeInterval      = 10 * time.Minute
+	DefaultStaleGrace           = 10 * time.Minute
+	DefaultErrorInterval        = 15 * time.Minute
+	DefaultOrphanSweepInterval  = time.Hour
+	DefaultPollInterval         = 30 * time.Second
+	DefaultMaxStreamBackoff     = 30 * time.Second
+	DefaultMaxClusterBackoff    = 5 * time.Minute
+	DefaultLeaseDuration        = 30 * time.Second
+	minLeaseDuration            = 5 * time.Second
 	DefaultNamespace            = "k8s"
 	DefaultClusterName          = "in-cluster"
 )
@@ -59,6 +69,27 @@ type Config struct {
 	ProbeTimeout         time.Duration `yaml:"probeTimeout"`
 	ListPageTimeout      time.Duration `yaml:"listPageTimeout"`
 	WatchTimeout         time.Duration `yaml:"watchTimeout"`
+	// TableProperties are Iceberg table properties, e.g. for file and row group sizes, set
+	// on every table. What is not set here is left to the table, or else Iceberg's default.
+	TableProperties map[string]string `yaml:"tableProperties"`
+	// ListPageSize is the number of objects per request of a full list.
+	ListPageSize int64 `yaml:"listPageSize"`
+	// KubeconfigPollInterval is how often the kubeconfig and the files it refers to are
+	// checked for changes, in addition to file system events.
+	KubeconfigPollInterval time.Duration `yaml:"kubeconfigPollInterval"`
+	// ReprobeInterval is how often clusters that lack some of Resources are probed again.
+	ReprobeInterval time.Duration `yaml:"reprobeInterval"`
+	// ErrorInterval is how often an unchanged error is recorded in icekube_errors.
+	ErrorInterval time.Duration `yaml:"errorInterval"`
+	// MaxStreamBackoff limits the wait between attempts to stream a resource, and
+	// MaxClusterBackoff that for clusters that time out or reject the credentials.
+	MaxStreamBackoff  time.Duration `yaml:"maxStreamBackoff"`
+	MaxClusterBackoff time.Duration `yaml:"maxClusterBackoff"`
+	// StaleGrace is how long requests must have kept failing, in addition to StaleTTL.
+	StaleGrace time.Duration `yaml:"staleGrace"`
+	// OrphanSweepInterval is how often tables are checked for clusters that are not
+	// configured anywhere.
+	OrphanSweepInterval time.Duration `yaml:"orphanSweepInterval"`
 	// StaleTTL is the maximum duration since a cluster/resource's last successful
 	// sync before its live objects are synthetically deleted (0 disables).
 	StaleTTL time.Duration `yaml:"staleTTL"`
@@ -82,6 +113,8 @@ type ShardConfig struct {
 	// LeaseGroup separates independent deployments whose Leases share a namespace.
 	// It must be a valid label value.
 	LeaseGroup string `yaml:"leaseGroup"`
+	// LeaseDuration is how long after its last renewal a pod counts as gone.
+	LeaseDuration time.Duration `yaml:"leaseDuration"`
 }
 
 // CatalogConfig configures the Apache Iceberg catalog backend.
@@ -89,6 +122,8 @@ type CatalogConfig struct {
 	Name       string            `yaml:"name"`
 	Namespace  string            `yaml:"namespace"`
 	Properties map[string]string `yaml:"properties"`
+	// MaxCommitAttempts is how often a commit is tried if others conflict with it.
+	MaxCommitAttempts int `yaml:"maxCommitAttempts"`
 }
 
 // ResourceConfig defines a Kubernetes GVR to stream into an Iceberg table.
@@ -107,6 +142,8 @@ type ResourceConfig struct {
 	FlushInterval time.Duration `yaml:"flushInterval"`
 	MaxBatchBytes int64         `yaml:"maxBatchBytes"`
 	PreferJSON    bool          `yaml:"preferJSON"`
+	// TableProperties take precedence over those of Config.
+	TableProperties map[string]string `yaml:"tableProperties"`
 }
 
 // IsUpsert reports whether this resource uses Iceberg V2 Merge-on-Read upserts
@@ -283,6 +320,12 @@ func (c *Config) ApplyDefaults() error {
 			return fmt.Errorf("invalid shard ordinal %d for shard count %d", c.Shard.Ordinal, c.Shard.Count)
 		}
 	case "lease":
+		if c.Shard.LeaseDuration <= 0 {
+			c.Shard.LeaseDuration = DefaultLeaseDuration
+		}
+		if c.Shard.LeaseDuration < minLeaseDuration {
+			return fmt.Errorf("invalid shard.leaseDuration %v: must be at least %v", c.Shard.LeaseDuration, minLeaseDuration)
+		}
 		if c.Shard.LeaseNamespace == "" {
 			c.Shard.LeaseNamespace = "default"
 		}
@@ -320,6 +363,31 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.WatchTimeout <= 0 {
 		c.WatchTimeout = DefaultWatchTimeout
+	}
+	if c.ListPageSize <= 0 {
+		c.ListPageSize = DefaultListPageSize
+	}
+	if c.Catalog.MaxCommitAttempts <= 0 {
+		c.Catalog.MaxCommitAttempts = icebergstore.DefaultMaxCommitAttempts
+	}
+	for _, d := range []struct {
+		value *time.Duration
+		def   time.Duration
+	}{
+		{&c.KubeconfigPollInterval, DefaultPollInterval},
+		{&c.ReprobeInterval, DefaultReprobeInterval},
+		{&c.ErrorInterval, DefaultErrorInterval},
+		{&c.MaxStreamBackoff, DefaultMaxStreamBackoff},
+		{&c.MaxClusterBackoff, DefaultMaxClusterBackoff},
+		{&c.StaleGrace, DefaultStaleGrace},
+		{&c.OrphanSweepInterval, DefaultOrphanSweepInterval},
+	} {
+		if *d.value <= 0 {
+			*d.value = d.def
+		}
+	}
+	if err := checkTableProperties(c.TableProperties); err != nil {
+		return err
 	}
 	if err := c.Discovery.applyDefaults(); err != nil {
 		return err
@@ -368,6 +436,9 @@ func (c *Config) ApplyDefaults() error {
 		}
 		if r.ShouldSnapshotDaily() && !r.ShouldPartitionByDay() {
 			return fmt.Errorf("resource[%d]: dailySnapshot requires mode append and partitionByDay", i)
+		}
+		if err := checkTableProperties(r.TableProperties); err != nil {
+			return fmt.Errorf("resource[%d]: %w", i, err)
 		}
 		if r.FlushInterval <= 0 {
 			r.FlushInterval = c.FlushInterval

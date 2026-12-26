@@ -37,13 +37,13 @@ func (f *finder) findAKS(ctx context.Context, s config.AKSSource) (out result) {
 	}, &policy.ClientOptions{Transport: f.http, Retry: policy.RetryOptions{MaxRetries: 4, RetryDelay: f.retryWait}})
 
 	if len(s.Clusters) > 0 {
-		return parallel(ctx, maxParallel, s.Clusters, func(ctx context.Context, id string) result {
+		return parallel(ctx, f.limits, f.limits.requests, s.Clusters, func(ctx context.Context, id string) result {
 			return f.listedAKS(ctx, pipeline, id, s)
 		})
 	}
 	subscriptions := s.Subscriptions
 	if len(subscriptions) == 0 {
-		listCtx, cancel := limit(ctx)
+		listCtx, cancel := f.limits.context(ctx)
 		defer cancel()
 		all, err := listAzure[azureSubscription](listCtx, pipeline, f.azure+"/subscriptions?api-version="+subscriptionsVersion)
 		if err != nil {
@@ -58,9 +58,9 @@ func (f *finder) findAKS(ctx context.Context, s config.AKSSource) (out result) {
 			}
 			accounts = append(accounts, filter.Account{Provider: "aks", ID: sub.SubscriptionID, Name: sub.DisplayName, Tags: sub.Tags})
 		}
-		subscriptions, out = selectAccounts(ctx, accounts, s.AccountFilter, nil)
+		subscriptions, out = selectAccounts(ctx, f.limits, accounts, s.AccountFilter, nil)
 	}
-	out.add(parallel(ctx, maxParallel, subscriptions, func(ctx context.Context, subscription string) result {
+	out.add(parallel(ctx, f.limits, f.limits.requests, subscriptions, func(ctx context.Context, subscription string) result {
 		return f.subscriptionClusters(ctx, pipeline, subscription, s)
 	}))
 	return out

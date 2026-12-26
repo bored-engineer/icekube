@@ -62,6 +62,7 @@ type StreamClient struct {
 	preferJSON      bool
 	listPageTimeout time.Duration
 	watchTimeout    time.Duration
+	listPageSize    int64
 	watchGrace      time.Duration // how long past watchTimeout a server may keep a watch open
 	onWatchOpen     func()
 	unpaged         bool
@@ -86,6 +87,7 @@ func NewStreamClient(cfg *rest.Config, preferJSON bool) (*StreamClient, error) {
 		listPageTimeout: 30 * time.Second,
 		watchTimeout:    5 * time.Minute,
 		watchGrace:      30 * time.Second,
+		listPageSize:    defaultListPageSize,
 	}, nil
 }
 
@@ -162,6 +164,13 @@ func (c *StreamClient) SetTimeouts(listPageTimeout, watchTimeout time.Duration) 
 	}
 }
 
+// SetListPageSize configures how many objects ListAll requests at once.
+func (c *StreamClient) SetListPageSize(n int64) {
+	if n > 0 {
+		c.listPageSize = n
+	}
+}
+
 func (c *StreamClient) acceptHeader() string {
 	if c.preferJSON {
 		return acceptJSONOnly
@@ -214,7 +223,7 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 	for {
 		q := url.Values{}
 		if !c.unpaged {
-			q.Set("limit", fmt.Sprintf("%d", defaultListPageSize))
+			q.Set("limit", fmt.Sprintf("%d", c.listPageSize))
 		}
 		if continueToken != "" {
 			q.Set("continue", continueToken)

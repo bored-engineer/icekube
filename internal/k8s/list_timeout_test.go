@@ -98,3 +98,21 @@ func TestWatchCutMidEventEndsNormally(t *testing.T) {
 		t.Fatalf("protobuf: %v", err)
 	}
 }
+
+func TestListPageSize(t *testing.T) {
+	var limits []string
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		limits = append(limits, r.URL.Query().Get("limit"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"metadata":{"resourceVersion":"5"},"items":[]}`)
+	})
+	for _, size := range []int64{0, 50} {
+		c.SetListPageSize(size)
+		if _, err := c.ListAll(t.Context(), podsGVR, func(batch.Event) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(limits, ","); got != "500,50" {
+		t.Errorf("limits %s, want the default and 50", got)
+	}
+}

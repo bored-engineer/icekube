@@ -10,6 +10,7 @@ shard:
   ordinal: 0
   count: 1
   # leaseNamespace: icekube
+  # leaseDuration: 30s # how long after its last renewal a pod counts as gone
   # leaseGroup: my-release # set if several icekube deployments share leaseNamespace
 
 flushInterval: 30s
@@ -27,10 +28,31 @@ watchTimeout: 5m
 # removalGrace: 1h
 metricsAddr: ":9090"
 
+# Tuning; these are the defaults.
+# listPageSize: 500           # objects per request of a full list
+# kubeconfigPollInterval: 30s # in addition to file system events
+# reprobeInterval: 10m        # for clusters that lack some of the resources
+# errorInterval: 15m          # how often an unchanged error is recorded in icekube_errors
+# maxStreamBackoff: 30s       # longest wait between attempts to stream a resource
+# maxClusterBackoff: 5m       # same, if a cluster times out or rejects the credentials
+# staleGrace: 10m             # how long requests must have kept failing for staleTTL to apply
+# orphanSweepInterval: 1h     # how often to look for clusters that are not configured anymore
+
+# Iceberg properties of all tables, also used by "icekube compact"; these are the defaults.
+# Resources can have their own tableProperties.
+# tableProperties:
+#   write.target-file-size-bytes: 536870912
+#   write.parquet.row-group-size-bytes: 134217728
+#   write.parquet.compression-codec: zstd
+
 # Only used by "icekube discover", which writes a kubeconfig with the clusters it finds.
 # Each list can have several entries, e.g. one per organization.
 # discovery:
 #   configMap: icekube-clusters # in the namespace of the pod, or see --output
+#   timeout: 8m               # of everything
+#   searchTimeout: 2m         # of each single account, region, project or cluster
+#   maxConcurrentAccounts: 32 # searches per source in different accounts, regions or projects
+#   maxConcurrentRequests: 8  # per source, for requests that share a rate limit
 #   eks:
 #     - roleARN: arn:aws:iam::111111111111:role/icekube
 #       accountRole: icekube # assumed in every account of the organization
@@ -57,6 +79,7 @@ metricsAddr: ":9090"
 catalog:
   name: icekube
   namespace: k8s
+  # maxCommitAttempts: 5 # if other pods or the compactor commit to the same table
   properties:
     type: rest
     uri: http://localhost:8181
