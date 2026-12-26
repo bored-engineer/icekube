@@ -19,6 +19,7 @@ import (
 
 	"github.com/bored-engineer/icekube/internal/batch"
 	"github.com/bored-engineer/icekube/internal/encoder"
+	"github.com/bored-engineer/icekube/internal/metrics"
 )
 
 const (
@@ -181,25 +182,38 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 		}
 		req.Header.Set("Accept", c.acceptHeader())
 
+		reqStart := time.Now()
 		resp, err := c.httpClient.Do(req)
+		reqDur := time.Since(reqStart)
 		if err != nil {
+			metrics.RecordK8sRequest("LIST", http.MethodGet, 0, reqDur)
 			cancel()
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
 			lastErr = fmt.Errorf("list %s: %w", gvr.Resource, err)
+			if attempt+1 < maxListPageRetries {
+				metrics.RecordK8sRetry(http.MethodGet, 0)
+			}
 		} else {
+			metrics.RecordK8sRequest("LIST", http.MethodGet, resp.StatusCode, reqDur)
 			body, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			cancel()
 			if readErr != nil {
 				lastErr = fmt.Errorf("read list response %s: %w", gvr.Resource, readErr)
+				if attempt+1 < maxListPageRetries {
+					metrics.RecordK8sRetry(http.MethodGet, resp.StatusCode)
+				}
 			} else if resp.StatusCode == http.StatusOK {
 				return body, resp.Header.Get("Content-Type"), nil
 			} else if resp.StatusCode == http.StatusGone {
 				return nil, "", ErrGone
 			} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				lastErr = &HTTPError{Operation: "list", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
+				if attempt+1 < maxListPageRetries {
+					metrics.RecordK8sRetry(http.MethodGet, resp.StatusCode)
+				}
 			} else {
 				// Non-retryable 4xx (e.g., 401, 403, 404).
 				return nil, "", &HTTPError{Operation: "list", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
@@ -295,8 +309,10 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		metrics.RecordK8sRequest("WATCH", http.MethodGet, 0, 0)
 		return "", false, fmt.Errorf("watchlist %s: %w", gvr.Resource, err)
 	}
+	metrics.RecordK8sRequest("WATCH", http.MethodGet, resp.StatusCode, 0)
 	defer resp.Body.Close()
 
 	switch resp.StatusCode {
@@ -441,8 +457,10 @@ func (c *StreamClient) WatchFrom(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		metrics.RecordK8sRequest("WATCH", http.MethodGet, 0, 0)
 		return fmt.Errorf("watch %s: %w", gvr.Resource, err)
 	}
+	metrics.RecordK8sRequest("WATCH", http.MethodGet, resp.StatusCode, 0)
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusGone {

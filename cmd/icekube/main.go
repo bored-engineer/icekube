@@ -12,13 +12,13 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/table"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/bored-engineer/icekube/internal/compactor"
 	"github.com/bored-engineer/icekube/internal/config"
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
+	"github.com/bored-engineer/icekube/internal/metrics"
 	"github.com/bored-engineer/icekube/internal/runner"
 	"github.com/bored-engineer/icekube/internal/shard"
 )
@@ -138,7 +138,7 @@ func runStream(args []string, logger *slog.Logger) {
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/metrics", metrics.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))

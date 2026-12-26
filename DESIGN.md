@@ -281,11 +281,24 @@ icekube compact --config config.yaml \
 
 ## 9. Observability
 
-Served on `metricsAddr` (default `:9090`) at `/metrics` and `/healthz`:
-* `icekube_watch_events_total{cluster, gvk, type}`
-* `icekube_resync_total{cluster, gvk, reason}` (`cold_start`, `410_gone`)
-* `icekube_batch_flush_duration_seconds{cluster, gvk}` & `icekube_batch_flush_rows_total{cluster, gvk}`
-* `icekube_iceberg_commit_errors_total{cluster, gvk, reason}` (`fenced`, `commit_error`)
-* `icekube_wire_format_fallback_total{cluster, gvk, reason}` (`proto_skew`, `crd_unregistered`, `configured_json`)
+Served on `metricsAddr` (default `:9090`) at `/metrics` and `/healthz` using a dedicated Prometheus registry (strictly bounded `O(R)` cardinality—no `cluster`, `host`, or `url` labels, so active series stay flat regardless of cluster count or shard rebalancing; per-cluster diagnostics live in `icekube_clusters`, `icekube_errors`, and structured logs):
+
+**Standard Go & Process Collectors**:
+* `go_*` (curated MemStats, goroutines, GC duration, GOMEMLIMIT/GOGC/GOMAXPROCS), `process_*`, `go_build_info`
+
+**Kubernetes Client Metrics (`client-go` + `StreamClient`, without `host`/`url`)**:
+* `rest_client_requests_total{code, method}`
+* `rest_client_request_duration_seconds{verb}` (excluding long-lived `WATCH` streams)
+* `rest_client_rate_limiter_duration_seconds`
+* `rest_client_request_retries_total{code, method}`
+* `rest_client_exec_plugin_call_total{code, call_status}`
+
+**Custom `icekube_*` Metrics**:
+* `icekube_watch_events_total{gvk, type}`
+* `icekube_resync_total{gvk, reason}` (`cold_start`, `410_gone`)
+* `icekube_batch_flush_duration_seconds{gvk}` & `icekube_batch_flush_rows_total{gvk}`
+* `icekube_iceberg_commit_errors_total{gvk, reason}` (`fenced`, `commit_error`)
+* `icekube_stream_errors_total{phase, reason}` (`probe`, `discovery`, `stream`, `resync`)
+* `icekube_synthetic_deletes_total{reason}` (`cluster_removed`, `stale_ttl`)
 * `icekube_kubeconfig_reloads_total{result}` (`ok`, `error`)
-* `icekube_active_clusters`
+* `icekube_active_clusters` & `icekube_active_streams`

@@ -203,6 +203,7 @@ func (r *Runner) stopAll() {
 		<-act.done
 		delete(r.clusters, name)
 	}
+	metrics.ActiveClusters.Set(0)
 }
 
 // tombstoneRemovedCluster emits synthetic DELETED tombstones (__synthetic=true)
@@ -247,6 +248,7 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		if err := r.store.DeleteCluster(ctx, ident, cluster); err != nil {
 			log.Error("failed to delete cluster partition", "table", ident, "err", err)
 		} else {
+			metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
 			log.Info("deleted cluster partition from upsert table", "table", ident)
 		}
 		return
@@ -317,6 +319,7 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		log.Error("failed to commit synthetic DELETED tombstones", "table", ident, "err", commitErr)
 		return
 	}
+	metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
 	log.Info("synthesized DELETED tombstones",
 		"table", ident,
 		"deleted", len(events),
@@ -478,6 +481,7 @@ func (r *Runner) recordErrorIfNeeded(ctx context.Context, cluster string, rc con
 		return
 	}
 	reason, httpStatus := classifyError(err)
+	metrics.StreamErrorsTotal.WithLabelValues(phase, reason).Inc()
 	key := r.errorKey(cluster, rc)
 	now := time.Now().UTC()
 
@@ -567,6 +571,9 @@ func (r *Runner) runStreamOnce(
 	ident []string,
 	log *slog.Logger,
 ) error {
+	metrics.ActiveStreams.Inc()
+	defer metrics.ActiveStreams.Dec()
+
 	disc, err := discovery.NewDiscoveryClientForConfig(entry.RestConfig)
 	if err != nil {
 		return fmt.Errorf("create discovery client: %w", err)
@@ -590,16 +597,14 @@ func (r *Runner) runStreamOnce(
 	gvkLabel := rc.GVK().String()
 	protoDesc := encoder.DescriptorForGVK(rc.GVK())
 	preferJSON := rc.PreferJSON
-	if preferJSON {
-		metrics.WireFormatFallbackTotal.WithLabelValues(entry.Name, gvkLabel, "configured_json").Inc()
-	} else if protoDesc == nil {
+	if !preferJSON && protoDesc == nil {
 		preferJSON = true
-		metrics.WireFormatFallbackTotal.WithLabelValues(entry.Name, gvkLabel, "crd_unregistered").Inc()
-	} else if missing := encoder.FindMissingProtoFields(iceSchema, protoDesc); len(missing) > 0 {
-		log.Warn("cluster openapi schema has fields missing from compiled protobuf descriptor; falling back to JSON",
-			"missing_fields", missing)
-		preferJSON = true
-		metrics.WireFormatFallbackTotal.WithLabelValues(entry.Name, gvkLabel, "proto_skew").Inc()
+	} else if !preferJSON {
+		if missing := encoder.FindMissingProtoFields(iceSchema, protoDesc); len(missing) > 0 {
+			log.Warn("cluster openapi schema has fields missing from compiled protobuf descriptor; falling back to JSON",
+				"missing_fields", missing)
+			preferJSON = true
+		}
 	}
 
 	enc, err := encoder.NewBatchEncoder(tbl.Schema(), protoDesc)
@@ -620,7 +625,7 @@ func (r *Runner) runStreamOnce(
 
 	// Cold start: run full List.
 	if cp == nil || cp.RV == "" {
-		metrics.ResyncTotal.WithLabelValues(entry.Name, gvkLabel, "cold_start").Inc()
+		metrics.ResyncTotal.WithLabelValues(gvkLabel, "cold_start").Inc()
 		cp, err = r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log)
 		if err != nil {
 			return err
@@ -722,11 +727,11 @@ func (r *Runner) runStreamOnce(
 				if errors.Is(commitErr, icebergstore.ErrFenced) {
 					reason = "fenced"
 				}
-				metrics.CommitErrorsTotal.WithLabelValues(entry.Name, gvkLabel, reason).Inc()
+				metrics.CommitErrorsTotal.WithLabelValues(gvkLabel, reason).Inc()
 				return commitErr
 			}
-			metrics.BatchFlushDuration.WithLabelValues(entry.Name, gvkLabel).Observe(time.Since(start).Seconds())
-			metrics.BatchFlushRowsTotal.WithLabelValues(entry.Name, gvkLabel).Add(float64(len(events)))
+			metrics.BatchFlushDuration.WithLabelValues(gvkLabel).Observe(time.Since(start).Seconds())
+			metrics.BatchFlushRowsTotal.WithLabelValues(gvkLabel).Add(float64(len(events)))
 			r.clearError(entry.Name, rc)
 			bufMu.Lock()
 			cp = &nextCP
@@ -783,7 +788,7 @@ func (r *Runner) runStreamOnce(
 			rc.GVR(),
 			watchRV,
 			func(ev batch.Event) error {
-				metrics.WatchEventsTotal.WithLabelValues(entry.Name, gvkLabel, ev.Op).Inc()
+				metrics.WatchEventsTotal.WithLabelValues(gvkLabel, ev.Op).Inc()
 				bufMu.Lock()
 				buf.Add(ev)
 				shouldFlush := buf.ShouldFlush()
@@ -794,7 +799,7 @@ func (r *Runner) runStreamOnce(
 				return nil
 			},
 			func(rv string) error {
-				metrics.WatchEventsTotal.WithLabelValues(entry.Name, gvkLabel, "BOOKMARK").Inc()
+				metrics.WatchEventsTotal.WithLabelValues(gvkLabel, "BOOKMARK").Inc()
 				bufMu.Lock()
 				buf.SetBookmarkRV(rv)
 				bufMu.Unlock()
@@ -838,7 +843,7 @@ func (r *Runner) runStreamOnce(
 
 		if errors.Is(watchErr, k8s.ErrGone) {
 			log.Warn("watch returned 410 Gone; performing UID/RV diff resync", "old_rv", watchRV)
-			metrics.ResyncTotal.WithLabelValues(entry.Name, gvkLabel, "410_gone").Inc()
+			metrics.ResyncTotal.WithLabelValues(gvkLabel, "410_gone").Inc()
 			cp, err = r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log)
 			if err != nil {
 				return err
