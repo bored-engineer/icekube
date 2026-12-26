@@ -85,7 +85,7 @@ func TestCompactTableWithDailyArchive(t *testing.T) {
 		{UID: "uid-new", ResourceVersion: "40", Op: batch.OpAdded, ContentType: batch.ContentTypeJSON, Raw: []byte(`{"name":"app-2"}`)},
 	})
 	// Today: uid-today created.
-	_ = appendEvents(today, "50", cp2, []batch.Event{
+	cp3 := appendEvents(today, "50", cp2, []batch.Event{
 		{UID: "uid-today", ResourceVersion: "50", Op: batch.OpAdded, ContentType: batch.ContentTypeJSON, Raw: []byte(`{"name":"today-pod"}`)},
 	})
 
@@ -163,7 +163,7 @@ func TestCompactTableWithDailyArchive(t *testing.T) {
 	// MUST NOT overwrite Day 1's previously archived rows with only surviving long-lived rows!
 	day1Start := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
 	day3 := time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)
-	_ = appendEvents(day3, "60", nil, []batch.Event{
+	_ = appendEvents(day3, "60", cp3, []batch.Event{
 		{UID: "uid-day3", ResourceVersion: "60", Op: batch.OpAdded, ContentType: batch.ContentTypeJSON, Raw: []byte(`{"name":"day3-pod"}`)},
 	})
 

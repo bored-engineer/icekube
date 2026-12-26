@@ -1,10 +1,17 @@
 package schema
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 )
 
 const samplePodOpenAPI = `{
@@ -140,5 +147,27 @@ func TestTranslateOpenAPIV3Doc(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestOpenAPICancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/openapi/v3" {
+			_, _ = w.Write([]byte(`{"paths":{"api/v1":{"serverRelativeURL":"/openapi/v3/api/v1"}}}`))
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	client, err := discovery.NewDiscoveryClientForConfig(&rest.Config{Host: srv.URL, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = FetchGVKSchema(ctx, client, schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("cancellation after %v: %v", time.Since(start), err)
 	}
 }

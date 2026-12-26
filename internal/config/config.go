@@ -17,13 +17,14 @@ import (
 )
 
 const (
-	DefaultFlushInterval   = 30 * time.Second
-	DefaultMaxBatchBytes   = 32 * 1024 * 1024 // 32 MiB
-	DefaultBookmarkFlush   = 10 * time.Minute
-	DefaultProbeTimeout    = 10 * time.Second
-	DefaultListPageTimeout = 30 * time.Second
-	DefaultWatchTimeout    = 5 * time.Minute
-	DefaultNamespace       = "k8s"
+	DefaultFlushInterval        = 30 * time.Second
+	DefaultMaxConcurrentResyncs = 2
+	DefaultMaxBatchBytes        = 32 * 1024 * 1024 // 32 MiB
+	DefaultBookmarkFlush        = 10 * time.Minute
+	DefaultProbeTimeout         = 10 * time.Second
+	DefaultListPageTimeout      = 30 * time.Second
+	DefaultWatchTimeout         = 5 * time.Minute
+	DefaultNamespace            = "k8s"
 )
 
 // Config is the top-level icekube configuration loaded from YAML.
@@ -37,12 +38,13 @@ type Config struct {
 	Resources      []ResourceConfig `yaml:"resources"`
 
 	// Global defaults applied when per-resource fields are omitted.
-	FlushInterval   time.Duration `yaml:"flushInterval"`
-	MaxBatchBytes   int64         `yaml:"maxBatchBytes"`
-	BookmarkFlush   time.Duration `yaml:"bookmarkFlush"`
-	ProbeTimeout    time.Duration `yaml:"probeTimeout"`
-	ListPageTimeout time.Duration `yaml:"listPageTimeout"`
-	WatchTimeout    time.Duration `yaml:"watchTimeout"`
+	MaxConcurrentResyncs int           `yaml:"maxConcurrentResyncs"`
+	FlushInterval        time.Duration `yaml:"flushInterval"`
+	MaxBatchBytes        int64         `yaml:"maxBatchBytes"`
+	BookmarkFlush        time.Duration `yaml:"bookmarkFlush"`
+	ProbeTimeout         time.Duration `yaml:"probeTimeout"`
+	ListPageTimeout      time.Duration `yaml:"listPageTimeout"`
+	WatchTimeout         time.Duration `yaml:"watchTimeout"`
 	// StaleTTL is the maximum duration since a cluster/resource's last successful
 	// sync before its live objects are synthetically deleted (0 disables).
 	StaleTTL    time.Duration `yaml:"staleTTL"`
@@ -94,6 +96,13 @@ type ResourceConfig struct {
 // instead of an append-only CDC event log.
 func (r ResourceConfig) IsUpsert() bool {
 	return r.Mode == "upsert"
+}
+
+func (r ResourceConfig) EffectiveMode() string {
+	if r.IsUpsert() {
+		return "upsert"
+	}
+	return "append"
 }
 
 // GVR returns the GroupVersionResource for this entry.
@@ -254,6 +263,9 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.FlushInterval <= 0 {
 		c.FlushInterval = DefaultFlushInterval
+	}
+	if c.MaxConcurrentResyncs <= 0 {
+		c.MaxConcurrentResyncs = DefaultMaxConcurrentResyncs
 	}
 	if c.MaxBatchBytes <= 0 {
 		c.MaxBatchBytes = DefaultMaxBatchBytes

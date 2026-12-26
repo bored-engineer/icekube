@@ -65,6 +65,7 @@ type StreamClient struct {
 	watchGrace      time.Duration // how long past watchTimeout a server may keep a watch open
 	onWatchOpen     func()
 	unpaged         bool
+	skipWatchList   bool
 
 	clusterUIDOnce sync.Once
 	clusterUID     string
@@ -193,7 +194,6 @@ type jsonListResponse struct {
 		ResourceVersion string `json:"resourceVersion"`
 		Continue        string `json:"continue"`
 	} `json:"metadata"`
-	Items []json.RawMessage `json:"items"`
 }
 
 type jsonWatchEvent struct {
@@ -226,34 +226,17 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 		}
 
 		reqURL := c.baseURL + resourceURLPath(gvr) + "?" + q.Encode()
-		body, ct, err := c.fetchListPageWithRetry(ctx, gvr, reqURL)
+		rv, nextCont, err := c.fetchListPageWithRetry(ctx, gvr, reqURL, onItem)
 		if errors.Is(err, ErrGone) && continueToken != "" {
 			return "", ErrListExpired
 		}
 		if err != nil {
 			return "", err
 		}
-
-		if strings.HasPrefix(ct, batch.ContentTypeProtobuf) {
-			rv, nextCont, err := decodeProtoListPage(body, onItem)
-			if err != nil {
-				return "", err
-			}
-			if listRV == "" {
-				listRV = rv
-			}
-			continueToken = nextCont
-		} else {
-			rv, nextCont, err := decodeJSONListPage(body, onItem)
-			if err != nil {
-				return "", err
-			}
-			if listRV == "" {
-				listRV = rv
-			}
-			continueToken = nextCont
+		if listRV == "" {
+			listRV = rv
 		}
-
+		continueToken = nextCont
 		if continueToken == "" {
 			break
 		}
@@ -262,7 +245,7 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 	return listRV, nil
 }
 
-func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.GroupVersionResource, reqURL string) ([]byte, string, error) {
+func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.GroupVersionResource, reqURL string, onItem func(batch.Event) error) (string, string, error) {
 	timeout := c.listPageTimeout
 	if c.unpaged {
 		timeout *= 10 // the response holds every object instead of one page
@@ -273,9 +256,13 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 		req, err := http.NewRequestWithContext(pageCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			cancel()
-			return nil, "", err
+			return "", "", err
 		}
-		req.Header.Set("Accept", c.acceptHeader())
+		if c.unpaged {
+			req.Header.Set("Accept", acceptJSONOnly)
+		} else {
+			req.Header.Set("Accept", c.acceptHeader())
+		}
 
 		reqStart := time.Now()
 		resp, err := c.httpClient.Do(req)
@@ -284,7 +271,7 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 			metrics.RecordK8sRequest("LIST", http.MethodGet, 0, reqDur)
 			cancel()
 			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
+				return "", "", ctx.Err()
 			}
 			lastErr = fmt.Errorf("list %s: %w", gvr.Resource, err)
 			if attempt+1 < maxListPageRetries {
@@ -292,6 +279,14 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 			}
 		} else {
 			metrics.RecordK8sRequest("LIST", http.MethodGet, resp.StatusCode, reqDur)
+			// Never retry a partially delivered page in place. The runner
+			// discards all staged files on a streaming decode error.
+			if resp.StatusCode == http.StatusOK && !strings.HasPrefix(resp.Header.Get("Content-Type"), batch.ContentTypeProtobuf) {
+				rv, next, err := streamJSONList(resp.Body, onItem)
+				resp.Body.Close()
+				cancel()
+				return rv, next, err
+			}
 			body, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			cancel()
@@ -301,9 +296,9 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 					metrics.RecordK8sRetry(http.MethodGet, resp.StatusCode)
 				}
 			} else if resp.StatusCode == http.StatusOK {
-				return body, resp.Header.Get("Content-Type"), nil
+				return decodeProtoListPage(body, onItem)
 			} else if resp.StatusCode == http.StatusGone {
-				return nil, "", ErrGone
+				return "", "", ErrGone
 			} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 				lastErr = &HTTPError{Operation: "list", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
 				if attempt+1 < maxListPageRetries {
@@ -311,7 +306,7 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 				}
 			} else {
 				// Non-retryable 4xx (e.g., 401, 403, 404).
-				return nil, "", &HTTPError{Operation: "list", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
+				return "", "", &HTTPError{Operation: "list", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
 			}
 		}
 
@@ -320,12 +315,12 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 			jitter := time.Duration(rand.IntN(200)) * time.Millisecond
 			select {
 			case <-ctx.Done():
-				return nil, "", ctx.Err()
+				return "", "", ctx.Err()
 			case <-time.After(backoff + jitter):
 			}
 		}
 	}
-	return nil, "", lastErr
+	return "", "", lastErr
 }
 
 // decodeProtoListPage walks a typed <Kind>List protobuf message (e.g. PodList).
@@ -382,26 +377,70 @@ func decodeProtoListPage(body []byte, onItem func(batch.Event) error) (rv, cont 
 	return meta.ResourceVersion, meta.Continue, nil
 }
 
-func decodeJSONListPage(body []byte, onItem func(batch.Event) error) (rv, cont string, err error) {
+// streamJSONList decodes one object at a time, including when a paged
+// request expired and the retry must fetch the entire collection.
+func streamJSONList(r io.Reader, onItem func(batch.Event) error) (string, string, error) {
+	dec := json.NewDecoder(r)
 	var list jsonListResponse
-	if err := json.Unmarshal(body, &list); err != nil {
-		return "", "", fmt.Errorf("unmarshal json list: %w", err)
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return "", "", fmt.Errorf("invalid list header %v: %v", tok, err)
 	}
-	for _, item := range list.Items {
-		var hdr jsonMetaHeader
-		_ = json.Unmarshal(item, &hdr)
-		if err := onItem(batch.Event{
-			UID:             hdr.Metadata.UID,
-			ResourceVersion: hdr.Metadata.ResourceVersion,
-			Op:              batch.OpList,
-			ContentType:     batch.ContentTypeJSON,
-			Raw:             item,
-		}); err != nil {
+	seenItems := false
+	for dec.More() {
+		name, err := dec.Token()
+		if err != nil {
 			return "", "", err
 		}
+		switch name {
+		case "metadata":
+			if err := dec.Decode(&list.Metadata); err != nil {
+				return "", "", err
+			}
+		case "items":
+			tok, err := dec.Token()
+			if err != nil {
+				return "", "", err
+			}
+			seenItems = true
+			if tok == nil {
+				continue
+			}
+			if tok != json.Delim('[') {
+				return "", "", errors.New("expected list items array")
+			}
+			for dec.More() {
+				var item json.RawMessage
+				if err := dec.Decode(&item); err != nil {
+					return "", "", err
+				}
+				var hdr jsonMetaHeader
+				if err := json.Unmarshal(item, &hdr); err != nil {
+					return "", "", err
+				}
+				if err := onItem(batch.Event{UID: hdr.Metadata.UID, ResourceVersion: hdr.Metadata.ResourceVersion, Op: batch.OpList, ContentType: batch.ContentTypeJSON, Raw: item}); err != nil {
+					return "", "", err
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return "", "", err
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return "", "", err
+	}
+	if !seenItems || list.Metadata.ResourceVersion == "" {
+		return "", "", errors.New("incomplete Kubernetes list")
 	}
 	return list.Metadata.ResourceVersion, list.Metadata.Continue, nil
 }
+
+var ErrWatchListIncomplete = errors.New("initial watch did not complete")
 
 // WatchList streams the initial resource state using Kubernetes 1.30+ WatchList
 // (sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true),
@@ -417,6 +456,9 @@ func decodeJSONListPage(body []byte, onItem func(batch.Event) error) (rv, cont s
 // The stream is aborted if the server sends nothing for listPageTimeout, so a
 // half-open connection cannot block the caller forever.
 func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, bool, error) {
+	if c.skipWatchList {
+		return "", false, nil
+	}
 	q := url.Values{}
 	q.Set("watch", "true")
 	q.Set("sendInitialEvents", "true")
@@ -427,10 +469,13 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	defer cancel(nil)
 	idle := time.AfterFunc(c.listPageTimeout, func() { cancel(errWatchListIdle) })
 	defer idle.Stop()
+	// Ordinary watches may keep streaming forever without a sync bookmark.
+	absolute := time.AfterFunc(4*c.listPageTimeout, func() { cancel(errWatchListIdle) })
+	defer absolute.Stop()
 	timedOut := func() bool {
 		return ctx.Err() == nil && errors.Is(context.Cause(idleCtx), errWatchListIdle)
 	}
-	idleErr := fmt.Errorf("watchlist %s: no data received for %s: %w", gvr.Resource, c.listPageTimeout, context.DeadlineExceeded)
+	idleErr := fmt.Errorf("watchlist %s: initial sync timed out (idle limit %s): %w", gvr.Resource, c.listPageTimeout, context.DeadlineExceeded)
 
 	reqURL := c.baseURL + resourceURLPath(gvr) + "?" + q.Encode()
 	req, err := http.NewRequestWithContext(idleCtx, http.MethodGet, reqURL, nil)
@@ -466,9 +511,14 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 
 	ct := resp.Header.Get("Content-Type")
 	delivered := false
+	var callbackErr error
 	deliver := func(ev batch.Event) error {
 		delivered = true
-		return onItem(ev)
+		callbackErr = onItem(ev)
+		if errors.Is(callbackErr, ErrWatchListIncomplete) {
+			c.skipWatchList = true
+		}
+		return callbackErr
 	}
 	body := &idleTimeoutReader{r: resp.Body, timer: idle, timeout: c.listPageTimeout}
 	var rv string
@@ -477,13 +527,24 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	} else {
 		rv, err = readJSONWatchList(body, deliver)
 	}
+	if callbackErr != nil {
+		return "", true, callbackErr
+	}
+	if ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		c.skipWatchList = true
+		if !delivered {
+			return "", false, nil
+		}
+		return "", true, errors.Join(ErrWatchListIncomplete, err)
+	}
 	if err != nil && timedOut() {
 		if !delivered {
 			// The server accepted the request but never started the initial
 			// sync (e.g. it ignores sendInitialEvents); use a plain List.
 			return "", false, nil
 		}
-		return "", true, idleErr
+		c.skipWatchList = true
+		return "", true, errors.Join(ErrWatchListIncomplete, idleErr)
 	}
 	return rv, true, err
 }

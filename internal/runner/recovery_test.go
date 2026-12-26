@@ -388,3 +388,35 @@ func TestSkippedResourceStartsOnceServed(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestIncompleteWatchListDiscardsStagedFiles(t *testing.T) {
+	for _, mode := range []string{"append", "upsert"} {
+		t.Run(mode, func(t *testing.T) {
+			cat := newTestCatalog(t)
+			store := icebergstore.NewStore(cat)
+			r := newTestRunner(t, store, mode)
+			enc := ensurePods(t, store, mode == "append")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.URL.Path != "/api/v1/pods":
+					http.NotFound(w, req)
+				case req.URL.Query().Get("watch") == "true":
+					_, _ = w.Write([]byte(jsonWatchEvent("ADDED", "ghost", "2", "n")))
+				default:
+					_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"3"},"items":[{"metadata":{"uid":"kept","resourceVersion":"3"}}]}`))
+				}
+			}))
+			defer srv.Close()
+			rc := r.cfg.Resources[0]
+			rc.MaxBatchBytes = 1
+			cp, err := r.resyncFullList(t.Context(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows := tableRows(t, cat); cp.RV != "3" || len(rows) != 1 || !strings.Contains(rows[0], "kept") {
+				t.Fatalf("checkpoint=%+v rows=%v", cp, rows)
+			}
+		})
+	}
+}

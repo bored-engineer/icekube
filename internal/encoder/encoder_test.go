@@ -246,3 +246,24 @@ func TestBuildProtoDescriptorConcurrentAndPackedSlice(t *testing.T) {
 		t.Fatalf("expected unpacked supplementalGroups [1000 2000 3000], got %v", groups)
 	}
 }
+
+func TestOpaqueVersionsPreserveOrder(t *testing.T) {
+	sc, err := kschema.TranslateOpenAPIV3Doc([]byte(podTestOpenAPI), schema.GroupVersionKind{Version: "v1", Kind: "Pod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := NewBatchEncoder(sc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.ResumeOpaqueClock(100)
+	rec, err := enc.Encode("a", time.UnixMicro(99), []batch.Event{{UID: "x", ResourceVersion: "aaa", Op: batch.OpAdded}, {UID: "x", ResourceVersion: "bbb", Op: batch.OpDeleted}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Release()
+	ts := rec.Column(rec.Schema().FieldIndices(kschema.ColTS)[0]).(*array.Timestamp)
+	if ts.Value(0) != 101 || ts.Value(1) != 102 || enc.OpaqueClock() != 102 {
+		t.Fatalf("clock: %v", ts)
+	}
+}

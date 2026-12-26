@@ -12,7 +12,7 @@
 * **Multi-cluster & multi-resource**: Ingest arbitrary core Kubernetes resources (`Pod`, `Deployment`, `DaemonSet`, etc.) and CRDs from N clusters into unified per-resource Iceberg tables with an injected `__cluster` column.
 * **Full native schemas**: Preserve the complete structured Kubernetes object schema in Parquet/Iceberg (discovered via OpenAPI v3) for full columnar pruning, predicate pushdown, and compression.
 * **Exact recovery from `410 Gone`**: Recover cleanly from expired watch histories and cold starts without leaving behind stale ("ghost") deleted resources.
-* **Low, bounded memory**: Skip `client-go` `SharedInformer` full-cluster caches; memory scales strictly with micro-batch buffer size, not total cluster object count.
+* **Resync memory**. Each worker stages one chunk of Parquet data at a time. Append resyncs also retain UID state, and both modes retain file descriptors until commit. The default limit is two concurrent resyncs per process.
 * **Built-in maintenance & archival**: Works out of the box with managed Iceberg maintenance (e.g. Amazon S3 Tables, Polaris) and also ships a zero-JVM `icekube compact` subcommand for bin-packing, sorting, safe historical row pruning, self-contained daily archival, and snapshot expiration.
 
 ### Non-Goals
@@ -142,7 +142,7 @@ FROM (
     SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...,
            ROW_NUMBER() OVER (
                PARTITION BY __cluster, __uid
-               ORDER BY __rv DESC, __ts DESC
+               ORDER BY __rv DESC, __ts DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM k8s.core_pods
 ) t
@@ -154,7 +154,7 @@ Analysts inspecting live watch transitions can filter `WHERE NOT __synthetic`.
 ### 4.3 `mode: upsert` (Optional)
 * Maintains the current state of every live object directly in the table (no SQL view needed):
   * **Watch flushes**: Writes `ADDED`/`MODIFIED` rows as DataFiles and `(__cluster, __uid)` keys as Iceberg V2 Equality Delete files (`WriteEqualityDeletes`), committing both atomically via `NewRowDelta` + `SetProperties`.
-  * **Cold start & `410 Gone`**: Replaces the cluster partition atomically via `Overwrite` filtered to `__cluster == '<cluster>'` (zero Iceberg read-back, zero ghost rows, free compaction).
+  * **Cold start & `410 Gone`**: Stages Parquet files and replaces the cluster’s existing data and delete files with `ReplaceFiles`, or adds the files to an empty partition. The snapshot and checkpoint commit together.
   * **Cluster removal / `staleTTL`**: Drops the cluster partition via `Delete` filtered to `__cluster == '<cluster>'`.
 
 ---
@@ -172,7 +172,7 @@ Each cluster's cursor is persisted atomically in Iceberg Table Properties (survi
 * Bookmark RVs are carried forward in memory across watch reconnects (separately from the committed checkpoint to preserve optimistic fencing) and flushed to Iceberg every `bookmarkFlush` (default `10m`) so quiet resources stay ahead of etcd compaction.
 
 ### 5.2 `410 Gone` & Cold-Start Recovery (`mode: append`)
-`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries). If paging outlasts etcd's history (the `continue` token expires), it lists again in a single request. A `WatchList` stream that sends nothing for `listPageTimeout` is aborted. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
+`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries). If paging outlasts etcd's history (the `continue` token expires), it lists again in a single request. If the initial bookmark is missing after four times `listPageTimeout`, the stream stalls for one `listPageTimeout`, or the stream closes prematurely, the worker discards partial results and starts a fresh List. Unpaged retries stream JSON one object at a time. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
 
 ```mermaid
 sequenceDiagram
@@ -259,8 +259,8 @@ icekube/
 ### 7.2 Sharding & Optimistic Fencing
 * Spreads clusters across worker pods via **SHA-256 Rendezvous Hashing** (moving only `~1/N` clusters on scale):
   * **`shard.mode: statefulset`** (default): Deterministic shard ownership from pod ordinal and `shard.count` with zero coordination.
-  * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover). Leases left by killed pods are deleted an hour after their last renewal. Deployments sharing a namespace are kept apart by `shard.leaseGroup` (set to the release's full name by the chart), and a starting pod waits up to 30s for the first peer list before claiming clusters.
-* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` (`owner`, `rv`) under OCC retry; if another pod changed the checkpoint during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against.
+  * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover). Leases left by killed pods are deleted an hour after their last renewal. Deployments sharing a namespace are kept apart by `shard.leaseGroup` (set to the release's full name by the chart), and workers start only after successful peer discovery and Lease renewal. A timer cancels workers if either operation keeps failing for a Lease duration.
+* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` for existence, generation, owner, resource version, offset, cluster identity and opaque clock on each retry. Each new checkpoint has a random generation, including same-owner renewals. For opaque resource versions, the encoder advances the timestamp at least one microsecond per event and persists the clock in the checkpoint. If another pod changed the checkpoint during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against.
 
 ### 7.3 `staleTTL` & Backoff Hardening
 * Probe and stream retries use ±20% jittered exponential backoff (backing off to `2m–5m` on `401`/`403`/`timeout`, resetting to `1s` after healthy runs).
@@ -283,7 +283,7 @@ icekube compact --config config.yaml \
 
 * **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows by `(__uid, __rv)` (or `(__cluster, __ts)` for metadata tables) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers. Only partitions with at least `--min-files` files, delete files, or rows to prune are rewritten.
 * **Safe historical row pruning (`--retention`)**: Prunes superseded rows and `DELETED` tombstones older than `now - retention` while **always preserving** the latest row of every live object (and the latest cluster probe per `__cluster` in `icekube_clusters`). With `--archive-suffix`, the cutoff is aligned down to midnight UTC and the row describing each object alive at the cutoff is also kept, since the next archived day needs it for its baseline.
-* **Self-contained daily archival (`--archive-suffix`)**: Before pruning closed UTC days older than `--retention` from `append`-mode tables, writes each unarchived day `D` into `<namespace>.<table><suffix>` partitioned by `(day(__ts), identity(__cluster))`—starting with a `__synthetic = true` baseline snapshot of all objects alive at `D 00:00:00Z` followed by all events from day `D`. Days without any events still get a baseline-only partition. Previously archived days are never overwritten on re-runs.
+* **Self-contained daily archival (`--archive-suffix`)**: Before pruning closed UTC days older than `--retention` from `append`-mode tables, writes each unarchived day `D` into `<namespace>.<table><suffix>` partitioned by `(day(__ts), identity(__cluster))`—starting with a `__synthetic = true` baseline snapshot of all objects alive at `D 00:00:00Z` followed by all events from day `D`. Days without any events still get a baseline-only partition. The archive stores a per-cluster cutoff and fingerprint of the source rows expected to survive pruning. A mismatch triggers daily reconciliation, preserving archived events and repairing baselines. Events match by UID, RV, timestamp, operation and synthetic flag within each cluster, including multiplicity. Synthetic adds exactly at UTC midnight denote baselines. The encoder shifts ordinary synthetic adds at that instant forward one microsecond.
 * **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints. This includes the archive tables when `--archive-suffix` is set.
 * **Metadata file cleanup (`--expire-metadata`)**: Every commit, including checkpoint-only ones, leaves the previous `*.metadata.json` file behind. This deletes those older than the given age that are neither current nor in the table's metadata log (the last 100 by default). A file is only deleted if it carries the table's own UUID, so tables sharing a location are safe. Tables with `gc.enabled=false`, compressed metadata files, and metadata stored outside the table's location are left alone. The storage credentials need permission to list and delete.
 

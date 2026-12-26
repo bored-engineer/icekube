@@ -24,12 +24,13 @@ import (
 // BatchEncoder converts micro-batches of raw Kubernetes Protobuf or JSON events
 // into Arrow RecordBatches aligned with an Iceberg table schema.
 type BatchEncoder struct {
-	iceSchema   *iceberg.Schema
-	arrowSchema *arrow.Schema
-	protoDesc   *ProtoDescriptor
-	alloc       memory.Allocator
-	typeMeta    map[string]any // apiVersion/kind defaults, see SetGVK
-	rvOffset    int64          // see SetRVOffset
+	iceSchema    *iceberg.Schema
+	arrowSchema  *arrow.Schema
+	protoDesc    *ProtoDescriptor
+	alloc        memory.Allocator
+	typeMeta     map[string]any // apiVersion/kind defaults, see SetGVK
+	opaqueMicros int64
+	rvOffset     int64 // see SetRVOffset
 }
 
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
@@ -61,6 +62,11 @@ func (e *BatchEncoder) SetRVOffset(offset int64) {
 	e.rvOffset = offset
 }
 
+// ResumeOpaqueClock preserves watch order when resource versions cannot
+// be compared numerically, including across restarts and resync chunks.
+func (e *BatchEncoder) ResumeOpaqueClock(last int64) { e.opaqueMicros = max(e.opaqueMicros, last) }
+func (e *BatchEncoder) OpaqueClock() int64           { return e.opaqueMicros }
+
 // ArrowSchema returns the Arrow schema produced by this encoder.
 func (e *BatchEncoder) ArrowSchema() *arrow.Schema {
 	return e.arrowSchema
@@ -91,7 +97,18 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(rv)
 		rb.Field(topIdx[kschema.ColOp]).(*array.StringBuilder).Append(ev.Op)
 		rb.Field(topIdx[kschema.ColSynthetic]).(*array.BooleanBuilder).Append(ev.Synthetic)
-		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(syncedTS)
+		ts := syncedTS
+		if rv == 0 {
+			ts = max(ts, arrow.Timestamp(e.opaqueMicros+1))
+		}
+		// Exact midnight synthetic adds are reserved for archive baselines.
+		if ev.Synthetic && ev.Op == batch.OpAdded && ts%86400000000 == 0 {
+			ts++
+		}
+		if rv == 0 {
+			e.opaqueMicros = int64(ts)
+		}
+		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(ts)
 
 		// 2. Write Kubernetes object payload columns (all NULL for synthetic DELETED tombstones).
 		switch {

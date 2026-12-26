@@ -137,3 +137,36 @@ func TestWatchListIdleTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestBusyWatchListHasAbsoluteDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for {
+			if _, err := w.Write([]byte(`{"type":"ADDED","object":{"metadata":{"uid":"x","resourceVersion":"1"}}}`)); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	c, err := NewStreamClient(&rest.Config{Host: srv.URL}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.listPageTimeout = 80 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var got []seenEvent
+	gvr := schema.GroupVersionResource{Version: "v1", Resource: "pods"}
+	_, _, err = c.WatchList(ctx, gvr, collect(&got))
+	if !errors.Is(err, ErrWatchListIncomplete) || len(got) < 2 {
+		t.Fatalf("got %d events, err=%v", len(got), err)
+	}
+	if _, supported, err := c.WatchList(ctx, gvr, collect(&got)); supported || err != nil {
+		t.Fatalf("did not fallback: %v %v", supported, err)
+	}
+}

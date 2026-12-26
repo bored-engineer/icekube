@@ -81,16 +81,29 @@ func (f *fixture) append(ts time.Time, uid, rv, op string) {
 	f.t.Helper()
 	rec := f.record("a", ts, uid, rv, op)
 	defer rec.Release()
-	if _, err := f.store.AppendWithCheckpoint(context.Background(), f.ident, "a", []arrow.RecordBatch{rec}, nil, icebergstore.Checkpoint{RV: rv, Owner: "o"}); err != nil {
+	prev := f.checkpoint("a")
+	if _, err := f.store.AppendWithCheckpoint(context.Background(), f.ident, "a", []arrow.RecordBatch{rec}, prev, icebergstore.Checkpoint{RV: rv, Owner: "o"}); err != nil {
 		f.t.Fatalf("append: %v", err)
 	}
+}
+
+func (f *fixture) checkpoint(cluster string) *icebergstore.Checkpoint {
+	tbl, err := f.cat.LoadTable(context.Background(), f.ident)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	cp, err := icebergstore.ReadCheckpoint(tbl, cluster)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return cp
 }
 
 func (f *fixture) upsert(cluster, uid, rv string) {
 	f.t.Helper()
 	rec := f.record(cluster, dec(10, 0), uid, rv, batch.OpAdded)
 	defer rec.Release()
-	if _, err := f.store.UpsertWithCheckpoint(context.Background(), f.ident, cluster, []arrow.RecordBatch{rec}, []string{uid}, nil, icebergstore.Checkpoint{RV: rv, Owner: "o"}); err != nil {
+	if _, err := f.store.UpsertWithCheckpoint(context.Background(), f.ident, cluster, []arrow.RecordBatch{rec}, []string{uid}, f.checkpoint(cluster), icebergstore.Checkpoint{RV: rv, Owner: "o"}); err != nil {
 		f.t.Fatalf("upsert: %v", err)
 	}
 }
@@ -215,5 +228,36 @@ func TestUpsertCompactionRetriesConflicts(t *testing.T) {
 			}
 			assertRows(t, f.rows(f.ident), []string{"10T00 x@2 ADDED", "10T00 y@12 ADDED"})
 		})
+	}
+}
+
+func TestLateEventsRepairArchiveAndBaselines(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(9, 10), "p", "1", batch.OpAdded)
+	f.append(dec(9, 11), "p", "2", batch.OpModified)
+	f.archive(dec(19, 2))
+	f.append(dec(9, 12), "p", "3", batch.OpDeleted)
+	f.append(dec(10, 3), "q", "4", batch.OpAdded)
+	f.append(dec(10, 4), "q", "5", batch.OpDeleted)
+	for range 2 {
+		f.archive(dec(19, 2))
+		assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{
+			"09T10 p@1 ADDED", "09T11 p@2 MODIFIED", "09T12 p@3 DELETED", "10T03 q@4 ADDED", "10T04 q@5 DELETED",
+		})
+	}
+}
+func TestArchiveRefusesUnmarkedDestination(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(9, 10), "p", "1", batch.OpAdded)
+	tbl, err := f.cat.LoadTable(t.Context(), f.ident)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.EnsureTable(t.Context(), ArchiveTableIdent(f.ident, "_archive"), tbl.Schema(), true); err != nil {
+		t.Fatal(err)
+	}
+	_, err = CompactTable(t.Context(), f.cat, f.ident, Options{Retention: 24 * time.Hour, ArchiveSuffix: "_archive", Now: func() time.Time { return dec(15, 0) }})
+	if err == nil {
+		t.Fatal("accepted unrelated table")
 	}
 }

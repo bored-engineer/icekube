@@ -34,6 +34,7 @@ config:
   clusterInclude: []
   clusterExclude: []
   flushInterval: 30s
+  maxConcurrentResyncs: 2
   maxBatchBytes: 33554432
   bookmarkFlush: 10m
   probeTimeout: 10s

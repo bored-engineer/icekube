@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -50,23 +51,60 @@ func (d *LeasePeerDiscoverer) Run(ctx context.Context, onPeers func([]string)) e
 		renewInt = leaseDur / 3
 	}
 
+	var mu sync.Mutex
 	var lastPeers []string
-	syncOnce := func() {
-		// A hung request must not outlast the Lease; give up and try again.
-		ctx, cancel := context.WithTimeout(ctx, renewInt)
-		defer cancel()
-		if err := d.renewSelf(ctx, leaseDur); err != nil {
-			logger.Warn("failed to renew peer heartbeat lease", "self", d.Self, "err", err)
+	var expiry *time.Timer
+	var validUntil time.Time
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if expiry != nil {
+			expiry.Stop()
 		}
-		peers, err := d.listLivePeers(ctx, leaseDur)
+		validUntil = time.Time{}
+	}()
+	syncOnce := func() {
+		started := time.Now()
+		request, cancel := context.WithTimeout(ctx, renewInt)
+		defer cancel()
+		// A worker that cannot discover peers must stop advertising itself,
+		// otherwise healthy peers keep assigning it clusters it cannot serve.
+		peers, err := d.listLivePeers(request, leaseDur)
 		if err != nil {
-			logger.Warn("failed to list live peer leases", "err", err)
+			logger.Warn("failed to list peer leases", "err", err)
 			return
 		}
+		if err := d.renewSelf(request, leaseDur); err != nil {
+			logger.Warn("failed to renew peer heartbeat lease", "self", d.Self, "err", err)
+			return
+		}
+		// The list predates our successful create or renewal.
 		if !slices.Contains(peers, d.Self) {
 			peers = append(peers, d.Self)
 			slices.Sort(peers)
 		}
+		// Expire independently of blocked API requests. Only a successful renewal
+		// and a complete peer list authorize work.
+		until := started.Add(leaseDur)
+		mu.Lock()
+		defer mu.Unlock()
+		if !time.Now().Before(until) {
+			return
+		}
+		if expiry != nil {
+			expiry.Stop()
+		}
+		validUntil = until
+		expiry = time.AfterFunc(time.Until(until), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if !validUntil.Equal(until) {
+				return
+			}
+			lastPeers = nil
+			logger.Warn("lease peer discovery expired, relinquishing clusters")
+			onPeers(nil)
+		})
 		if !slices.Equal(peers, lastPeers) {
 			lastPeers = peers
 			logger.Info("updated live peer set", "peers", peers)
@@ -107,7 +145,7 @@ func (d *LeasePeerDiscoverer) leaseName() string {
 func (d *LeasePeerDiscoverer) renewSelf(ctx context.Context, leaseDur time.Duration) error {
 	leases := d.Client.CoordinationV1().Leases(d.Namespace)
 	now := metav1.NewMicroTime(time.Now().UTC())
-	durSec := int32(leaseDur.Seconds())
+	durSec := max(1, int32((leaseDur+time.Second-1)/time.Second))
 
 	existing, err := leases.Get(ctx, d.leaseName(), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {

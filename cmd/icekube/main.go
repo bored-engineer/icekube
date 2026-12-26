@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -32,6 +35,46 @@ func main() {
 		return
 	}
 	runStream(os.Args[1:], logger)
+}
+
+// Validate the entire plan before any retention or expiration can run.
+func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config, suffix string) error {
+	reserved := map[string]bool{icebergstore.ClustersTableName: true, icebergstore.ErrorsTableName: true}
+	for _, rc := range cfg.Resources {
+		id := rc.EffectiveTableIdent(cfg.Catalog.Namespace)
+		reserved[strings.ToLower(id[1])] = true
+		if !rc.IsUpsert() {
+			reserved[strings.ToLower(icebergstore.CurrentStateViewIdent(id)[1])] = true
+		}
+	}
+	for _, rc := range cfg.Resources {
+		id := rc.EffectiveTableIdent(cfg.Catalog.Namespace)
+		if suffix != "" && !rc.IsUpsert() {
+			dest := compactor.ArchiveTableIdent(id, suffix)
+			if reserved[strings.ToLower(dest[1])] {
+				return fmt.Errorf("archive destination %v collides with an existing target", dest)
+			}
+			tbl, err := cat.LoadTable(ctx, dest)
+			if err == nil {
+				if err := compactor.CheckArchive(tbl, strings.Join(id, ".")); err != nil {
+					return err
+				}
+			} else if !errors.Is(err, catalog.ErrNoSuchTable) {
+				return err
+			}
+		}
+		tbl, err := cat.LoadTable(ctx, id)
+		if errors.Is(err, catalog.ErrNoSuchTable) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := icebergstore.ValidateTableMode(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runCompact(args []string, logger *slog.Logger) {
@@ -63,6 +106,10 @@ func runCompact(args []string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 
+	if err := validateCompactTargets(ctx, store.Catalog(), cfg, *archiveSuffix); err != nil {
+		logger.Error("invalid compaction targets", "err", err)
+		os.Exit(1)
+	}
 	opts := compactor.Options{
 		Retention:                *retention,
 		ArchiveSuffix:            *archiveSuffix,

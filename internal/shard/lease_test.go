@@ -2,13 +2,17 @@ package shard
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestLeasePeerDiscoverer(t *testing.T) {
@@ -71,5 +75,32 @@ func TestLeasePeerDiscoverer(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for peer discovery")
+	}
+}
+
+func TestLeaseRenewalFailureRelinquishesThenRecovers(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	var fail atomic.Bool
+	client.PrependReactor("update", "leases", func(ktesting.Action) (bool, runtime.Object, error) {
+		if fail.Load() {
+			return true, nil, errors.New("forbidden")
+		}
+		return false, nil, nil
+	})
+	d := &LeasePeerDiscoverer{Client: client, Self: "pod", Namespace: "test", LeaseDuration: 200 * time.Millisecond, RenewInterval: 20 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	changes := make(chan []string, 5)
+	go func() { _ = d.Run(ctx, func(peers []string) { changes <- peers }) }()
+	for _, want := range [][]string{{"pod"}, nil, {"pod"}} {
+		select {
+		case got := <-changes:
+			if !slices.Equal(got, want) {
+				t.Fatalf("got %v want %v", got, want)
+			}
+			fail.Store(len(want) > 0)
+		case <-ctx.Done():
+			t.Fatalf("waiting for peers %v", want)
+		}
 	}
 }

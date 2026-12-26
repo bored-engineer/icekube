@@ -41,14 +41,16 @@ func TestIsFenced(t *testing.T) {
 		cur  *Checkpoint
 		want bool
 	}{
-		"no checkpoint":              {nil, false},
-		"own commit":                 {&Checkpoint{RV: "2000", Owner: "me"}, false},
-		"takeover, nothing new":      {&Checkpoint{RV: "1000", Owner: "other"}, false},
+		"same cursor":                {mine, false},
+		"new generation":             {&Checkpoint{RV: "1000", Owner: "me", Generation: "next"}, true},
+		"no checkpoint":              {nil, true},
+		"stale same owner":           {&Checkpoint{RV: "2000", Owner: "me"}, true},
+		"owner changed":              {&Checkpoint{RV: "1000", Owner: "other"}, true},
 		"other advanced":             {&Checkpoint{RV: "1001", Owner: "other"}, true},
 		"other rebuilt at lower rv":  {&Checkpoint{RV: "50", Owner: "other"}, true},
 		"other raised the rv offset": {&Checkpoint{RV: "1000", RVOffset: 9, Owner: "other"}, true},
 	} {
-		if got := isFenced(tc.cur, mine, "me"); got != tc.want {
+		if got := isFenced(tc.cur, mine); got != tc.want {
 			t.Errorf("%s: fenced=%v, want %v", name, got, tc.want)
 		}
 	}

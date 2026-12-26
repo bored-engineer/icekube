@@ -90,8 +90,8 @@ func TestLeaseIsRenewedDuringSlowReconcile(t *testing.T) {
 	}
 }
 
-// A starting pod must learn about its peers before claiming clusters, but still
-// work if discovery is unavailable.
+// A starting pod must learn about its peers before claiming clusters, including when
+// discovery is unavailable.
 func TestLeaseModeWaitsForPeers(t *testing.T) {
 	for name, listErr := range map[string]error{"slow": nil, "failing": errors.New("forbidden")} {
 		t.Run(name, func(t *testing.T) {
@@ -105,9 +105,6 @@ func TestLeaseModeWaitsForPeers(t *testing.T) {
 			r.cfg.Kubeconfig = filepath.Join(t.TempDir(), "kubeconfig")
 			if err := os.WriteFile(r.cfg.Kubeconfig, []byte(unreachableKubeconfig), 0o600); err != nil {
 				t.Fatal(err)
-			}
-			if listErr != nil {
-				r.peerWait = 200 * time.Millisecond
 			}
 			client := fake.NewClientset()
 			dur, now := int32(30), metav1.NewMicroTime(time.Now())
@@ -139,7 +136,7 @@ func TestLeaseModeWaitsForPeers(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-polled
-			if want := listErr != nil; claimed.Load() != want {
+			if want := false; claimed.Load() != want {
 				t.Fatalf("claimed a cluster owned by the peer: %v, want %v", claimed.Load(), want)
 			}
 		})

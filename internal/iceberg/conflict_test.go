@@ -220,3 +220,89 @@ func TestEnsureCurrentStateViewFollowsSchema(t *testing.T) {
 		t.Fatalf("unchanged view gained a version: %d -> %d", versions, again)
 	}
 }
+
+func TestStaleUpsertAfterRemoval(t *testing.T) {
+	ctx := t.Context()
+	s := newTestSQLiteStore(t)
+	id := table.Identifier{"ns", "pods"}
+	tbl, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := envelopeRow(t, tbl, "u", 1, batch.OpAdded, time.Now())
+	defer rec.Release()
+	cp := Checkpoint{RV: "1", Owner: "pod", Generation: "old"}
+	if _, err = s.UpsertWithCheckpoint(ctx, id, "a", []arrow.RecordBatch{rec}, nil, nil, cp); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DeleteCluster(ctx, id, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.UpsertWithCheckpoint(ctx, id, "a", []arrow.RecordBatch{rec}, nil, &cp, Checkpoint{RV: "2", Owner: "pod"}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("stale commit: %v", err)
+	}
+	tbl, err = s.Catalog().LoadTable(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp, err := ReadCheckpoint(tbl, "a"); cp != nil || err != nil {
+		t.Fatalf("checkpoint resurrected: %v %v", cp, err)
+	}
+	if rows, err := s.ScanLiveUIDs(ctx, id, "a"); err != nil || len(rows) != 0 {
+		t.Fatalf("rows resurrected: %v %v", rows, err)
+	}
+}
+
+func TestCreateRaceStillEvolvesSchema(t *testing.T) {
+	s := newTestSQLiteStore(t)
+	ctx := t.Context()
+	id := table.Identifier{"ns", "pods"}
+	hook := &hookCatalog{Catalog: s.Catalog(), hook: func() {
+		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append"); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	candidate := envelopeSchema(iceberg.NestedField{ID: 7, Name: "extra", Type: iceberg.PrimitiveTypes.String})
+	tbl, err := NewStore(hook).EnsureResourceTable(ctx, id, candidate, true, "append")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tbl.Schema().FindFieldByName("extra"); !ok {
+		t.Fatal("lost candidate field")
+	}
+}
+func TestModeAndPartitionChangesRejected(t *testing.T) {
+	ctx := t.Context()
+	s := newTestSQLiteStore(t)
+	id := table.Identifier{"ns", "pods"}
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "append"); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"upsert", "append"} {
+		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), mode == "append", mode); err == nil {
+			t.Errorf("accepted incompatible %s", mode)
+		}
+	}
+}
+
+func TestRenewedCheckpointVetoesStaleCleanup(t *testing.T) {
+	ctx := t.Context()
+	s := newTestSQLiteStore(t)
+	id := table.Identifier{"ns", "pods"}
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert"); err != nil {
+		t.Fatal(err)
+	}
+	cp := Checkpoint{RV: "1", Owner: "me", Generation: "before"}
+	stale, err := s.AppendWithCheckpoint(ctx, id, "a", nil, nil, cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewed := cp
+	renewed.Generation = "after"
+	if _, err = s.AppendWithCheckpoint(ctx, id, "a", nil, &cp, renewed); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DeleteClusterAt(ctx, stale, "a"); !errors.Is(err, ErrFenced) {
+		t.Fatalf("stale cleanup returned %v", err)
+	}
+}

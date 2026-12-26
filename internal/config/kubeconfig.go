@@ -126,6 +126,15 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 		AuthProvider:    rc.AuthProvider,
 	}
 	b, _ := json.Marshal(payload)
+	for _, path := range []string{rc.CAFile, rc.CertFile, rc.KeyFile, rc.BearerTokenFile} {
+		if path != "" {
+			h, err := fileContentHash(path)
+			if err != nil {
+				h = "unreadable"
+			}
+			b = append(b, h...)
+		}
+	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -162,6 +171,7 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 	if err != nil {
 		return fmt.Errorf("hash initial kubeconfig %s: %w", w.Path, err)
 	}
+	var generation uint64
 	var lastGood map[string]ClusterEntry
 	// lastInvalid holds the error of each currently invalid context.
 	var lastInvalid map[string]string
@@ -172,6 +182,10 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 		clusters, invalid, err := LoadClustersFromKubeconfig(w.Path, w.Match)
 		if err != nil {
 			return nil, err
+		}
+		for name, entry := range clusters {
+			entry.Fingerprint = fmt.Sprintf("%s:%d", entry.Fingerprint, generation)
+			clusters[name] = entry
 		}
 		var errs []error
 		nowInvalid := make(map[string]string, len(invalid))
@@ -221,11 +235,10 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 			return
 		}
 		changed := h != lastHash
-		if !changed && len(lastInvalid) == 0 {
-			return
+		// Referenced credentials can change without a kubeconfig update.
+		if trigger == "sighup" {
+			generation++
 		}
-		// Files referenced by an invalid context may have been fixed even though the
-		// kubeconfig itself is unchanged.
 		prev := lastGood
 		clusters, err := load()
 		if !changed && (err != nil || sameClusters(prev, clusters)) {

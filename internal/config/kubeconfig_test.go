@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,4 +117,37 @@ func TestKubeconfigWatcherAtomicReloadAndInvalidRetention(t *testing.T) {
 
 	cancel()
 	<-errCh
+}
+
+func TestWatcherReloadsExternalCAAndSIGHUP(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	ca := filepath.Join(dir, "ca.pem")
+	writeFile(t, ca, "old")
+	writeFile(t, path, strings.Replace(kubeconfigV1, "server:", "certificate-authority: ca.pem\n    server:", 1))
+	reload := make(chan struct{}, 1)
+	w := KubeconfigWatcher{Path: path, ReloadCh: reload, PollInterval: 25 * time.Millisecond}
+	changes := make(chan string, 4)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	go func() { _ = w.Run(ctx, func(m map[string]ClusterEntry) { changes <- m["c1"].Fingerprint }) }()
+	next := func() string {
+		select {
+		case fp := <-changes:
+			return fp
+		case <-ctx.Done():
+			t.Fatal("missing reload")
+			return ""
+		}
+	}
+	initial := next()
+	writeFile(t, ca, "new")
+	rotated := next()
+	if rotated == initial {
+		t.Fatal("CA rotation did not change fingerprint")
+	}
+	reload <- struct{}{}
+	if next() == rotated {
+		t.Fatal("SIGHUP did not force a fresh client")
+	}
 }

@@ -109,7 +109,7 @@ func (c *afterLoad) LoadTable(ctx context.Context, ident table.Identifier) (*tab
 func TestCompactRemovesFullyDeletedFiles(t *testing.T) {
 	f := newFixture(t, false)
 	f.upsert("a", "x", "1")
-	if _, err := f.store.UpsertWithCheckpoint(context.Background(), f.ident, "a", nil, []string{"x"}, nil, icebergstore.Checkpoint{RV: "2", Owner: "o"}); err != nil {
+	if _, err := f.store.UpsertWithCheckpoint(context.Background(), f.ident, "a", nil, []string{"x"}, f.checkpoint("a"), icebergstore.Checkpoint{RV: "2", Owner: "o"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := CompactTable(context.Background(), f.cat, f.ident, Options{}); err != nil {

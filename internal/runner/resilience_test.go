@@ -439,7 +439,9 @@ func TestExpiredListIsRetriedWithoutPaging(t *testing.T) {
 			store := icebergstore.NewStore(cat)
 			r := newTestRunner(t, store, mode)
 			enc := ensurePods(t, store, mode == "append")
-			cp, err := r.resyncFullList(context.Background(), jsonClient(t, srv.URL), enc, podsIdent, "c", r.cfg.Resources[0], nil, r.logger)
+			rc := r.cfg.Resources[0]
+			rc.MaxBatchBytes = 1 // force staging before expiration, then one file per object
+			cp, err := r.resyncFullList(context.Background(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger)
 			if err != nil {
 				t.Fatal(err)
 			}

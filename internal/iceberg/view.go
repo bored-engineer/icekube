@@ -84,7 +84,7 @@ FROM (
     SELECT %s,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY %s DESC, %s DESC
+               ORDER BY %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM %s
 ) t
@@ -103,7 +103,7 @@ FROM (
     SELECT *,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY %s DESC, %s DESC
+               ORDER BY %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
            ) AS _icekube_rn
     FROM %s
 )

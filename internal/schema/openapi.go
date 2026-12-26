@@ -10,6 +10,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/openapi"
 )
 
 const (
@@ -56,7 +57,7 @@ type OpenAPIDoc struct {
 // via discoveryClient and translates it into an Apache Iceberg schema with
 // injected icekube metadata columns.
 func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (*iceberg.Schema, error) {
-	paths, err := disc.OpenAPIV3().Paths()
+	paths, err := openapi.ToClientWithContext(disc.OpenAPIV3()).PathsWithContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list openapi v3 paths: %w", err)
 	}
@@ -67,7 +68,7 @@ func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk 
 		return nil, fmt.Errorf("openapi v3 path %q not found on cluster", groupPath)
 	}
 
-	raw, err := gv.Schema("application/json")
+	raw, err := gv.SchemaWithContext(ctx, "application/json")
 	if err != nil {
 		return nil, fmt.Errorf("fetch openapi v3 schema for %s: %w", groupPath, err)
 	}
@@ -78,8 +79,8 @@ func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk 
 // Revision returns an opaque value that changes when the OpenAPI v3 document
 // containing gvk changes. It only fetches the (small) index, whose URLs embed a
 // content hash.
-func Revision(disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (string, error) {
-	paths, err := disc.OpenAPIV3().Paths()
+func Revision(ctx context.Context, disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (string, error) {
+	paths, err := openapi.ToClientWithContext(disc.OpenAPIV3()).PathsWithContext(ctx)
 	if err != nil {
 		return "", fmt.Errorf("list openapi v3 paths: %w", err)
 	}

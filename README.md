@@ -79,6 +79,7 @@ shard:
 
 flushInterval: 30s
 maxBatchBytes: 33554432 # 32 MiB
+maxConcurrentResyncs: 2 # per process
 bookmarkFlush: 10m
 probeTimeout: 10s
 listPageTimeout: 30s
@@ -123,6 +124,20 @@ resources:
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
 
 ---
+
+`maxConcurrentResyncs` limits simultaneous full lists per process. During a resync, icekube stages Parquet files in the warehouse in chunks sized by `maxBatchBytes`. UID maps and staged file descriptors still scale with the collection. Include orphan-file maintenance in your warehouse policy for crashes or ambiguous commit failures.
+
+The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
+
+## Upgrading existing tables
+
+New resource tables record their write mode in the Iceberg property `icekube.mode`. Before upgrading, check existing tables and pause old writers.
+
+- **Day-partitioned append tables** pick up the mode automatically on startup.
+- **Populated tables partitioned only by cluster** require an explicit `icekube.mode` of `append` or `upsert`. Verify the original mode before setting it. An empty table with no snapshot can adopt the configured mode.
+- **Existing archives** require `icekube.archive.source` set to the original qualified table name, for example `k8s.core_pods`. Verify the destination before setting this property. The compactor rejects unmarked archives and names that collide with configured tables or views.
+
+Changing a property does not convert data. To change the mode or partition layout, use a fresh `tableName` and let the first sync populate it. Keep the old table for any history you need.
 
 ## Table Schema & Querying
 
@@ -182,6 +197,8 @@ LIMIT 50;
 
 Managed Iceberg services (e.g., AWS S3 Tables, Snowflake Open Catalog) can run standard file compaction and snapshot expiration directly on `icekube` tables.
 
+The compactor checks previously archived events before pruning late arrivals. If older source rows changed, it merges them with archived events and rebuilds affected daily baselines. A repair can read the full archive history for that cluster, one day at a time.
+
 For self-hosted catalogs, `icekube` includes a conflict-free compactor subcommand that sorts and merges small files per cluster, prunes old superseded/deleted rows while always preserving live state, optionally writes self-contained daily archive tables, and expires old snapshots:
 
 ```bash
@@ -204,7 +221,7 @@ In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.ya
 ## Sharding & High Availability
 
 - **`statefulset` mode (default)**: Deploy as a `StatefulSet`. Each pod detects its 0-based ordinal from `SHARD_ORDINAL` or the numeric suffix of `POD_NAME` and claims clusters via SHA-256 Rendezvous Hashing.
-- **`lease` mode**: Deploy as a standard `Deployment`. Pods maintain heartbeats in Kubernetes `coordination.k8s.io/v1` `Lease` objects and automatically rebalance clusters on scale-up, scale-down, or pod failure.
+- **`lease` mode**: Deploy as a standard `Deployment`. Pods wait for a successful peer list and Lease renewal before claiming clusters. If they cannot confirm both within a Lease duration, they cancel their workers. Pods maintain heartbeats in Kubernetes `coordination.k8s.io/v1` `Lease` objects and automatically rebalance clusters on scale-up, scale-down, or pod failure.
 
 ---
 
