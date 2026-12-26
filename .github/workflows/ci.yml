@@ -49,8 +49,7 @@ jobs:
           helm template icekube charts/icekube \
             --set shard.mode=lease \
             --set replicaCount=3 \
-            --set compactor.enabled=true \
-            --set compactor.archiveSuffix=_archive > /dev/null
+            --set compactor.enabled=true > /dev/null
 
   docker:
     name: Docker Build Check

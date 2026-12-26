@@ -14,7 +14,7 @@
 - **Horizontal sharding**: Distributes clusters across worker pods via SHA-256 Rendezvous Hashing in either `statefulset` (ordinal) or `lease` (Deployment HA) mode.
 - **Resilient recovery**: Handles `410 Gone` via UID/RV diff resyncs (marking inferred changes with `__synthetic = true`), tombstones removed or stale (`staleTTL`) clusters, and skips unsupported resources via Aggregated Discovery.
 - **Built-in metadata tables**: Tracks cluster version/discovery/kubeconfig metadata in `icekube_clusters` and classified operational errors in `icekube_errors`.
-- **Optional self-hosted compactor (`icekube compact`)**: Conflict-free bin-packing, safe historical row pruning (`--retention`), self-contained daily archival (`--archive-suffix`), snapshot expiration, and metadata file cleanup (`--expire-metadata`).
+- **Optional self-hosted compactor (`icekube compact`)**: Conflict-free bin-packing, daily snapshots that make every day of history self-contained, retention (`--retention`), Iceberg snapshot expiration, and metadata file cleanup (`--expire-metadata`).
 
 ---
 
@@ -120,6 +120,7 @@ resources:
 | `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). Required when two entries would share a table, e.g. two versions of one resource. |
 | `mode` | `append` | `append` (CDC log + auto-created `_current` view) or `upsert` (V2 Equality Deletes). |
 | `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `(day(__ts), identity(__cluster))` vs `identity(__cluster)` only. |
+| `dailySnapshot` | same as `partitionByDay` | Have `icekube compact` write a `SNAPSHOT` row for every live object at the start of each UTC day. Consider disabling it for high-volume, short-lived resources such as Events. |
 | `coalesce` | `true` | Coalesce rapid updates for the same UID within a micro-batch. |
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
 
@@ -133,7 +134,7 @@ The watcher checks referenced CA, client certificate, key and token files on eac
 
 ## Table ownership
 
-Start with fresh tables. Resource tables must match the configured partition layout and `icekube.mode`. Archives must identify their source in `icekube.archive.source`. Use a new table name when changing the write mode or partition layout.
+Start with fresh tables. Resource tables must match the configured partition layout and `icekube.mode`. Use a new table name when changing the write mode or partition layout.
 
 ## Table Schema & Querying
 
@@ -144,9 +145,9 @@ Every resource table injects six `__`-prefixed metadata columns alongside the fu
 | `__cluster` | `string` | Kubeconfig context name (partition key). |
 | `__uid` | `string` | Kubernetes `metadata.uid`. |
 | `__rv` | `int64` | Numeric `metadata.resourceVersion` with an offset after a restore. From the first opaque version onwards, the stream uses `0` and orders by monotonic `__ts`. Zero sorts ahead of numeric history. |
-| `__op` | `string` | `LIST`, `ADDED`, `MODIFIED`, or `DELETED`. |
-| `__synthetic` | `boolean` | `true` when inferred during `410 Gone` resync, cluster removal, `staleTTL`, or archive baseline. |
-| `__ts` | `timestamptz` | UTC ingestion timestamp. |
+| `__op` | `string` | `ADDED`, `MODIFIED` or `DELETED` for changes, or `SNAPSHOT` for the state of a live object at the start of a day (see [Daily snapshots](#daily-snapshots)). |
+| `__synthetic` | `boolean` | `true` for `SNAPSHOT` rows and for changes inferred by a resync, cluster removal or `staleTTL`. |
+| `__ts` | `timestamptz` | UTC ingestion timestamp, or midnight for `SNAPSHOT` rows. |
 
 Subtrees marked `x-kubernetes-preserve-unknown-fields` are stored as JSON strings. When the flag applies to the root, `__raw` contains the complete JSON object alongside the declared columns.
 
@@ -165,7 +166,21 @@ FROM k8s.core_pods
 QUALIFY row_number() OVER (
   PARTITION BY __cluster, __uid
   ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC, __ts DESC,
-           CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+           CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
+) = 1
+AND __op != 'DELETED';
+```
+
+**State at a point in time (DuckDB syntax; reads a single day, see [Daily snapshots](#daily-snapshots)):**
+```sql
+SELECT __cluster, metadata.namespace, metadata.name, status.phase
+FROM k8s.core_pods
+WHERE __ts >= TIMESTAMPTZ '2026-12-20 00:00:00+00' -- start of that day
+  AND __ts <= TIMESTAMPTZ '2026-12-20 15:30:00+00'
+QUALIFY row_number() OVER (
+  PARTITION BY __cluster, __uid
+  ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC, __ts DESC,
+           CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
 ) = 1
 AND __op != 'DELETED';
 ```
@@ -196,16 +211,13 @@ LIMIT 50;
 
 Managed Iceberg services (e.g., AWS S3 Tables, Snowflake Open Catalog) can run standard file compaction and snapshot expiration directly on `icekube` tables.
 
-The compactor checks previously archived events before pruning late arrivals. If older source rows changed, it merges them with archived events and rebuilds affected daily baselines. A repair can read the full archive history for that cluster, one day at a time.
-
-For self-hosted catalogs, `icekube` includes a conflict-free compactor subcommand that sorts and merges small files per cluster, prunes old superseded/deleted rows while always preserving live state, optionally writes self-contained daily archive tables, and expires old snapshots:
+For self-hosted catalogs, `icekube` includes a conflict-free compactor subcommand that writes daily snapshots, sorts and merges small files per cluster, drops old history while always preserving live state, and expires old Iceberg snapshots:
 
 ```bash
 icekube compact \
   -config /etc/icekube/config.yaml \
   --min-files 2 \
   --retention 168h \
-  --archive-suffix _archive \
   --expire-snapshots 24h \
   --retain-last 1 \
   --expire-metadata 72h
@@ -214,6 +226,20 @@ icekube compact \
 `--expire-metadata` deletes old `*.metadata.json` files that the table no longer references; every commit leaves one behind. Skip it if your catalog already cleans them up.
 
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`.
+
+### Daily snapshots
+
+For `append` tables partitioned by day, each run writes a `SNAPSHOT` row for every live object at `00:00:00` UTC of each new day, into the table itself. This means:
+
+- The state at any time can be read from that day's partition alone.
+- `--retention` drops whole days instead of rewriting files. A cluster's day is only dropped once a later day has its snapshot.
+- Resyncs and the `_current` view skip the days before the latest snapshots.
+
+Filter on `__op != 'SNAPSHOT'` when counting or listing changes. In `_current`, an object that has not changed since the last snapshot shows `__op = 'SNAPSHOT'` and midnight as its `__ts`.
+
+Run the compactor at least daily, and later than 01:00 UTC: a day is closed one hour after it ends. Missed days are made up for by the next run. Until then history is kept longer and queries read more of it, but results stay correct. Only one compactor should run at a time.
+
+With `dailySnapshot: false`, `--retention` removes superseded and deleted rows individually and keeps the latest row of every live object.
 
 ---
 
@@ -242,4 +268,4 @@ go vet ./...
 go test -race ./...
 ```
 
-For deep architectural details—including OpenAPI → Iceberg type mapping, Protobuf wire decoding, `410 Gone` diff resyncs, V2 Equality Deletes, and daily archival semantics—see [DESIGN.md](DESIGN.md).
+For deep architectural details—including OpenAPI → Iceberg type mapping, Protobuf wire decoding, `410 Gone` diff resyncs, V2 Equality Deletes, and daily snapshot semantics—see [DESIGN.md](DESIGN.md).

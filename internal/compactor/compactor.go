@@ -8,6 +8,7 @@ import (
 	"iter"
 	"log/slog"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -31,17 +32,13 @@ type Options struct {
 	// Retention specifies how long historical (superseded or DELETED) rows are kept.
 	// When > 0, superseded rows and DELETED tombstones older than Now-Retention are pruned,
 	// while the latest row for every currently-live (__op != 'DELETED') object is ALWAYS kept.
-	// With ArchiveSuffix set, pruning is aligned down to whole (archived) UTC days and also
-	// keeps the row describing each object that was alive at the cutoff.
+	// With DailySnapshots, whole UTC days are dropped instead.
 	// When <= 0, no rows are dropped (pure file bin-packing & sorting).
 	Retention time.Duration
 
-	// ArchiveSuffix enables self-contained daily archival when non-empty and Retention > 0.
-	// Before pruning rows older than Now-Retention from the live table, each closed UTC day
-	// is written to <namespace>.<table><ArchiveSuffix> (partitioned by day(__ts), __cluster)
-	// starting with a __synthetic=true baseline snapshot of all objects alive at 00:00:00Z
-	// followed by all events from that day.
-	ArchiveSuffix string
+	// DailySnapshots writes a SNAPSHOT row for every live object at the start of each
+	// UTC day into the table itself, which must be partitioned by day.
+	DailySnapshots bool
 
 	// MinFilesToCompact is the number of data files a partition needs before it is
 	// rewritten, unless it has delete files or rows to prune. Defaults to 2.
@@ -58,9 +55,6 @@ type Options struct {
 	// ExpireMetadataOlderThan deletes table metadata files older than this duration
 	// that the table no longer references. When <= 0, none are deleted.
 	ExpireMetadataOlderThan time.Duration
-
-	// ExpireOnly skips compaction and pruning and only expires snapshots and metadata.
-	ExpireOnly bool
 
 	// Clusters optionally restricts compaction to specific cluster names.
 	// When empty, all clusters found in icekube.checkpoint.* table properties are compacted.
@@ -81,8 +75,8 @@ type TableStats struct {
 	RowsBefore       int64
 	RowsAfter        int64
 	RowsPruned       int64
-	DaysArchived     int
-	RowsArchived     int64
+	DaysSnapshotted  int // summed over all clusters
+	SnapshotRows     int64
 	SnapshotsExpired bool
 	MetadataDeleted  int
 }
@@ -133,10 +127,6 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 		// Fall back to whole-table compaction if no checkpoint properties exist.
 		clusters = []string{""}
 	}
-	if opts.ExpireOnly {
-		clusters = nil
-	}
-
 	c := &clusterCompactor{
 		cat:      cat,
 		ident:    ident,
@@ -148,6 +138,15 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	// A cluster that cannot be compacted must not prevent the others from being
 	// maintained, so collect errors instead of returning on the first one.
 	var errs []error
+	if opts.DailySnapshots {
+		if err := c.snapshotDays(ctx, stats); err != nil {
+			if ctx.Err() != nil {
+				return stats, err
+			}
+			logger.Error("daily snapshots failed", "table", stats.Table, "err", err)
+			errs = append(errs, err)
+		}
+	}
 	for _, cluster := range clusters {
 		if err := c.compact(ctx, cluster, stats); err != nil {
 			if ctx.Err() != nil {
@@ -212,7 +211,6 @@ type rewrite struct {
 	newFiles   []iceberg.DataFile
 	rowsBefore int64
 	rowsAfter  int64
-	restored   int64
 }
 
 func filePaths(groups ...[]iceberg.DataFile) map[string]struct{} {
@@ -275,7 +273,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 		}
 
 		if err = c.commit(ctx, tbl, cluster, pending.oldFiles, oldDeleteFiles, pending.newFiles); err == nil {
-			pruned := pending.rowsBefore - pending.rowsAfter + pending.restored
+			pruned := pending.rowsBefore - pending.rowsAfter
 			stats.ClustersScanned++
 			stats.FilesReplaced += len(pending.oldFiles)
 			stats.FilesWritten += len(pending.newFiles)
@@ -382,15 +380,25 @@ func rowPartitions(arrowTbl arrow.Table, byDay bool) []partitionKey {
 	}
 	if byDay {
 		for i, ts := range extractTimestampCol(arrowTbl.Column(sc.FieldIndices(schema.ColTS)[0]), n) {
-			keys[i].day = floorDiv(ts, int64(24*time.Hour/time.Microsecond))
+			keys[i].day = floorDiv(ts, dayMicros)
 		}
 	}
 	return keys
 }
 
-// rewrite archives closed days (if enabled) and writes the compacted files for one
-// cluster. Only partitions that have enough files, delete files, or rows to prune
-// are rewritten. It returns nil if there are none.
+// expiredBefore returns the start of the first day to keep for cluster. All earlier
+// ones are past retention, and that day or a later one starts with a snapshot.
+func (c *clusterCompactor) expiredBefore(tbl *table.Table, cluster string) int64 {
+	snapshot, ok := icebergstore.SnapshotDay(tbl, cluster)
+	if !c.opts.DailySnapshots || c.opts.Retention <= 0 || !ok {
+		return math.MinInt64
+	}
+	return min(snapshot, startOfDay(c.now.Add(-c.opts.Retention)))
+}
+
+// rewrite writes the compacted files for one cluster. Only partitions that have
+// enough files, delete files, or rows to prune are rewritten. It returns nil if
+// there are none.
 func (c *clusterCompactor) rewrite(
 	ctx context.Context,
 	tbl *table.Table,
@@ -406,8 +414,18 @@ func (c *clusterCompactor) rewrite(
 	if !perPartition {
 		fileKeys, byDay = make([]partitionKey, len(oldFiles)), false
 	}
+	out := &rewrite{}
 	filesIn := make(map[partitionKey]int)
-	for _, key := range fileKeys {
+	expired := make(map[partitionKey]bool)
+	before := c.expiredBefore(tbl, cluster)
+	for i, key := range fileKeys {
+		if byDay && key.day*dayMicros < before && len(oldDeleteFiles) == 0 {
+			// Dropped as a whole, without reading it.
+			expired[key] = true
+			out.oldFiles = append(out.oldFiles, oldFiles[i])
+			out.rowsBefore += oldFiles[i].Count()
+			continue
+		}
 		filesIn[key]++
 	}
 	dirty := make(map[partitionKey]bool)
@@ -417,57 +435,33 @@ func (c *clusterCompactor) rewrite(
 			dirty[key] = true
 		}
 	}
-	if len(dirty) == 0 && c.opts.Retention <= 0 {
-		return nil, nil
+	pruneRows := c.opts.Retention > 0 && !c.opts.DailySnapshots
+	if len(dirty) == 0 && !pruneRows {
+		if len(out.oldFiles) == 0 {
+			return nil, nil
+		}
+		return out, nil
 	}
-
-	if c.opts.Retention <= 0 && cluster != "" && byDay && len(dirty) < len(filesIn) {
-		// Without pruning only the days to be rewritten need to be read.
+	if !pruneRows && cluster != "" && byDay && len(dirty) < len(filesIn)+len(expired) {
+		// Only the days to be rewritten need to be read.
 		var days iceberg.BooleanExpression = iceberg.AlwaysFalse{}
 		for key := range dirty {
-			start := time.Unix(key.day*24*60*60, 0)
-			days = iceberg.NewOr(days, iceberg.NewAnd(
-				iceberg.GreaterThanEqual(iceberg.Reference(schema.ColTS), start.UnixMicro()),
-				iceberg.LessThan(iceberg.Reference(schema.ColTS), start.Add(24*time.Hour).UnixMicro()),
-			))
+			days = iceberg.NewOr(days, timeRange(key.day*dayMicros, (key.day+1)*dayMicros))
 		}
 		scanOpts = append(slices.Clone(scanOpts), table.WithRowFilter(iceberg.NewAnd(
 			iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster), days)))
 	}
+
 	arrowTbl, err := tbl.Scan(scanOpts...).ToArrowTable(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("scan table %v cluster=%q: %w", c.ident, cluster, err)
 	}
 	defer arrowTbl.Release()
-
-	if arrowTbl.NumRows() == 0 && len(oldDeleteFiles) == 0 {
+	if arrowTbl.NumRows() == 0 && len(oldDeleteFiles) == 0 && len(out.oldFiles) == 0 {
 		return nil, nil
 	}
 
-	prune := pruneOptions{enabled: c.opts.Retention > 0}
-	if prune.enabled {
-		cutoff := c.now.Add(-c.opts.Retention)
-		if c.opts.ArchiveSuffix != "" {
-			// Only whole closed days are archived, so only those may be pruned, and
-			// the state as of the cutoff must survive to seed the next day's baseline.
-			cutoff = cutoff.Truncate(24 * time.Hour)
-			prune.archive = make(archiveState)
-			prune.restore = make(archiveState)
-
-			// Archive BEFORE pruning any rows from the live table.
-			daysArch, rowsArch, err := archiveClosedDays(
-				ctx, c.cat, c.ident, tbl.Schema(), arrowTbl, cluster, cutoff, c.opts.ArchiveSuffix, c.logger, prune.archive,
-			)
-			stats.DaysArchived += daysArch
-			stats.RowsArchived += rowsArch
-			if err != nil {
-				return nil, fmt.Errorf("archive closed days for %v cluster=%q: %w", c.ident, cluster, err)
-			}
-		}
-		prune.cutoffMicros = cutoff.UnixMicro()
-	}
-
-	keepIndices, err := selectAndSortRows(arrowTbl, stats.Table, prune)
+	keepIndices, err := selectAndSortRows(arrowTbl, stats.Table, pruneRows, c.now.Add(-c.opts.Retention).UnixMicro())
 	if err != nil {
 		return nil, fmt.Errorf("select rows for %v cluster=%q: %w", c.ident, cluster, err)
 	}
@@ -481,18 +475,19 @@ func (c *clusterCompactor) rewrite(
 		kept[i] = true
 	}
 	for i, key := range rowKeys {
-		if !kept[i] || len(prune.restore) > 0 {
+		if !kept[i] {
 			dirty[key] = true
 		}
 	}
-	if len(dirty) == 0 {
+	if len(dirty) == 0 && len(out.oldFiles) == 0 {
 		stats.ClustersScanned++
 		stats.RowsBefore += arrowTbl.NumRows()
 		stats.RowsAfter += arrowTbl.NumRows()
 		return nil, nil
 	}
 
-	out := &rewrite{rowsBefore: arrowTbl.NumRows(), rowsAfter: int64(len(keepIndices))}
+	out.rowsBefore += arrowTbl.NumRows()
+	out.rowsAfter = int64(len(keepIndices))
 	var recorded, read int64
 	for i, f := range oldFiles {
 		if dirty[fileKeys[i]] {
@@ -511,32 +506,31 @@ func (c *clusterCompactor) rewrite(
 		return nil, fmt.Errorf("compaction of %v cluster=%q read %d rows from files containing %d", c.ident, cluster, read, recorded)
 	}
 	keepIndices = slices.DeleteFunc(keepIndices, func(i int64) bool { return !dirty[rowKeys[i]] })
-	if len(prune.restore) > 0 {
-		rec := deleteMarkers(arrowTbl.Schema(), cluster, prune.restore)
-		out.restored = rec.NumRows()
-		out.rowsAfter += out.restored
-		for df, err := range table.WriteRecords(ctx, tbl, rec.Schema(), recordSeq(rec)) {
-			if err != nil {
-				return nil, fmt.Errorf("restore archived deletes: %w", err)
-			}
-			out.newFiles = append(out.newFiles, df)
-		}
-	}
 	if len(keepIndices) == 0 {
 		return out, nil
 	}
+
 	compacted, err := takeRecordBatches(ctx, arrowTbl, keepIndices)
 	if err != nil {
 		return nil, fmt.Errorf("materialize compacted batch for %v cluster=%q: %w", c.ident, cluster, err)
 	}
-	// WriteRecords releases each batch as it consumes it.
-	for df, err := range table.WriteRecords(ctx, tbl, arrowTbl.Schema(), recordSeq(compacted...)) {
-		if err != nil {
-			return nil, fmt.Errorf("write compacted parquet for %v cluster=%q: %w", c.ident, cluster, err)
-		}
-		out.newFiles = append(out.newFiles, df)
+	if out.newFiles, err = writeRecords(ctx, tbl, arrowTbl.Schema(), compacted); err != nil {
+		return nil, fmt.Errorf("write compacted parquet for %v cluster=%q: %w", c.ident, cluster, err)
 	}
 	return out, nil
+}
+
+// writeRecords writes and releases recs.
+func writeRecords(ctx context.Context, tbl *table.Table, sc *arrow.Schema, recs []arrow.RecordBatch) ([]iceberg.DataFile, error) {
+	var files []iceberg.DataFile
+	// WriteRecords releases each batch as it consumes it.
+	for df, err := range table.WriteRecords(ctx, tbl, sc, recordSeq(recs...)) {
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, df)
+	}
+	return files, nil
 }
 
 func discoverClustersFromProperties(props iceberg.Properties) []string {
@@ -588,13 +582,22 @@ func uniqueDeleteFiles(tasks []table.FileScanTask) []iceberg.DataFile {
 }
 
 type rowKey struct {
-	idx int64
-	uid string
-	rv  int64
-	ts  int64
+	idx      int64
+	snapshot bool
+	uid      string
+	rv       int64
+	ts       int64
 }
 
+// compareRowKeys puts SNAPSHOT rows first, so that queries for either only events or
+// only the snapshot can skip row groups.
 func compareRowKeys(a, b rowKey) int {
+	if a.snapshot != b.snapshot {
+		if a.snapshot {
+			return -1
+		}
+		return 1
+	}
 	return cmp.Or(
 		cmp.Compare(a.uid, b.uid),
 		cmp.Compare(a.rv, b.rv),
@@ -603,87 +606,71 @@ func compareRowKeys(a, b rowKey) int {
 	)
 }
 
-// pruneOptions controls retention pruning in selectAndSortRows.
-type pruneOptions struct {
-	enabled      bool
-	cutoffMicros int64 // rows with __ts before this may be pruned
-	// Winners from live and archived events, including previously pruned deletes.
-	archive archiveState
-	restore archiveState // archived deletes needed to mask late arrivals
+// objectRows holds the ordering columns of a resource table.
+type objectRows struct {
+	uids, ops []string
+	rvs, tss  []int64
+}
+
+// readObjectRows returns false if arrowTbl is not a resource table.
+func readObjectRows(arrowTbl arrow.Table) (objectRows, bool) {
+	n := int(arrowTbl.NumRows())
+	var cols []*arrow.Column
+	for _, name := range []string{schema.ColUID, schema.ColOp, schema.ColRV, schema.ColTS} {
+		idx := arrowTbl.Schema().FieldIndices(name)
+		if len(idx) == 0 {
+			return objectRows{}, false
+		}
+		cols = append(cols, arrowTbl.Column(idx[0]))
+	}
+	return objectRows{
+		uids: extractStringCol(cols[0], n),
+		ops:  extractStringCol(cols[1], n),
+		rvs:  extractInt64Col(cols[2], n),
+		tss:  extractTimestampCol(cols[3], n),
+	}, true
+}
+
+// latest maps each object to the index of its latest row.
+func (o objectRows) latest() map[string]int {
+	out := make(map[string]int)
+	for i, uid := range o.uids {
+		prev, exists := out[uid]
+		if !exists || icebergstore.Supersedes(o.rvs[i], o.tss[i], o.ops[i], o.rvs[prev], o.tss[prev], o.ops[prev]) {
+			out[uid] = i
+		}
+	}
+	return out
 }
 
 // selectAndSortRows computes which row indices survive retention pruning (if enabled)
 // and returns them sorted by (__uid, __rv, __ts) for resource tables or (__cluster, __ts)
 // for append-only metadata tables (icekube_clusters, icekube_errors).
-func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune pruneOptions) ([]int64, error) {
-	sc := arrowTbl.Schema()
-	uidIdxSlice := sc.FieldIndices(schema.ColUID)
-	rvIdxSlice := sc.FieldIndices(schema.ColRV)
-	opIdxSlice := sc.FieldIndices(schema.ColOp)
-	tsIdxSlice := sc.FieldIndices(schema.ColTS)
-	if len(uidIdxSlice) == 0 || len(rvIdxSlice) == 0 || len(opIdxSlice) == 0 || len(tsIdxSlice) == 0 {
-		return selectAndSortMetadataRows(arrowTbl, tableName, prune.enabled, prune.cutoffMicros), nil
+func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutoffMicros int64) ([]int64, error) {
+	rows, ok := readObjectRows(arrowTbl)
+	if !ok {
+		return selectAndSortMetadataRows(arrowTbl, tableName, prune, cutoffMicros), nil
 	}
-
-	n := int(arrowTbl.NumRows())
-	uids := extractStringCol(arrowTbl.Column(uidIdxSlice[0]), n)
-	rvs := extractInt64Col(arrowTbl.Column(rvIdxSlice[0]), n)
-	ops := extractStringCol(arrowTbl.Column(opIdxSlice[0]), n)
-	tss := extractTimestampCol(arrowTbl.Column(tsIdxSlice[0]), n)
-
-	// latest and atCutoff map each object to the index of its latest row overall
-	// and its latest row before the cutoff.
-	latest := make(map[string]int)
-	atCutoff := make(map[string]int)
+	latest := map[string]int{}
 	recent := make(map[string]bool)
-	advance := func(m map[string]int, i int) {
-		prev, exists := m[uids[i]]
-		if !exists || icebergstore.Supersedes(rvs[i], tss[i], ops[i], rvs[prev], tss[prev], ops[prev]) {
-			m[uids[i]] = i
-		}
-	}
-	if prune.enabled {
-		for i := 0; i < n; i++ {
-			advance(latest, i)
-			if tss[i] >= prune.cutoffMicros {
-				recent[uids[i]] = true
-			} else if prune.archive != nil {
-				advance(atCutoff, i)
+	if prune {
+		latest = rows.latest()
+		for i, ts := range rows.tss {
+			if ts >= cutoffMicros {
+				recent[rows.uids[i]] = true
 			}
 		}
 	}
-	// Retain the late event for history, and put the winning delete back
-	// alongside it until both are outside retention.
-	for uid := range recent {
-		i := latest[uid]
-		if k, ok := prune.archive[uid]; ok && k.op == batch.OpDeleted && ops[i] != batch.OpDeleted &&
-			icebergstore.Supersedes(k.rv, k.ts, k.op, rvs[i], tss[i], ops[i]) {
-			prune.restore[uid] = k
+	kept := make([]rowKey, 0, len(rows.uids))
+	for i, uid := range rows.uids {
+		if prune && rows.tss[i] < cutoffMicros {
+			// Clock skew can place an older version inside the retention window.
+			// Keep the winning tombstone as long as it masks any retained row.
+			if latest[uid] != i || rows.ops[i] == batch.OpDeleted && !recent[uid] {
+				continue
+			}
 		}
-	}
-	keepOld := func(i int) bool {
-		uid := uids[i]
-		// Clock skew can place an older version inside the retention window.
-		// Keep the winning tombstone as long as it masks any retained row.
-		if ops[i] == batch.OpDeleted {
-			return latest[uid] == i && recent[uid]
-		}
-		if winner, ok := prune.archive[uid]; ok && winner.op == batch.OpDeleted {
-			return false
-		}
-		if latest[uid] == i {
-			return true
-		}
-		cutoff, ok := atCutoff[uid]
-		return ok && cutoff == i
-	}
-
-	kept := make([]rowKey, 0, n)
-	for i := 0; i < n; i++ {
-		if prune.enabled && tss[i] < prune.cutoffMicros && !keepOld(i) {
-			continue
-		}
-		kept = append(kept, rowKey{idx: int64(i), uid: uids[i], rv: rvs[i], ts: tss[i]})
+		kept = append(kept, rowKey{idx: int64(i), snapshot: rows.ops[i] == batch.OpSnapshot, uid: uid, rv: rows.rvs[i], ts: rows.tss[i]})
 	}
 	slices.SortFunc(kept, compareRowKeys)
 

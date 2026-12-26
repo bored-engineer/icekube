@@ -23,6 +23,8 @@ func TestLoadRejectsMistakes(t *testing.T) {
 	for name, tc := range map[string]struct{ content, want string }{
 		"misspelled option":          {"staleTtl: 24h\n" + resources, "staleTtl"},
 		"misspelled resource option": {"resources: [{version: v1, resource: pods, partitionByDays: false}]\n", "partitionByDays"},
+		"snapshots without days":     {"resources: [{version: v1, resource: pods, partitionByDay: false, dailySnapshot: true}]\n", "dailySnapshot"},
+		"snapshots in upsert mode":   {"resources: [{version: v1, resource: pods, mode: upsert, dailySnapshot: true}]\n", "dailySnapshot"},
 		"empty file":                 {"", "no resources"},
 		"no resources":               {"owner: a\n", "no resources"},
 	} {
@@ -30,8 +32,15 @@ func TestLoadRejectsMistakes(t *testing.T) {
 			t.Errorf("%s: err=%v, want %q", name, err, tc.want)
 		}
 	}
-	if _, err := Load(tempFile(t, "staleTTL: 0s\n"+resources)); err != nil {
-		t.Errorf("valid config rejected: %v", err)
+	for content, daily := range map[string]bool{
+		"staleTTL: 0s\n" + resources:                                          true,
+		"resources: [{version: v1, resource: pods, dailySnapshot: false}]\n":  false,
+		"resources: [{version: v1, resource: pods, partitionByDay: false}]\n": false,
+		"resources: [{version: v1, resource: pods, mode: upsert}]\n":          false,
+	} {
+		if cfg, err := Load(tempFile(t, content)); err != nil || cfg.Resources[0].ShouldSnapshotDaily() != daily {
+			t.Errorf("%q: err=%v, want dailySnapshot=%v", content, err, daily)
+		}
 	}
 	if _, err := Load("../../config.example.yaml"); err != nil {
 		t.Errorf("config.example.yaml: %v", err)

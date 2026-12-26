@@ -81,17 +81,20 @@ type CatalogConfig struct {
 
 // ResourceConfig defines a Kubernetes GVR to stream into an Iceberg table.
 type ResourceConfig struct {
-	Group          string        `yaml:"group"`
-	Version        string        `yaml:"version"`
-	Resource       string        `yaml:"resource"`
-	Kind           string        `yaml:"kind"`
-	TableName      string        `yaml:"tableName"`
-	Mode           string        `yaml:"mode"` // "append" (default) or "upsert"
-	PartitionByDay *bool         `yaml:"partitionByDay"`
-	Coalesce       *bool         `yaml:"coalesce"`
-	FlushInterval  time.Duration `yaml:"flushInterval"`
-	MaxBatchBytes  int64         `yaml:"maxBatchBytes"`
-	PreferJSON     bool          `yaml:"preferJSON"`
+	Group          string `yaml:"group"`
+	Version        string `yaml:"version"`
+	Resource       string `yaml:"resource"`
+	Kind           string `yaml:"kind"`
+	TableName      string `yaml:"tableName"`
+	Mode           string `yaml:"mode"` // "append" (default) or "upsert"
+	PartitionByDay *bool  `yaml:"partitionByDay"`
+	// DailySnapshot makes "icekube compact" write a SNAPSHOT row for every live
+	// object at the start of each UTC day. Defaults to PartitionByDay.
+	DailySnapshot *bool         `yaml:"dailySnapshot"`
+	Coalesce      *bool         `yaml:"coalesce"`
+	FlushInterval time.Duration `yaml:"flushInterval"`
+	MaxBatchBytes int64         `yaml:"maxBatchBytes"`
+	PreferJSON    bool          `yaml:"preferJSON"`
 }
 
 // IsUpsert reports whether this resource uses Iceberg V2 Merge-on-Read upserts
@@ -136,6 +139,14 @@ func (r ResourceConfig) ShouldPartitionByDay() bool {
 		return true
 	}
 	return *r.PartitionByDay
+}
+
+// ShouldSnapshotDaily returns whether the compactor maintains daily snapshots.
+func (r ResourceConfig) ShouldSnapshotDaily() bool {
+	if r.DailySnapshot == nil {
+		return r.ShouldPartitionByDay()
+	}
+	return *r.DailySnapshot
 }
 
 // ShouldCoalesce returns whether rapid updates for the same UID should coalesce within a micro-batch.
@@ -344,6 +355,9 @@ func (c *Config) ApplyDefaults() error {
 		}
 		if r.Mode != "append" && r.Mode != "upsert" {
 			return fmt.Errorf("resource[%d]: invalid mode %q (must be append or upsert)", i, r.Mode)
+		}
+		if r.ShouldSnapshotDaily() && !r.ShouldPartitionByDay() {
+			return fmt.Errorf("resource[%d]: dailySnapshot requires mode append and partitionByDay", i)
 		}
 		if r.FlushInterval <= 0 {
 			r.FlushInterval = c.FlushInterval

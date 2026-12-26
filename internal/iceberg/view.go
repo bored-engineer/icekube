@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
@@ -31,7 +32,7 @@ func CurrentStateViewIdent(sourceTable table.Identifier) table.Identifier {
 // projects the exact live state of an append-only icekube resource table,
 // ordering each (__cluster, __uid) as in Supersedes and excluding deleted objects.
 func CurrentStateSelectSQL(sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
-	return currentStateSelectSQL("ansi", sourceTable, tblSchema)
+	return currentStateSelectSQL("ansi", sourceTable, tblSchema, 0)
 }
 
 var plainIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -67,7 +68,27 @@ func quoteIdent(dialect, name string) string {
 	return quote + strings.ReplaceAll(name, quote, quote+quote) + quote
 }
 
-func currentStateSelectSQL(dialect string, sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
+// timestampLiteral returns micros as a literal with an explicit time zone, so that
+// the session's zone does not matter.
+func timestampLiteral(dialect string, micros int64) string {
+	at := time.UnixMicro(micros).UTC().Format("2006-01-02 15:04:05")
+	switch dialect {
+	case "duckdb":
+		return "TIMESTAMPTZ '" + at + "+00'" // TIMESTAMP would ignore the zone
+	case "trino":
+		return "TIMESTAMP '" + at + " +00:00'"
+	default:
+		return "TIMESTAMP '" + at + "+00:00'"
+	}
+}
+
+// currentStateSelectSQL ignores rows before floor (see SnapshotFloor) unless it is
+// 0. The constant lets every engine skip the partitions of earlier days.
+func currentStateSelectSQL(dialect string, sourceTable table.Identifier, tblSchema *iceberg.Schema, floor int64) string {
+	where := ""
+	if floor != 0 {
+		where = fmt.Sprintf("\n    WHERE %s >= %s", schema.ColTS, timestampLiteral(dialect, floor))
+	}
 	parts := make([]string, len(sourceTable))
 	for i, part := range sourceTable {
 		parts[i] = quoteIdent(dialect, part)
@@ -84,16 +105,16 @@ FROM (
     SELECT %s,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
            ) AS _icekube_rn
-    FROM %s
+    FROM %s%s
 ) t
 WHERE _icekube_rn = 1 AND %s != 'DELETED'`,
 			colList,
 			colList,
 			schema.ColCluster, schema.ColUID,
 			schema.ColRV, schema.ColTS,
-			src,
+			src, where,
 			schema.ColOp,
 		)
 	}
@@ -103,14 +124,14 @@ FROM (
     SELECT *,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE WHEN __op = 'DELETED' THEN 1 ELSE 0 END DESC
+               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
            ) AS _icekube_rn
-    FROM %s
+    FROM %s%s
 )
 WHERE _icekube_rn = 1 AND %s != 'DELETED'`,
 		schema.ColCluster, schema.ColUID,
 		schema.ColRV, schema.ColTS,
-		src,
+		src, where,
 		schema.ColOp,
 	)
 }
@@ -127,7 +148,8 @@ func CurrentStateViewSQL(sourceTable table.Identifier, viewName string) string {
 
 // EnsureCurrentStateView creates the matching Iceberg View (<namespace>.<table>_current)
 // in the catalog if the catalog supports Iceberg Views, or replaces its definition
-// when it no longer matches tblSchema (e.g. after additive schema evolution).
+// when it no longer matches tblSchema (e.g. after additive schema evolution) or
+// newer daily snapshots allow it to skip more days.
 // Views not created by icekube are left untouched. If the catalog does not
 // implement catalog.ViewCatalog, it is a no-op.
 func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Identifier, tblSchema *iceberg.Schema) error {
@@ -137,7 +159,7 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	}
 
 	viewIdent := CurrentStateViewIdent(sourceTable)
-	ver, err := currentStateViewVersion(1, tblSchema.ID, sourceTable, tblSchema)
+	ver, err := currentStateViewVersion(1, tblSchema.ID, sourceTable, tblSchema, 0)
 	if err != nil {
 		return fmt.Errorf("build view version for %v: %w", viewIdent, err)
 	}
@@ -156,17 +178,19 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	// Streams for several clusters may evolve the table and refresh its view
 	// concurrently. Always use the latest table schema, and check again afterwards,
 	// so that a slower stream does not leave the view without newer columns.
+	var floor int64
 	for attempt := 0; attempt < maxCommitRetries; attempt++ {
 		tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
 		if loadErr != nil {
 			return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
 		}
 		latest := tbl.Schema()
-		if attempt > 0 && err == nil && latest.Equals(tblSchema) {
+		latestFloor, _ := SnapshotFloor(tbl)
+		if attempt > 0 && err == nil && latest.Equals(tblSchema) && latestFloor == floor {
 			return nil
 		}
-		tblSchema = latest
-		err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema)
+		tblSchema, floor = latest, latestFloor
+		err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema, floor)
 		if err != nil && !errors.Is(err, table.ErrCommitFailed) {
 			return err
 		}
@@ -174,14 +198,14 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	return err
 }
 
-func currentStateViewVersion(id int64, schemaID int, sourceTable table.Identifier, tblSchema *iceberg.Schema) (*view.Version, error) {
+func currentStateViewVersion(id int64, schemaID int, sourceTable table.Identifier, tblSchema *iceberg.Schema, floor int64) (*view.Version, error) {
 	var defaultNS table.Identifier
 	if len(sourceTable) >= 2 {
 		defaultNS = sourceTable[:len(sourceTable)-1]
 	}
 	reprs := make([]view.Representation, 0, 4)
 	for _, dialect := range []string{"ansi", "trino", "spark", "duckdb"} {
-		reprs = append(reprs, view.NewRepresentation(view.Representation{Dialect: dialect, SQL: currentStateSelectSQL(dialect, sourceTable, tblSchema)}))
+		reprs = append(reprs, view.NewRepresentation(view.Representation{Dialect: dialect, SQL: currentStateSelectSQL(dialect, sourceTable, tblSchema, floor)}))
 	}
 	return view.NewVersion(id, schemaID, reprs, defaultNS,
 		view.WithVersionSummary(view.VersionSummary{viewEngineKey: viewEngineName}),
@@ -199,6 +223,7 @@ func updateCurrentStateView(
 	updater catalog.UpdatableViewCatalog,
 	viewIdent, sourceTable table.Identifier,
 	tblSchema *iceberg.Schema,
+	floor int64,
 ) error {
 	existing, err := vc.LoadView(ctx, viewIdent)
 	if err != nil {
@@ -206,7 +231,7 @@ func updateCurrentStateView(
 	}
 	cur := existing.CurrentVersion()
 	upToDate := !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
-		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema)
+		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema, floor)
 	})
 	if upToDate || cur.Summary[viewEngineKey] != viewEngineName {
 		return nil
@@ -222,7 +247,7 @@ func updateCurrentStateView(
 	for _, v := range existing.Versions() {
 		nextID = max(nextID, v.VersionID)
 	}
-	ver, err := currentStateViewVersion(nextID+1, schemaID, sourceTable, tblSchema)
+	ver, err := currentStateViewVersion(nextID+1, schemaID, sourceTable, tblSchema, floor)
 	if err != nil {
 		return fmt.Errorf("build view version for %v: %w", viewIdent, err)
 	}

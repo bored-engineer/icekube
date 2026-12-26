@@ -490,7 +490,7 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		return fmt.Errorf("create encoder for tombstones in %v: %w", ident, err)
 	}
 	enc.ResumeOpaqueClock(nextCP.OpaqueMicros)
-	rec, err := enc.Encode(cluster, time.Now().UTC(), events)
+	rec, err := enc.Encode(cluster, nextCP.UpdatedAt, events)
 	if err != nil {
 		return fmt.Errorf("encode tombstones in %v: %w", ident, err)
 	}
@@ -509,10 +509,28 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 	return nil
 }
 
+// maxClockLead bounds how far ahead of this worker's clock rows may be stamped to
+// stay behind those of a previous owner, whose clock may have been entirely wrong.
+const maxClockLead = time.Hour
+
+// rowTime returns the current time, or one just after prev if that was written by a
+// worker whose clock is ahead. Otherwise the changes of an object could end up on
+// different sides of midnight in the wrong order, and in the wrong daily snapshot.
+func rowTime(prev *icebergstore.Checkpoint) time.Time {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if prev != nil {
+		if next := prev.UpdatedAt.UTC().Truncate(time.Microsecond).Add(time.Microsecond); next.After(now) && next.Sub(now) <= maxClockLead {
+			return next
+		}
+	}
+	return now
+}
+
 // nextCheckpoint returns a checkpoint at rv owned by this worker, carrying over
-// the cluster identity and __rv offset from prev (which may be nil).
+// the cluster identity and __rv offset from prev (which may be nil). Its UpdatedAt
+// is the __ts for rows committed with it.
 func (r *Runner) nextCheckpoint(prev *icebergstore.Checkpoint, rv string) icebergstore.Checkpoint {
-	next := icebergstore.Checkpoint{RV: rv, Owner: r.cfg.Owner, Generation: crand.Text()}
+	next := icebergstore.Checkpoint{RV: rv, Owner: r.cfg.Owner, Generation: crand.Text(), UpdatedAt: rowTime(prev)}
 	if prev != nil {
 		next.RVOffset, next.ClusterUID = prev.RVOffset, prev.ClusterUID
 		next.OpaqueMicros = prev.OpaqueMicros
@@ -1050,7 +1068,7 @@ func (r *Runner) runStreamOnce(
 			if rc.IsUpsert() {
 				commitErr = r.upsertEvents(ctx, enc, ident, entry.Name, events, curCP, &nextCP)
 			} else {
-				rec, err := enc.Encode(entry.Name, time.Now().UTC(), events)
+				rec, err := enc.Encode(entry.Name, nextCP.UpdatedAt, events)
 				if err != nil {
 					return err
 				}
@@ -1248,7 +1266,7 @@ func (r *Runner) upsertEvents(
 	}
 	var dataRecs []arrow.RecordBatch
 	if len(dataEvents) > 0 {
-		rec, err := enc.Encode(cluster, time.Now().UTC(), dataEvents)
+		rec, err := enc.Encode(cluster, nextCP.UpdatedAt, dataEvents)
 		if err != nil {
 			return err
 		}
@@ -1369,7 +1387,7 @@ func (r *Runner) resyncDiff(
 	}
 	defer stage.Abort()
 
-	syncedAt := time.Now().UTC()
+	syncedAt := nextCP.UpdatedAt
 	flushChunk := func() error {
 		if len(chunk) == 0 {
 			return nil
@@ -1475,6 +1493,10 @@ func (r *Runner) resyncDiff(
 
 	nextCP.RV = listRV
 	nextCP.OpaqueMicros = enc.OpaqueClock()
+	// The rows were stamped when the list began, which may be long ago by now.
+	if now := time.Now().UTC(); now.After(nextCP.UpdatedAt) {
+		nextCP.UpdatedAt = now
+	}
 	if _, err := stage.Commit(ctx, cluster, prevCP, nextCP, false); err != nil {
 		return nil, fmt.Errorf("commit resync rv=%s: %w", listRV, err)
 	}

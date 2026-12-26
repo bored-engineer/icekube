@@ -104,10 +104,6 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		if rv == 0 {
 			ts = max(ts, arrow.Timestamp(e.opaqueMicros+1))
 		}
-		// Exact midnight synthetic adds are reserved for archive baselines.
-		if ev.Synthetic && ev.Op == batch.OpAdded && ts%86400000000 == 0 {
-			ts++
-		}
 		if rv == 0 {
 			e.opaqueMicros = int64(ts)
 		}

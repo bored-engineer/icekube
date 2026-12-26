@@ -42,10 +42,6 @@ spec:
                 - --retention
                 - {{ .Values.compactor.retention | quote }}
                 {{- end }}
-                {{- if .Values.compactor.archiveSuffix }}
-                - --archive-suffix
-                - {{ .Values.compactor.archiveSuffix | quote }}
-                {{- end }}
                 {{- if .Values.compactor.expireSnapshots }}
                 - --expire-snapshots
                 - {{ .Values.compactor.expireSnapshots | quote }}

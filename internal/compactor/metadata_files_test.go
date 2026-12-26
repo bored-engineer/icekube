@@ -87,7 +87,7 @@ func TestExpireMetadata(t *testing.T) {
 	}
 	expire := func(age time.Duration) int {
 		t.Helper()
-		stats, err := CompactTable(ctx, f.cat, f.ident, Options{ExpireOnly: true, ExpireMetadataOlderThan: age})
+		stats, err := CompactTable(ctx, f.cat, f.ident, Options{MinFilesToCompact: 99, ExpireMetadataOlderThan: age})
 		if err != nil {
 			t.Fatal(err)
 		}

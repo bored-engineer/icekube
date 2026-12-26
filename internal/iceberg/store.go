@@ -38,7 +38,7 @@ var ErrFenced = errors.New("cluster checkpoint advanced by another owner")
 // Checkpoint is the per-cluster sync cursor stored atomically in Iceberg table properties.
 type Checkpoint struct {
 	// Retired forces a full list on return while retaining RV as a bound
-	// on history that may have already moved to the archive.
+	// on history that retention may have already removed.
 	Retired      bool      `json:"retired,omitempty"`
 	OpaqueMicros int64     `json:"opaque_micros,omitempty"`
 	Generation   string    `json:"generation,omitempty"`
@@ -166,7 +166,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 // ValidateTableMode prevents accidental reuse of history as current state.
 func ValidateTableMode(tbl *table.Table, mode string, day bool) error {
 	stored := tbl.Properties()["icekube.mode"]
-	if stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day)) || tbl.Properties()["icekube.archive.source"] != "" {
+	if stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day)) {
 		return fmt.Errorf("table %v incompatible with mode=%s partitionByDay=%t, migrate to a new tableName", tbl.Identifier(), mode, day)
 	}
 	return nil
@@ -258,28 +258,21 @@ func advanceCheckpointSnapshot(ctx context.Context, tbl *table.Table, txn *table
 	if snap := staged.CurrentSnapshot(); snap != nil && (tbl.CurrentSnapshot() == nil || snap.SnapshotID != tbl.CurrentSnapshot().SnapshotID) {
 		return nil
 	}
-	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
-	if err != nil {
-		return err
-	}
-	empty, err := array.NewRecordReader(sc, nil)
-	if err != nil {
-		return err
-	}
-	defer empty.Release()
-	return txn.Append(ctx, empty, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "checkpoint"})
+	return appendNothing(ctx, tbl, txn, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "checkpoint"})
 }
 
 // commitWithCheckpoint runs stage in a transaction that also advances
 // icekube.checkpoint.<cluster>, retrying failures with backoff. Every attempt,
 // including iceberg-go's internal conflict replays, is fenced: it returns
-// ErrFenced once another owner has advanced the checkpoint past expectedPrev.
+// ErrFenced once another owner has advanced the checkpoint past expectedPrev, and
+// ErrDayClosed if minTS, the lowest __ts of the committed rows, is in a closed day.
 func (s *Store) commitWithCheckpoint(
 	ctx context.Context,
 	ident table.Identifier,
 	cluster string,
 	expectedPrev *Checkpoint,
 	next Checkpoint,
+	minTS int64,
 	stage func(*table.Table, *table.Transaction) error,
 ) (*table.Table, error) {
 	if next.UpdatedAt.IsZero() {
@@ -300,7 +293,7 @@ func (s *Store) commitWithCheckpoint(
 		if isFenced(cur, expectedPrev) {
 			return fmt.Errorf("%w: cluster=%s checkpoint changed", ErrFenced, cluster)
 		}
-		return nil
+		return checkOpen(tbl, minTS)
 	}
 
 	var lastErr error
@@ -344,7 +337,7 @@ func (s *Store) commitWithCheckpoint(
 		if err == nil {
 			return committed, nil
 		}
-		if errors.Is(err, ErrFenced) {
+		if errors.Is(err, ErrFenced) || errors.Is(err, ErrDayClosed) {
 			return nil, err
 		}
 		lastErr = err
@@ -363,7 +356,7 @@ func (s *Store) AppendWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, func(_ *table.Table, txn *table.Transaction) error {
+	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTimestamp(records...), func(_ *table.Table, txn *table.Transaction) error {
 		if len(records) == 0 {
 			return nil
 		}
@@ -397,7 +390,8 @@ func isFenced(cur, expected *Checkpoint) bool {
 // b. Rows are ordered by (__rv, __ts), matching the <table>_current view: a
 // stale-TTL or cluster-removal tombstone reuses the __rv of the object's last
 // known row, so if the object turns out to still exist at that same __rv, the
-// row re-adding it wins by its later __ts. DELETED wins a complete tie.
+// row re-adding it wins by its later __ts. In a complete tie DELETED wins, and
+// SNAPSHOT, which describes the state before any event at that time, loses.
 func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
 	// Zero marks the switch to opaque versions for the rest of the stream.
 	if aRV != bRV {
@@ -409,14 +403,25 @@ func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
 	if aTS != bTS {
 		return aTS > bTS
 	}
-	return aOp == batch.OpDeleted && bOp != batch.OpDeleted
+	return tieRank(aOp) > tieRank(bOp)
+}
+
+func tieRank(op string) int {
+	switch op {
+	case batch.OpDeleted:
+		return 2
+	case batch.OpSnapshot:
+		return 0
+	default:
+		return 1
+	}
 }
 
 // ClusterState is the latest known state of a cluster's objects in a table.
 type ClusterState struct {
 	Live    map[string]int64 // UID -> latest __rv of objects whose latest row is not DELETED
 	Deleted map[string]int64 // UID -> latest __rv of objects whose latest row is DELETED
-	MaxRV   int64            // highest __rv of any row
+	MaxRV   int64            // highest __rv of any row read
 }
 
 // ScanLiveUIDs returns the Live part of ScanClusterState.
@@ -431,7 +436,7 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 // ScanClusterState projects only (__uid, __rv, __op, __ts) for the given cluster
 // from the Iceberg table and returns the latest state of every object. Used during
 // resyncs to compute minimal diffs and synthesize DELETED tombstones for offline
-// deletes.
+// deletes. Rows before the cluster's latest daily snapshot are not read.
 func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cluster string) (*ClusterState, error) {
 	tbl, err := s.cat.LoadTable(ctx, ident)
 	if err != nil {
@@ -441,8 +446,12 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 		return &ClusterState{Live: map[string]int64{}, Deleted: map[string]int64{}}, nil
 	}
 
+	var filter iceberg.BooleanExpression = iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
+	if day, ok := SnapshotDay(tbl, cluster); ok {
+		filter = iceberg.NewAnd(filter, iceberg.GreaterThanEqual(iceberg.Reference(schema.ColTS), day))
+	}
 	scan := tbl.Scan(
-		table.WithRowFilter(iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)),
+		table.WithRowFilter(filter),
 		table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColOp, schema.ColTS),
 	)
 	sc, records, err := scan.ToArrowRecords(ctx)
@@ -509,7 +518,7 @@ func (s *Store) UpsertWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, func(tbl *table.Table, txn *table.Transaction) error {
+	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTimestamp(dataRecords...), func(tbl *table.Table, txn *table.Transaction) error {
 		var dataFiles []iceberg.DataFile
 		if len(dataRecords) > 0 {
 			seq := retainRecordsSeq(dataRecords)

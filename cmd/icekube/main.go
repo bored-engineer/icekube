@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -38,32 +36,9 @@ func main() {
 }
 
 // Validate the entire plan before any retention or expiration can run.
-func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config, suffix string) error {
-	reserved := map[string]bool{icebergstore.ClustersTableName: true, icebergstore.ErrorsTableName: true}
+func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config) error {
 	for _, rc := range cfg.Resources {
-		id := rc.EffectiveTableIdent(cfg.Catalog.Namespace)
-		reserved[strings.ToLower(id[1])] = true
-		if !rc.IsUpsert() {
-			reserved[strings.ToLower(icebergstore.CurrentStateViewIdent(id)[1])] = true
-		}
-	}
-	for _, rc := range cfg.Resources {
-		id := rc.EffectiveTableIdent(cfg.Catalog.Namespace)
-		if suffix != "" && !rc.IsUpsert() {
-			dest := compactor.ArchiveTableIdent(id, suffix)
-			if reserved[strings.ToLower(dest[1])] {
-				return fmt.Errorf("archive destination %v collides with an existing target", dest)
-			}
-			tbl, err := cat.LoadTable(ctx, dest)
-			if err == nil {
-				if err := compactor.CheckArchive(tbl, strings.Join(id, ".")); err != nil {
-					return err
-				}
-			} else if !errors.Is(err, catalog.ErrNoSuchTable) {
-				return err
-			}
-		}
-		tbl, err := cat.LoadTable(ctx, id)
+		tbl, err := cat.LoadTable(ctx, rc.EffectiveTableIdent(cfg.Catalog.Namespace))
 		if errors.Is(err, catalog.ErrNoSuchTable) {
 			continue
 		}
@@ -77,28 +52,17 @@ func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *confi
 	return nil
 }
 
-func checkCompactFlags(extra []string, retention time.Duration, archiveSuffix string) error {
-	if len(extra) > 0 {
-		return fmt.Errorf("unexpected arguments %q", extra)
-	}
-	if archiveSuffix != "" && retention <= 0 {
-		return errors.New("--archive-suffix requires --retention: only days older than it are archived")
-	}
-	return nil
-}
-
 func runCompact(args []string, logger *slog.Logger) {
 	fs := flag.NewFlagSet("compact", flag.ExitOnError)
 	cfgPath := fs.String("config", "config.yaml", "path to icekube YAML config file")
-	retention := fs.Duration("retention", 0, "prune superseded/deleted rows older than this duration (0 disables row pruning)")
-	archiveSuffix := fs.String("archive-suffix", "", "archive closed days older than --retention into <table><suffix> with start-of-day baselines (e.g. _archive)")
+	retention := fs.Duration("retention", 0, "drop history older than this duration, keeping live objects (0 disables)")
 	minFiles := fs.Int("min-files", 2, "minimum data files per cluster required to trigger pure bin-pack compaction")
 	expireOlder := fs.Duration("expire-snapshots", 0, "expire Iceberg snapshots older than this duration (0 disables expiration)")
 	retainLast := fs.Int("retain-last", 1, "minimum number of recent snapshots to keep when expiring snapshots")
 	expireMetadata := fs.Duration("expire-metadata", 0, "delete unreferenced table metadata files older than this duration (0 disables)")
 	_ = fs.Parse(args)
-	if err := checkCompactFlags(fs.Args(), *retention, *archiveSuffix); err != nil {
-		logger.Error("invalid arguments", "err", err)
+	if fs.NArg() > 0 {
+		logger.Error("unexpected arguments", "args", fs.Args())
 		os.Exit(2)
 	}
 
@@ -120,13 +84,12 @@ func runCompact(args []string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 
-	if err := validateCompactTargets(ctx, store.Catalog(), cfg, *archiveSuffix); err != nil {
+	if err := validateCompactTargets(ctx, store.Catalog(), cfg); err != nil {
 		logger.Error("invalid compaction targets", "err", err)
 		os.Exit(1)
 	}
 	opts := compactor.Options{
 		Retention:                *retention,
-		ArchiveSuffix:            *archiveSuffix,
 		MinFilesToCompact:        *minFiles,
 		ExpireSnapshotsOlderThan: *expireOlder,
 		RetainLastSnapshots:      *retainLast,
@@ -135,24 +98,19 @@ func runCompact(args []string, logger *slog.Logger) {
 	}
 
 	type compactTarget struct {
-		ident      table.Identifier
-		upsert     bool
-		expireOnly bool
+		ident  table.Identifier
+		upsert bool
+		append bool
+		daily  bool
 	}
 	targets := make([]compactTarget, 0, len(cfg.Resources)+2)
 	for _, rc := range cfg.Resources {
 		targets = append(targets, compactTarget{
 			ident:  rc.EffectiveTableIdent(cfg.Catalog.Namespace),
 			upsert: rc.IsUpsert(),
+			append: !rc.IsUpsert(),
+			daily:  rc.ShouldSnapshotDaily(),
 		})
-		if *archiveSuffix != "" && !rc.IsUpsert() {
-			// Archived days are written once as a unit, so they need no compaction, but
-			// every archived (cluster, day) adds a snapshot.
-			targets = append(targets, compactTarget{
-				ident:      compactor.ArchiveTableIdent(rc.EffectiveTableIdent(cfg.Catalog.Namespace), *archiveSuffix),
-				expireOnly: true,
-			})
-		}
 	}
 	// Also compact & maintain append-only metadata tables (icekube_clusters, icekube_errors).
 	targets = append(targets,
@@ -163,17 +121,18 @@ func runCompact(args []string, logger *slog.Logger) {
 	var failed bool
 	for _, tgt := range targets {
 		tblOpts := opts
-		tblOpts.ExpireOnly = tgt.expireOnly
+		tblOpts.DailySnapshots = tgt.daily
 		if tgt.upsert {
-			// Upsert tables hold live state only; skip CDC daily archival and row retention pruning.
-			tblOpts.ArchiveSuffix = ""
-			tblOpts.Retention = 0
+			tblOpts.Retention = 0 // These tables hold live state only.
 		}
 		stats, err := compactor.CompactTable(ctx, store.Catalog(), tgt.ident, tblOpts)
 		if err != nil {
 			logger.Error("compaction failed", "table", tgt.ident, "err", err)
 			failed = true
 			continue
+		}
+		if tgt.append {
+			refreshView(ctx, store, tgt.ident, logger)
 		}
 		logger.Info("table compaction finished",
 			"table", stats.Table,
@@ -183,14 +142,29 @@ func runCompact(args []string, logger *slog.Logger) {
 			"rows_before", stats.RowsBefore,
 			"rows_after", stats.RowsAfter,
 			"rows_pruned", stats.RowsPruned,
-			"days_archived", stats.DaysArchived,
-			"rows_archived", stats.RowsArchived,
+			"days_snapshotted", stats.DaysSnapshotted,
+			"snapshot_rows", stats.SnapshotRows,
 			"snapshots_expired", stats.SnapshotsExpired,
 			"metadata_deleted", stats.MetadataDeleted,
 		)
 	}
 	if failed {
 		os.Exit(1)
+	}
+}
+
+// refreshView lets the current-state view skip days made redundant by new daily
+// snapshots. The view stays correct without this, only slower.
+func refreshView(ctx context.Context, store *icebergstore.Store, ident table.Identifier, logger *slog.Logger) {
+	tbl, err := store.Catalog().LoadTable(ctx, ident)
+	if errors.Is(err, catalog.ErrNoSuchTable) {
+		return
+	}
+	if err == nil {
+		err = store.EnsureCurrentStateView(ctx, ident, tbl.Schema())
+	}
+	if err != nil {
+		logger.Warn("failed to refresh current-state view", "table", ident, "err", err)
 	}
 }
 

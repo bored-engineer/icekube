@@ -56,7 +56,7 @@ func TestRestoreAfterPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	compact := func(at time.Time) {
-		_, err := compactor.CompactTable(c, cat, podsIdent, compactor.Options{ArchiveSuffix: "_archive", Retention: 24 * time.Hour, Now: func() time.Time { return at }})
+		_, err := compactor.CompactTable(c, cat, podsIdent, compactor.Options{DailySnapshots: true, Retention: 24 * time.Hour, Now: func() time.Time { return at }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,4 +94,36 @@ func TestHTTP200Error(t *testing.T) {
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatal("consecutive watch failures never persistent")
+}
+
+func TestRowTimeFollowsPreviousOwner(t *testing.T) {
+	now := time.Now()
+	for lead, follow := range map[time.Duration]bool{-time.Minute: false, 30 * time.Minute: true, 48 * time.Hour: false} {
+		prev := now.Add(lead)
+		got := rowTime(&ice.Checkpoint{UpdatedAt: prev})
+		if follow != (got.After(prev) && got.Sub(prev) <= time.Microsecond) || !follow && time.Since(got) > time.Minute {
+			t.Errorf("lead %v: got %v after %v", lead, got, prev)
+		}
+	}
+}
+
+// A stream whose rows were rejected because their day was closed must write them
+// again with a current time instead of losing them.
+func TestStreamRecoversFromClosedDay(t *testing.T) {
+	cat := newTestCatalog(t)
+	s := ice.NewStore(cat)
+	r := newTestRunner(t, s, "append")
+	ensurePods(t, s, true)
+	closed := time.Now().Add(1500 * time.Millisecond)
+	if err := s.CloseDays(t.Context(), podsIdent, closed.UnixMicro()); err != nil {
+		t.Fatal(err)
+	}
+	f := fakeCluster{rv: "100", initial: []string{jsonWatchEvent("ADDED", "p", "50", "n")}}
+	streamUntil(t, r, f.start(t), func() bool { return checkpoint(t, cat, "c") != nil })
+	if time.Now().Before(closed) {
+		t.Fatal("committed rows of a closed day")
+	}
+	if live := liveUIDs(t, s); len(live) != 1 {
+		t.Fatalf("live=%v", live)
+	}
 }

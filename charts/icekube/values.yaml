@@ -107,16 +107,16 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# Optional CronJob running `icekube compact` for compaction, safe row pruning,
-# self-contained daily archival, and snapshot expiration.
+# Optional CronJob running `icekube compact` for compaction, daily snapshots,
+# retention, and Iceberg snapshot expiration. Days are closed one hour after
+# midnight UTC, so run it later than that.
 compactor:
   enabled: false
   schedule: "0 2 * * *" # Daily at 02:00 UTC
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
-  retention: 168h        # 7d (0 disables row pruning)
-  archiveSuffix: ""      # e.g., "_archive" for self-contained daily archive tables
+  retention: 168h        # 7d of history; live objects are always kept (0 disables)
   minFiles: 2
   expireSnapshots: 24h
   expireMetadata: 72h    # delete unreferenced *.metadata.json files (0 disables)

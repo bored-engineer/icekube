@@ -54,12 +54,12 @@ func TestPruneRewritesOnlyAffectedDays(t *testing.T) {
 	assertRows(t, f.rows(f.ident), []string{"01T02 b@2 ADDED", "19T01 c@4 ADDED"})
 }
 
-func TestExpireOnly(t *testing.T) {
+func TestExpireWithoutCompaction(t *testing.T) {
 	f := newFixture(t, true)
 	f.append(dec(1, 1), "a", "1", batch.OpAdded)
 	f.append(dec(1, 2), "b", "2", batch.OpAdded)
 	time.Sleep(5 * time.Millisecond)
-	stats, err := CompactTable(context.Background(), f.cat, f.ident, Options{ExpireOnly: true, ExpireSnapshotsOlderThan: time.Millisecond})
+	stats, err := CompactTable(context.Background(), f.cat, f.ident, Options{MinFilesToCompact: 99, ExpireSnapshotsOlderThan: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}

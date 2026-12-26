@@ -108,13 +108,16 @@ func (f *fixture) upsert(cluster, uid, rv string) {
 	}
 }
 
-func (f *fixture) archive(now time.Time) {
+// daily runs a compaction with daily snapshots and a week of retention.
+func (f *fixture) daily(now time.Time) *TableStats {
 	f.t.Helper()
-	if _, err := CompactTable(context.Background(), f.cat, f.ident, Options{
-		Retention: 7 * 24 * time.Hour, ArchiveSuffix: "_archive", Now: func() time.Time { return now },
-	}); err != nil {
+	stats, err := CompactTable(context.Background(), f.cat, f.ident, Options{
+		Retention: 7 * 24 * time.Hour, DailySnapshots: true, Now: func() time.Time { return now },
+	})
+	if err != nil {
 		f.t.Fatalf("CompactTable: %v", err)
 	}
+	return stats
 }
 
 func (f *fixture) rows(ident table.Identifier) []string {
@@ -145,39 +148,6 @@ func assertRows(t *testing.T, got, want []string) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got rows:\n%q\nwant:\n%q", got, want)
 	}
-}
-
-// Compaction usually runs mid-day, when the retention cutoff falls inside a day
-// that is not archived yet. Its rows must not be pruned before they are archived.
-func TestArchiveKeepsPartiallyExpiredDay(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(10, 0), "short", "10", batch.OpAdded)
-	f.append(dec(10, 1), "short", "11", batch.OpDeleted)
-	f.append(dec(10, 5), "later", "12", batch.OpAdded)
-	f.archive(dec(17, 2))
-	assertRows(t, f.rows(f.ident), []string{"10T00 short@10 ADDED", "10T01 short@11 DELETED", "10T05 later@12 ADDED"})
-	f.archive(dec(18, 2))
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")),
-		[]string{"10T00 short@10 ADDED", "10T01 short@11 DELETED", "10T05 later@12 ADDED"})
-	assertRows(t, f.rows(f.ident), []string{"10T05 later@12 ADDED"})
-}
-
-// Every archived day needs a baseline of all objects alive at its start, even when
-// they were superseded after the cutoff and even on days without events.
-func TestArchiveBaselineSurvivesPruning(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(9, 12), "pod", "10", batch.OpAdded)
-	f.append(dec(11, 12), "other", "20", batch.OpAdded)
-	f.append(dec(14, 12), "pod", "30", batch.OpModified)
-	for day := 17; day <= 20; day++ {
-		f.archive(dec(day, 2))
-	}
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{
-		"09T12 pod@10 ADDED",
-		"10T00 pod@10 ADDED",
-		"11T00 pod@10 ADDED", "11T12 other@20 ADDED",
-		"12T00 other@20 ADDED", "12T00 pod@10 ADDED",
-	})
 }
 
 func TestPruneKeepsRowReaddedAtSameRV(t *testing.T) {
@@ -231,79 +201,7 @@ func TestUpsertCompactionRetriesConflicts(t *testing.T) {
 	}
 }
 
-func TestLateEventsRepairArchiveAndBaselines(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(9, 10), "p", "1", batch.OpAdded)
-	f.append(dec(9, 11), "p", "2", batch.OpModified)
-	f.archive(dec(19, 2))
-	f.append(dec(9, 12), "p", "3", batch.OpDeleted)
-	f.append(dec(10, 3), "q", "4", batch.OpAdded)
-	f.append(dec(10, 4), "q", "5", batch.OpDeleted)
-	for range 2 {
-		f.archive(dec(19, 2))
-		assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{
-			"09T10 p@1 ADDED", "09T11 p@2 MODIFIED", "09T12 p@3 DELETED", "10T03 q@4 ADDED", "10T04 q@5 DELETED",
-		})
-	}
-}
-func TestArchiveRefusesUnmarkedDestination(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(9, 10), "p", "1", batch.OpAdded)
-	tbl, err := f.cat.LoadTable(t.Context(), f.ident)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.EnsureTable(t.Context(), ArchiveTableIdent(f.ident, "_archive"), tbl.Schema(), true); err != nil {
-		t.Fatal(err)
-	}
-	_, err = CompactTable(t.Context(), f.cat, f.ident, Options{Retention: 24 * time.Hour, ArchiveSuffix: "_archive", Now: func() time.Time { return dec(15, 0) }})
-	if err == nil {
-		t.Fatal("accepted unrelated table")
-	}
-}
-
-func TestRetentionPreservesWinningDeleteAcrossCutoff(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(10, 1), "p", "1", batch.OpAdded)
-	f.append(dec(9, 23), "p", "2", batch.OpDeleted)
-	f.archive(dec(17, 2))
-	assertRows(t, f.rows(f.ident), []string{"09T23 p@2 DELETED", "10T01 p@1 ADDED"})
-	live, err := f.store.ScanLiveUIDs(t.Context(), f.ident, "a")
-	if err != nil || len(live) > 0 {
-		t.Fatalf("live=%v err=%v", live, err)
-	}
-	f.archive(dec(19, 2))
-	assertRows(t, f.rows(f.ident), []string{})
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T23 p@2 DELETED", "10T01 p@1 ADDED"})
-}
-
-func TestLatePriorEventCannotResurrectArchivedDelete(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(9, 1), "p", "1", batch.OpAdded)
-	f.append(dec(9, 3), "p", "3", batch.OpDeleted)
-	f.archive(dec(17, 2))
-	f.append(dec(9, 2), "p", "2", batch.OpModified)
-	f.archive(dec(18, 2))
-	f.archive(dec(19, 2))
-	assertRows(t, f.rows(f.ident), []string{})
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@1 ADDED", "09T02 p@2 MODIFIED", "09T03 p@3 DELETED"})
-}
-
-func TestIncrementalArchiveHonorsEarlierDelete(t *testing.T) {
-	f := newFixture(t, true)
-	f.append(dec(9, 1), "p", "3", batch.OpDeleted)
-	f.archive(dec(17, 2))
-	f.append(dec(10, 2), "p", "2", batch.OpModified)
-	f.archive(dec(19, 2))
-	assertRows(t, f.rows(f.ident), []string{})
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@3 DELETED", "10T02 p@2 MODIFIED"})
-	f.append(dec(12, 2), "p", "4", batch.OpAdded)
-	f.archive(dec(21, 2))
-	assertRows(t, f.rows(f.ident), []string{"12T02 p@4 ADDED"})
-	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@3 DELETED", "10T02 p@2 MODIFIED", "12T02 p@4 ADDED", "13T00 p@4 ADDED"})
-}
-
-func TestRetentionWithoutArchivePreservesWinningDelete(t *testing.T) {
+func TestRetentionPreservesWinningDelete(t *testing.T) {
 	f := newFixture(t, true)
 	f.append(dec(10, 1), "p", "1", batch.OpAdded)
 	f.append(dec(9, 23), "p", "2", batch.OpDeleted)

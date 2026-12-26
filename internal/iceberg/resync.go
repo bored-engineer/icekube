@@ -3,6 +3,7 @@ package icebergstore
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -18,6 +19,7 @@ type ResyncStage struct {
 	store     *Store
 	tbl       *table.Table
 	files     []iceberg.DataFile
+	minTS     int64
 	attempted bool
 }
 
@@ -26,10 +28,11 @@ func (s *Store) NewResyncStage(ctx context.Context, ident table.Identifier) (*Re
 	if err != nil {
 		return nil, err
 	}
-	return &ResyncStage{store: s, tbl: tbl}, nil
+	return &ResyncStage{store: s, tbl: tbl, minTS: math.MaxInt64}, nil
 }
 
 func (s *ResyncStage) Write(ctx context.Context, rec arrow.RecordBatch) error {
+	s.minTS = min(s.minTS, minTimestamp(rec))
 	for df, err := range table.WriteRecords(ctx, s.tbl, rec.Schema(), retainRecordsSeq([]arrow.RecordBatch{rec})) {
 		if err != nil {
 			return fmt.Errorf("stage resync: %w", err)
@@ -58,7 +61,7 @@ func (s *ResyncStage) Abort() {
 }
 
 func (s *ResyncStage) Commit(ctx context.Context, cluster string, prev *Checkpoint, next Checkpoint, overwrite bool) (*table.Table, error) {
-	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, func(tbl *table.Table, txn *table.Transaction) error {
+	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, s.minTS, func(tbl *table.Table, txn *table.Transaction) error {
 		if s.tbl.Metadata().TableUUID() != tbl.Metadata().TableUUID() || !s.tbl.Spec().Equals(tbl.Spec()) {
 			return fmt.Errorf("table changed during resync")
 		}

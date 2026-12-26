@@ -10,6 +10,8 @@ const (
 	OpAdded    = "ADDED"
 	OpModified = "MODIFIED"
 	OpDeleted  = "DELETED"
+	// OpSnapshot marks the rows describing every live object at the start of a day.
+	OpSnapshot = "SNAPSHOT"
 
 	ContentTypeProtobuf = "application/vnd.kubernetes.protobuf"
 	ContentTypeJSON     = "application/json"
