@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"k8s.io/client-go/rest"
 
+	"github.com/bored-engineer/icekube/internal/batch"
 	"github.com/bored-engineer/icekube/internal/config"
 	"github.com/bored-engineer/icekube/internal/encoder"
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
@@ -345,7 +347,7 @@ func TestSweepOrphanedClusters(t *testing.T) {
 	seedCluster(t, store, enc, r, srv.URL, "configured", 2*time.Hour)
 	seedCluster(t, store, enc, r, srv.URL, "other-deployment", time.Minute)
 
-	r.sweepOrphanedClusters(ctx, map[string]config.ClusterEntry{"configured": {}}, r.activePeers)
+	r.sweepOrphanedClusters(ctx, map[string]bool{"configured": true}, r.activePeers)
 
 	for cluster, want := range map[string]int{"removed": 0, "configured": 1, "other-deployment": 1} {
 		live, err := store.ScanLiveUIDs(ctx, podsIdent, cluster)
@@ -418,5 +420,113 @@ func TestIncompleteWatchListDiscardsStagedFiles(t *testing.T) {
 				t.Fatalf("checkpoint=%+v rows=%v", cp, rows)
 			}
 		})
+	}
+}
+
+func TestReconnectDetectsReplacementWithHigherRV(t *testing.T) {
+	for _, mode := range []string{"append", "upsert"} {
+		for _, initialFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/initialFailure=%t", mode, initialFailure), func(t *testing.T) {
+				testReconnectReplacement(t, mode, initialFailure)
+			})
+		}
+	}
+}
+
+func testReconnectReplacement(t *testing.T, mode string, initialFailure bool) {
+	var switched atomic.Bool
+	var watches, reads atomic.Int32
+	inner := newJSONAPIServer(t, podsAvailable, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("sendInitialEvents") == "true" {
+			uid := "old"
+			rv := "100"
+			if switched.Load() {
+				uid = "new"
+				rv = "9000"
+			}
+			fmt.Fprint(w, jsonWatchEvent("ADDED", uid, rv, "n")+strings.Replace(initialEventsEnd, "100", rv, 1))
+			return
+		}
+		if watches.Add(1) == 1 {
+			switched.Store(true)
+			return
+		}
+		holdWatch(w, r)
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/namespaces/kube-system" {
+			if reads.Add(1) == 1 && initialFailure {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `{"metadata":{"uid":"cluster-%t"}}`, switched.Load())
+			return
+		}
+		if r.URL.Query().Get("limit") == "1" {
+			fmt.Fprint(w, `{"metadata":{"resourceVersion":"9000"}}`)
+			return
+		}
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	s := icebergstore.NewStore(newTestCatalog(t))
+	r := newTestRunner(t, s, mode)
+	streamUntil(t, r, config.ClusterEntry{Name: "c", RestConfig: &rest.Config{Host: srv.URL}}, func() bool { return watches.Load() > 1 })
+	if got := liveUIDs(t, s); !slices.Equal(got, []string{"new"}) {
+		t.Fatal("identity reads", reads.Load(), "live", got)
+	}
+}
+
+func TestInvalidStartupContextIsNotOrphaned(t *testing.T) {
+	s := icebergstore.NewStore(newTestCatalog(t))
+	r := newTestRunner(t, s, "append")
+	enc := ensurePods(t, s, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rec, err := enc.Encode("c", time.Now().Add(-2*time.Hour), []batch.Event{{UID: "pod", ResourceVersion: "1", Op: batch.OpAdded}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Release()
+	_, err = s.AppendWithCheckpoint(ctx, podsIdent, "c", []arrow.RecordBatch{rec}, nil, icebergstore.Checkpoint{RV: "1", UpdatedAt: time.Now().Add(-2 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/config"
+	err = os.WriteFile(path, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://c.invalid
+    certificate-authority: missing.pem
+- name: ok
+  cluster:
+    server: https://ok.invalid
+contexts:
+- name: c
+  context:
+    cluster: c
+- name: ok
+  context:
+    cluster: ok
+`), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := config.KubeconfigWatcher{Path: path}
+	err = w.RunWithConfigured(ctx, func(entries map[string]config.ClusterEntry, names map[string]bool) {
+		if len(entries) != 1 || !names["c"] {
+			t.Fatalf("entries=%v names=%v", entries, names)
+		}
+		r.sweepOrphanedClusters(ctx, names, []string{"0"})
+		cancel()
+	})
+	if err != nil && err != context.Canceled {
+		t.Fatal(err)
+	}
+	if len(liveUIDs(t, s)) != 1 {
+		t.Fatal("configured cluster tombstoned")
 	}
 }

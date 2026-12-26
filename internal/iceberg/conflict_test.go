@@ -306,3 +306,68 @@ func TestRenewedCheckpointVetoesStaleCleanup(t *testing.T) {
 		t.Fatalf("stale cleanup returned %v", err)
 	}
 }
+
+func TestHeartbeatDuringCleanupFencesDelete(t *testing.T) {
+	c := t.Context()
+	s := newTestSQLiteStore(t)
+	id := table.Identifier{"ns", "pods"}
+	tbl, e := s.EnsureResourceTable(c, id, envelopeSchema(), false, "upsert")
+	if e != nil {
+		t.Fatal(e)
+	}
+	cp := Checkpoint{RV: "1", Owner: "pod", Generation: "old"}
+	rec := envelopeRow(t, tbl, "a", 1, batch.OpAdded, time.Now())
+	defer rec.Release()
+	old, e := s.UpsertWithCheckpoint(c, id, "a", []arrow.RecordBatch{rec}, nil, nil, cp)
+	if e != nil {
+		t.Fatal(e)
+	}
+	hook := &hookCatalog{Catalog: s.Catalog(), hook: func() {
+		fresh := cp
+		fresh.Generation = "new"
+		if _, e := s.AppendWithCheckpoint(c, id, "a", nil, &cp, fresh); e != nil {
+			t.Fatal(e)
+		}
+	}}
+	e = NewStore(hook).DeleteClusterAt(c, old, "a")
+	live, err := s.ScanLiveUIDs(c, id, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(e, ErrFenced) {
+		t.Fatalf("cleanup returned %v, want ErrFenced", e)
+	}
+	if len(live) != 1 {
+		t.Fatal("fresh partition lost")
+	}
+}
+
+func TestConcurrentBookmarkCannotRegressCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	s := newTestSQLiteStore(t)
+	id := table.Identifier{"ns", "pods"}
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append"); err != nil {
+		t.Fatal(err)
+	}
+	cp := Checkpoint{RV: "1", Owner: "pod", Generation: "initial"}
+	if _, err := s.AppendWithCheckpoint(ctx, id, "a", nil, nil, cp); err != nil {
+		t.Fatal(err)
+	}
+	hook := &hookCatalog{Catalog: s.Catalog(), hook: func() {
+		if _, err := s.AppendWithCheckpoint(ctx, id, "a", nil, &cp, Checkpoint{RV: "3", Owner: "pod", Generation: "winner"}); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	_, err := NewStore(hook).AppendWithCheckpoint(ctx, id, "a", nil, &cp, Checkpoint{RV: "2", Owner: "pod", Generation: "stale"})
+	if !errors.Is(err, ErrFenced) {
+		t.Fatalf("stale bookmark: %v", err)
+	}
+	tbl, err := s.Catalog().LoadTable(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, err := ReadCheckpoint(tbl, "a")
+	if err != nil || winner == nil || winner.RV != "3" {
+		t.Fatalf("checkpoint=%+v err=%v", winner, err)
+	}
+}

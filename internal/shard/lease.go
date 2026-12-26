@@ -2,6 +2,8 @@ package shard
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -139,6 +141,11 @@ func (d *LeasePeerDiscoverer) labels() map[string]string {
 }
 
 func (d *LeasePeerDiscoverer) leaseName() string {
+	if d.Group != "" {
+		// Bound the name even for long pod and group names.
+		sum := sha256.Sum256([]byte(d.Group + "\x00" + d.Self))
+		return fmt.Sprintf("icekube-group-%x", sum[:20])
+	}
 	return "icekube-peer-" + d.Self
 }
 
@@ -181,8 +188,12 @@ func (d *LeasePeerDiscoverer) renewSelf(ctx context.Context, leaseDur time.Durat
 }
 
 func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time.Duration) ([]string, error) {
+	selector := labels.SelectorFromSet(d.labels()).String()
+	if d.Group == "" {
+		selector += ",!" + peerLeaseGroupKey
+	}
 	list, err := d.Client.CoordinationV1().Leases(d.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(d.labels()).String(),
+		LabelSelector: selector,
 	})
 	if err != nil {
 		return nil, err
@@ -208,5 +219,5 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 		}
 	}
 	slices.Sort(peers)
-	return peers, nil
+	return slices.Compact(peers), nil
 }

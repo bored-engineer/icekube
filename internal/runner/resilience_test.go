@@ -365,8 +365,11 @@ func TestQuietStreamRenewsCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(tbl.Metadata().Snapshots()); n != 0 {
-		t.Fatalf("heartbeat created %d snapshots", n)
+	if tbl.CurrentSnapshot() == nil {
+		t.Fatal("heartbeat did not advance the snapshot fence")
+	}
+	if files, err := tbl.Scan().PlanFiles(t.Context()); err != nil || len(files) != 0 {
+		t.Fatalf("heartbeat files=%d err=%v", len(files), err)
 	}
 }
 

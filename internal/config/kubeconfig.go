@@ -154,6 +154,12 @@ type KubeconfigWatcher struct {
 // Run blocks until ctx is canceled, invoking onChange on validated kubeconfig updates.
 // It performs an initial load before entering the watch loop.
 func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]ClusterEntry)) error {
+	return w.RunWithConfigured(ctx, func(entries map[string]ClusterEntry, _ map[string]bool) { onChange(entries) })
+}
+
+// RunWithConfigured publishes the runnable entries and the full set of
+// matching context names together, including temporarily invalid contexts.
+func (w *KubeconfigWatcher) RunWithConfigured(ctx context.Context, onChange func(map[string]ClusterEntry, map[string]bool)) error {
 	logger := w.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -171,6 +177,7 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 	if err != nil {
 		return fmt.Errorf("hash initial kubeconfig %s: %w", w.Path, err)
 	}
+
 	var generation uint64
 	var lastGood map[string]ClusterEntry
 	// lastInvalid holds the error of each currently invalid context.
@@ -193,6 +200,7 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 			nowInvalid[name] = ctxErr.Error()
 			errs = append(errs, ctxErr)
 			prev, known := lastGood[name]
+
 			if known {
 				clusters[name] = prev
 			}
@@ -211,7 +219,17 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 	if err != nil {
 		return err
 	}
-	onChange(initial)
+	publish := func(entries map[string]ClusterEntry) {
+		names := make(map[string]bool, len(entries)+len(lastInvalid))
+		for name := range entries {
+			names[name] = true
+		}
+		for name := range lastInvalid {
+			names[name] = true
+		}
+		onChange(entries, names)
+	}
+	publish(initial)
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -253,7 +271,7 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 		lastHash = h
 		metrics.KubeconfigReloadsTotal.WithLabelValues("ok").Inc()
 		logger.Info("reloaded kubeconfig", "path", w.Path, "trigger", trigger, "clusters", len(clusters))
-		onChange(clusters)
+		publish(clusters)
 	}
 
 	pollTicker := time.NewTicker(pollInterval)

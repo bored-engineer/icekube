@@ -63,6 +63,7 @@ type Runner struct {
 	// Lease renewal never waits for a reconcile.
 	stateMu     sync.Mutex
 	lastAll     map[string]config.ClusterEntry
+	configured  map[string]bool
 	activePeers []string
 	leaseCtx    context.Context
 	cancelLease context.CancelFunc
@@ -166,9 +167,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		Logger:   r.logger,
 	}
 
-	err := watcher.Run(ctx, func(allClusters map[string]config.ClusterEntry) {
+	err := watcher.RunWithConfigured(ctx, func(allClusters map[string]config.ClusterEntry, names map[string]bool) {
 		r.stateMu.Lock()
-		r.lastAll = allClusters
+		r.lastAll, r.configured = allClusters, names
 		r.stateMu.Unlock()
 		r.requestReconcile()
 	})
@@ -215,7 +216,7 @@ func (r *Runner) reconcileLoop(ctx context.Context) {
 		}
 
 		r.stateMu.Lock()
-		all, peers := r.lastAll, r.activePeers
+		all, names, peers := r.lastAll, r.configured, r.activePeers
 		workCtx := ctx
 		if r.leaseCtx != nil {
 			workCtx = r.leaseCtx
@@ -231,7 +232,7 @@ func (r *Runner) reconcileLoop(ctx context.Context) {
 		r.reconcileClusters(workCtx, all, peers)
 		if sweep || !swept {
 			swept = true
-			r.sweepOrphanedClusters(workCtx, all, peers)
+			r.sweepOrphanedClusters(workCtx, names, peers)
 		}
 	}
 }
@@ -247,7 +248,7 @@ func (r *Runner) selfPeer() string {
 // from the kubeconfig, i.e. that were removed while no worker was running. Another
 // icekube deployment may share these tables, so a cluster only counts as orphaned
 // once its checkpoint is older than staleTTL.
-func (r *Runner) sweepOrphanedClusters(ctx context.Context, all map[string]config.ClusterEntry, peers []string) {
+func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]bool, peers []string) {
 	if r.cfg.StaleTTL <= 0 {
 		return
 	}
@@ -265,7 +266,7 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, all map[string]confi
 			if !ok {
 				continue
 			}
-			if _, configured := all[cluster]; configured || shard.Owner(cluster, peers) != self {
+			if names[cluster] || shard.Owner(cluster, peers) != self {
 				continue
 			}
 			if cp, err := icebergstore.ReadCheckpoint(tbl, cluster); err == nil && r.isStale(cp) {
@@ -914,16 +915,8 @@ func (r *Runner) runStreamOnce(
 		return nil
 	}
 
-	clusterUID := client.ClusterUID(ctx)
-	switch {
-	case cp == nil || cp.RV == "":
+	if cp == nil || cp.RV == "" {
 		if err := resync("cold_start"); err != nil {
-			return err
-		}
-	case clusterUID != "" && cp.ClusterUID != "" && cp.ClusterUID != clusterUID:
-		log.Warn("a different cluster is served under this name; performing full resync",
-			"old_cluster_uid", cp.ClusterUID, "new_cluster_uid", clusterUID)
-		if err := resync("cluster_replaced"); err != nil {
 			return err
 		}
 	}
@@ -953,8 +946,18 @@ func (r *Runner) runStreamOnce(
 			return ctx.Err()
 		}
 
-		// A watch from a resourceVersion the server has not reached yet stays silent
-		// instead of failing, so detect a rebuilt or restored cluster up front.
+		// A replacement can have a higher RV. Recheck identity before
+		// resuming any watch that did not just complete a full list.
+		if !synced {
+			if uid := client.ClusterUID(ctx); uid != "" && uid != cp.ClusterUID {
+				log.Info("cluster identity changed or became available", "old_cluster_uid", cp.ClusterUID, "new_cluster_uid", uid)
+				if err := resync("cluster_replaced"); err != nil {
+					return err
+				}
+				watchRV, lastCommit = cp.RV, time.Now()
+			}
+		}
+		// A future RV can leave the watch silent after an etcd restore.
 		if !synced {
 			serverRV, err := client.CurrentRV(ctx, rc.GVR())
 			if err != nil {
@@ -1000,9 +1003,6 @@ func (r *Runner) runStreamOnce(
 					return nil
 				}
 				nextCP := r.nextCheckpoint(curCP, lastRV)
-				if clusterUID != "" {
-					nextCP.ClusterUID = clusterUID
-				}
 				if _, err := r.store.AppendWithCheckpoint(ctx, ident, entry.Name, nil, curCP, nextCP); err != nil {
 					return err
 				}
@@ -1021,9 +1021,6 @@ func (r *Runner) runStreamOnce(
 				nextRV = curCP.RV
 			}
 			nextCP := r.nextCheckpoint(curCP, nextRV)
-			if clusterUID != "" {
-				nextCP.ClusterUID = clusterUID
-			}
 
 			var commitErr error
 			if rc.IsUpsert() {

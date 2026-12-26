@@ -252,6 +252,29 @@ func snapshotID(tbl *table.Table) *int64 {
 	return &snap.SnapshotID
 }
 
+// A property-only update would leave the main snapshot unchanged, allowing
+// another writer to pass its snapshot assertion with an obsolete checkpoint.
+// Publish an empty append when no data operation advanced the snapshot.
+func advanceCheckpointSnapshot(ctx context.Context, tbl *table.Table, txn *table.Transaction, cluster string) error {
+	staged, err := txn.StagedTable()
+	if err != nil {
+		return err
+	}
+	if snap := staged.CurrentSnapshot(); snap != nil && (tbl.CurrentSnapshot() == nil || snap.SnapshotID != tbl.CurrentSnapshot().SnapshotID) {
+		return nil
+	}
+	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+	if err != nil {
+		return err
+	}
+	empty, err := array.NewRecordReader(sc, nil)
+	if err != nil {
+		return err
+	}
+	defer empty.Release()
+	return txn.Append(ctx, empty, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "checkpoint"})
+}
+
 // commitWithCheckpoint runs stage in a transaction that also advances
 // icekube.checkpoint.<cluster>, retrying failures with backoff. Every attempt,
 // including iceberg-go's internal conflict replays, is fenced: it returns
@@ -315,6 +338,9 @@ func (s *Store) commitWithCheckpoint(
 		txn := tbl.NewTransaction()
 		if err := stage(tbl, txn); err != nil {
 			return nil, err
+		}
+		if err := advanceCheckpointSnapshot(ctx, tbl, txn, cluster); err != nil {
+			return nil, fmt.Errorf("advance checkpoint snapshot: %w", err)
 		}
 		if err := txn.SetProperties(props); err != nil {
 			return nil, fmt.Errorf("stage checkpoint property: %w", err)
@@ -591,6 +617,9 @@ func (s *Store) DeleteClusterAt(ctx context.Context, observed *table.Table, clus
 			}
 		}
 		if hasCheckpoint {
+			if err := advanceCheckpointSnapshot(ctx, tbl, txn, cluster); err != nil {
+				return err
+			}
 			if err := txn.RemoveProperties([]string{key}); err != nil {
 				return fmt.Errorf("stage checkpoint removal for %v: %w", ident, err)
 			}

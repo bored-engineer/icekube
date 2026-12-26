@@ -450,11 +450,11 @@ func (c *clusterCompactor) rewrite(
 			// Only whole closed days are archived, so only those may be pruned, and
 			// the state as of the cutoff must survive to seed the next day's baseline.
 			cutoff = cutoff.Truncate(24 * time.Hour)
-			prune.keepCutoffState = true
+			prune.archive = make(archiveState)
 
 			// Archive BEFORE pruning any rows from the live table.
 			daysArch, rowsArch, err := archiveClosedDays(
-				ctx, c.cat, c.ident, tbl.Schema(), arrowTbl, cluster, cutoff, c.opts.ArchiveSuffix, c.logger,
+				ctx, c.cat, c.ident, tbl.Schema(), arrowTbl, cluster, cutoff, c.opts.ArchiveSuffix, c.logger, prune.archive,
 			)
 			stats.DaysArchived += daysArch
 			stats.RowsArchived += rowsArch
@@ -594,10 +594,8 @@ func compareRowKeys(a, b rowKey) int {
 type pruneOptions struct {
 	enabled      bool
 	cutoffMicros int64 // rows with __ts before this may be pruned
-	// keepCutoffState also keeps each object's latest row before the cutoff if it
-	// was alive at that point, even when a later row supersedes it. Archival needs
-	// it to reconstruct which objects were alive at the start of the next day.
-	keepCutoffState bool
+	// Winners from live and archived events, including previously pruned deletes.
+	archive archiveState
 }
 
 // selectAndSortRows computes which row indices survive retention pruning (if enabled)
@@ -623,6 +621,7 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune pruneOption
 	// and its latest row before the cutoff.
 	latest := make(map[string]int)
 	atCutoff := make(map[string]int)
+	recent := make(map[string]bool)
 	advance := func(m map[string]int, i int) {
 		prev, exists := m[uids[i]]
 		if !exists || icebergstore.Supersedes(rvs[i], tss[i], ops[i], rvs[prev], tss[prev], ops[prev]) {
@@ -632,19 +631,33 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune pruneOption
 	if prune.enabled {
 		for i := 0; i < n; i++ {
 			advance(latest, i)
-			if prune.keepCutoffState && tss[i] < prune.cutoffMicros {
+			if tss[i] >= prune.cutoffMicros {
+				recent[uids[i]] = true
+			} else if prune.archive != nil {
 				advance(atCutoff, i)
 			}
 		}
 	}
-	liveIn := func(m map[string]int, i int) bool {
-		idx, ok := m[uids[i]]
-		return ok && idx == i && ops[i] != batch.OpDeleted
+	keepOld := func(i int) bool {
+		uid := uids[i]
+		// Clock skew can place an older version inside the retention window.
+		// Keep the winning tombstone as long as it masks any retained row.
+		if ops[i] == batch.OpDeleted {
+			return latest[uid] == i && recent[uid]
+		}
+		if winner, ok := prune.archive[uid]; ok && winner.op == batch.OpDeleted {
+			return false
+		}
+		if latest[uid] == i {
+			return true
+		}
+		cutoff, ok := atCutoff[uid]
+		return ok && cutoff == i
 	}
 
 	kept := make([]rowKey, 0, n)
 	for i := 0; i < n; i++ {
-		if prune.enabled && tss[i] < prune.cutoffMicros && !liveIn(latest, i) && !liveIn(atCutoff, i) {
+		if prune.enabled && tss[i] < prune.cutoffMicros && !keepOld(i) {
 			continue
 		}
 		kept = append(kept, rowKey{idx: int64(i), uid: uids[i], rv: rvs[i], ts: tss[i]})

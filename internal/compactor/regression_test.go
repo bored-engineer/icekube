@@ -261,3 +261,60 @@ func TestArchiveRefusesUnmarkedDestination(t *testing.T) {
 		t.Fatal("accepted unrelated table")
 	}
 }
+
+func TestRetentionPreservesWinningDeleteAcrossCutoff(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(10, 1), "p", "1", batch.OpAdded)
+	f.append(dec(9, 23), "p", "2", batch.OpDeleted)
+	f.archive(dec(17, 2))
+	assertRows(t, f.rows(f.ident), []string{"09T23 p@2 DELETED", "10T01 p@1 ADDED"})
+	live, err := f.store.ScanLiveUIDs(t.Context(), f.ident, "a")
+	if err != nil || len(live) > 0 {
+		t.Fatalf("live=%v err=%v", live, err)
+	}
+	f.archive(dec(19, 2))
+	assertRows(t, f.rows(f.ident), []string{})
+	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T23 p@2 DELETED", "10T01 p@1 ADDED"})
+}
+
+func TestLatePriorEventCannotResurrectArchivedDelete(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(9, 1), "p", "1", batch.OpAdded)
+	f.append(dec(9, 3), "p", "3", batch.OpDeleted)
+	f.archive(dec(17, 2))
+	f.append(dec(9, 2), "p", "2", batch.OpModified)
+	f.archive(dec(18, 2))
+	f.archive(dec(19, 2))
+	assertRows(t, f.rows(f.ident), []string{})
+	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@1 ADDED", "09T02 p@2 MODIFIED", "09T03 p@3 DELETED"})
+}
+
+func TestIncrementalArchiveHonorsEarlierDelete(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(9, 1), "p", "3", batch.OpDeleted)
+	f.archive(dec(17, 2))
+	f.append(dec(10, 2), "p", "2", batch.OpModified)
+	f.archive(dec(19, 2))
+	assertRows(t, f.rows(f.ident), []string{})
+	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@3 DELETED", "10T02 p@2 MODIFIED"})
+	f.append(dec(12, 2), "p", "4", batch.OpAdded)
+	f.archive(dec(21, 2))
+	assertRows(t, f.rows(f.ident), []string{"12T02 p@4 ADDED"})
+	assertRows(t, f.rows(ArchiveTableIdent(f.ident, "_archive")), []string{"09T01 p@3 DELETED", "10T02 p@2 MODIFIED", "12T02 p@4 ADDED", "13T00 p@4 ADDED"})
+}
+
+func TestRetentionWithoutArchivePreservesWinningDelete(t *testing.T) {
+	f := newFixture(t, true)
+	f.append(dec(10, 1), "p", "1", batch.OpAdded)
+	f.append(dec(9, 23), "p", "2", batch.OpDeleted)
+	run := func(day int) {
+		t.Helper()
+		if _, err := CompactTable(t.Context(), f.cat, f.ident, Options{Retention: 24 * time.Hour, Now: func() time.Time { return dec(day, 0) }}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(11)
+	assertRows(t, f.rows(f.ident), []string{"09T23 p@2 DELETED", "10T01 p@1 ADDED"})
+	run(12)
+	assertRows(t, f.rows(f.ident), []string{})
+}

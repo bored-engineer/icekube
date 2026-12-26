@@ -127,9 +127,15 @@ resources:
 
 `maxConcurrentResyncs` limits simultaneous full lists per process. During a resync, icekube stages Parquet files in the warehouse in chunks sized by `maxBatchBytes`. UID maps and staged file descriptors still scale with the collection. Include orphan-file maintenance in your warehouse policy for crashes or ambiguous commit failures.
 
+A configured context with a missing credential file remains protected from orphan cleanup, even at startup. On watch reconnect, icekube checks the UID of the `kube-system` namespace. Grant `get` access to that namespace to detect replacement clusters with higher resource versions.
+
 The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
 
 ## Upgrading existing tables
+
+Upgrade all writers before relying on the new checkpoint fence. Bookmark and heartbeat commits now publish an empty Iceberg snapshot when there are no data changes. This adds snapshot metadata without writing object rows. Plan for snapshot expiration on busy tables.
+
+The first compaction with archival enabled after upgrading from v0.1.4 rebuilds the cutoff marker from archived and surviving source events. Allow time for a one-time history scan. Events that were already removed from both tables cannot be recovered by this process.
 
 New resource tables record their write mode in the Iceberg property `icekube.mode`. Before upgrading, check existing tables and pause old writers.
 
@@ -221,7 +227,7 @@ In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.ya
 ## Sharding & High Availability
 
 - **`statefulset` mode (default)**: Deploy as a `StatefulSet`. Each pod detects its 0-based ordinal from `SHARD_ORDINAL` or the numeric suffix of `POD_NAME` and claims clusters via SHA-256 Rendezvous Hashing.
-- **`lease` mode**: Deploy as a standard `Deployment`. Pods wait for a successful peer list and Lease renewal before claiming clusters. If they cannot confirm both within a Lease duration, they cancel their workers. Pods maintain heartbeats in Kubernetes `coordination.k8s.io/v1` `Lease` objects and automatically rebalance clusters on scale-up, scale-down, or pod failure.
+- **`lease` mode**: Deploy as a standard `Deployment`. Workers without a `leaseGroup` discover only ungrouped Leases. Each named group has its own Lease names and selector. Pods wait for a successful peer list and Lease renewal before claiming clusters. If they cannot confirm both within a Lease duration, they cancel their workers. Pods maintain heartbeats in Kubernetes `coordination.k8s.io/v1` `Lease` objects and automatically rebalance clusters on scale-up, scale-down, or pod failure.
 
 ---
 

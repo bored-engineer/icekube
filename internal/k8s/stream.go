@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
+
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -66,9 +66,6 @@ type StreamClient struct {
 	onWatchOpen     func()
 	unpaged         bool
 	skipWatchList   bool
-
-	clusterUIDOnce sync.Once
-	clusterUID     string
 }
 
 // NewStreamClient constructs a StreamClient from a Kubernetes rest.Config.
@@ -105,15 +102,13 @@ func (c *StreamClient) DisablePaging() {
 
 // ClusterUID returns the UID of the kube-system namespace, which identifies a
 // cluster for its whole lifetime, or "" if it cannot be read (e.g. RBAC forbids
-// it). The first result is cached.
+// it). Refresh on reconnect because an endpoint can change clusters.
 func (c *StreamClient) ClusterUID(ctx context.Context) string {
-	c.clusterUIDOnce.Do(func() {
-		var hdr jsonMetaHeader
-		if err := c.getJSON(ctx, "/api/v1/namespaces/kube-system", "namespaces", acceptMetadataOnly, &hdr); err == nil {
-			c.clusterUID = hdr.Metadata.UID
-		}
-	})
-	return c.clusterUID
+	var hdr jsonMetaHeader
+	if err := c.getJSON(ctx, "/api/v1/namespaces/kube-system", "namespaces", acceptMetadataOnly, &hdr); err != nil {
+		return ""
+	}
+	return hdr.Metadata.UID
 }
 
 // CurrentRV returns the server's current resourceVersion for gvr, using a
