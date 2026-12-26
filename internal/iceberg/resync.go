@@ -26,7 +26,7 @@ type Stage struct {
 }
 
 func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, error) {
-	tbl, err := s.cat.LoadTable(ctx, ident)
+	tbl, err := s.LoadTable(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
@@ -34,6 +34,12 @@ func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, e
 }
 
 func (s *Stage) Write(ctx context.Context, rec arrow.RecordBatch) error {
+	return s.store.limited(ctx, fmt.Sprintf("upload to %v", s.tbl.Identifier()), func(ctx context.Context) error {
+		return s.write(ctx, rec)
+	})
+}
+
+func (s *Stage) write(ctx context.Context, rec arrow.RecordBatch) error {
 	s.minTS = min(s.minTS, minTimestamp(rec))
 	for df, err := range table.WriteRecords(ctx, s.tbl, rec.Schema(), retainRecordsSeq([]arrow.RecordBatch{rec})) {
 		if err != nil {
@@ -51,7 +57,11 @@ func (s *Stage) writeDeletes(ctx context.Context, cluster string, uids []string)
 	}
 	rec := buildEqualityDeleteRecord(cluster, uids)
 	defer rec.Release()
-	files, err := s.tbl.NewTransaction().WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster, schema.FieldIDUID}, retainRecordsSeq([]arrow.RecordBatch{rec}))
+	var files []iceberg.DataFile
+	err := s.store.limited(ctx, fmt.Sprintf("upload to %v", s.tbl.Identifier()), func(ctx context.Context) (err error) {
+		files, err = s.tbl.NewTransaction().WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster, schema.FieldIDUID}, retainRecordsSeq([]arrow.RecordBatch{rec}))
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("stage equality deletes for %v: %w", s.tbl.Identifier(), err)
 	}

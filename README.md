@@ -139,7 +139,7 @@ resources:
 | `orphanSweepInterval` | `1h` | How often tables are checked for clusters that are not configured anymore. |
 | `shard.leaseDuration` | `30s` | How long after its last renewal a pod counts as gone in `lease` mode. Renewed every third of it. At least `5s`. |
 | `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many pods write to the same table; clusters of the same pod take turns. |
-| `catalog.commitTimeout` | `5m` | How long a commit may take, including retries, before the stream restarts from its checkpoint. |
+| `catalog.commitTimeout` | `5m` | How long a commit may take, including retries, before the stream restarts from its checkpoint. Also limits how long to wait for an answer when loading tables, uploading files and scanning. If the catalog vends storage credentials, only requests to the catalog are limited. |
 | `discovery.timeout`, `discovery.searchTimeout` | `8m`, `2m` | Time for all of `icekube discover`, and for each single account, region, project or cluster. |
 | `discovery.maxConcurrentAccounts`, `discovery.maxConcurrentRequests` | `32`, `8` | Simultaneous searches per source in different accounts, regions or projects, and simultaneous requests that share a rate limit. |
 

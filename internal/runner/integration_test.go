@@ -290,7 +290,7 @@ current-context: test-cluster
 	// Open a real local SQLite Iceberg catalog.
 	catProps := iceberg.Properties{
 		"type":        "sql",
-		"uri":         filepath.Join(tmpDir, "catalog.db"),
+		"uri":         filepath.Join(tmpDir, "catalog.db") + "?_pragma=busy_timeout(5000)",
 		"sql.dialect": "sqlite",
 		"sql.driver":  "sqlite",
 		"warehouse":   "file://" + filepath.Join(tmpDir, "warehouse"),
@@ -329,6 +329,14 @@ current-context: test-cluster
 
 	select {
 	case <-epoch2Live:
+		// The row in icekube_clusters is written independently of the streams.
+		for ctx.Err() == nil {
+			tbl, err := cat.LoadTable(ctx, table.Identifier{"k8s", icebergstore.ClustersTableName})
+			if err == nil && tbl.CurrentSnapshot() != nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		cancel()
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for epoch 2 watch to become live")

@@ -2,6 +2,7 @@ package icebergstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -32,14 +33,46 @@ func (s *Store) commitTurn(ctx context.Context, ident table.Identifier, commit f
 	}
 	defer func() { <-turn }()
 
+	return s.limited(ctx, fmt.Sprintf("commit to %v", ident), commit)
+}
+
+// limited gives up on f after the commit timeout.
+func (s *Store) limited(ctx context.Context, what string, f func(context.Context) error) error {
 	limited, cancel := context.WithTimeout(ctx, s.commitTimeout)
 	defer cancel()
-	err := commit(limited)
+	err := f(limited)
 	if err != nil && limited.Err() != nil && ctx.Err() == nil {
 		// Not wrapped, since a deadline is taken for a cluster that does not respond.
-		return fmt.Errorf("commit to %v took longer than %v: %v", ident, s.commitTimeout, err)
+		return fmt.Errorf("%s took longer than %v: %v", what, s.commitTimeout, err)
 	}
 	return err
+}
+
+// LoadTable loads a table from the catalog, but does not wait forever for it.
+func (s *Store) LoadTable(ctx context.Context, ident table.Identifier) (tbl *table.Table, err error) {
+	err = s.limited(ctx, fmt.Sprintf("loading %v", ident), func(ctx context.Context) error {
+		tbl, err = s.cat.LoadTable(ctx, ident)
+		return err
+	})
+	return tbl, err
+}
+
+var errStalled = errors.New("storage does not respond")
+
+// watchdog returns a context that is canceled unless progress is called at least once
+// per commit timeout. It is for scans, which may well take longer than that in total.
+func (s *Store) watchdog(parent context.Context) (ctx context.Context, progress, stop func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(s.commitTimeout, func() { cancel(errStalled) })
+	return ctx, func() { timer.Reset(s.commitTimeout) }, func() { timer.Stop(); cancel(nil) }
+}
+
+// stalled returns errStalled if that is why ctx of a watchdog ended.
+func stalled(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), errStalled) {
+		return errStalled
+	}
+	return nil
 }
 
 // appendRow appends to a table without checkpoints.

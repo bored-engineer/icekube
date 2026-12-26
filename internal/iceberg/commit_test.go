@@ -14,6 +14,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go/catalog"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 
 	"github.com/bored-engineer/icekube/internal/batch"
@@ -142,5 +143,84 @@ func TestHungCommitTimesOut(t *testing.T) {
 	}
 	if err := commit("b"); err != nil {
 		t.Fatalf("next commit: %v", err)
+	}
+}
+
+// blockingLoads answers no LoadTable once it is on.
+type blockingLoads struct {
+	catalog.Catalog
+	on atomic.Bool
+}
+
+func (c *blockingLoads) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	if c.on.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.Catalog.LoadTable(ctx, ident)
+}
+
+// blockingStorage loads tables whose files cannot be read.
+type blockingStorage struct{ catalog.Catalog }
+
+func (c blockingStorage) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	tbl, err := c.Catalog.LoadTable(ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	return table.New(ident, tbl.Metadata(), tbl.MetadataLocation(), func(ctx context.Context) (iceio.IO, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}, c), nil
+}
+
+func TestHungReadsTimeOut(t *testing.T) {
+	s := newTestSQLiteStore(t)
+	ident := table.Identifier{"k8s", "p"}
+	tbl, err := s.EnsureTable(t.Context(), ident, envelopeSchema(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recs := []arrow.RecordBatch{envelopeRow(t, tbl, "u", 1, batch.OpAdded, time.Now())}
+	cp := Checkpoint{RV: "1", Owner: "o"}
+	if _, err := s.AppendWithCheckpoint(t.Context(), ident, "a", recs, nil, cp); err != nil {
+		t.Fatal(err)
+	}
+	loads := &blockingLoads{Catalog: s.cat}
+	loads.on.Store(true)
+	for name, cat := range map[string]catalog.Catalog{"catalog": loads, "storage": blockingStorage{s.cat}} {
+		s := NewStore(cat)
+		s.Configure(Options{CommitTimeout: 100 * time.Millisecond})
+		for call, f := range map[string]func(context.Context) error{
+			"scan": func(ctx context.Context) error { _, err := s.ScanClusterState(ctx, ident, "a"); return err },
+			"append": func(ctx context.Context) error {
+				_, err := s.AppendWithCheckpoint(ctx, ident, "b", recs, nil, cp)
+				return err
+			},
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			err := f(ctx)
+			if err == nil || ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Errorf("hung %s, %s: %v", name, call, err)
+			}
+			cancel()
+		}
+	}
+}
+
+func TestUnchangedTablesNeedNoTurn(t *testing.T) {
+	s := newTestSQLiteStore(t)
+	ident := table.Identifier{"k8s", "p"}
+	if _, err := s.EnsureTable(t.Context(), ident, envelopeSchema(), true); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err := s.commitTurn(ctx, ident, func(ctx context.Context) error {
+		_, err := s.EnsureTable(ctx, ident, envelopeSchema(), true)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

@@ -140,7 +140,7 @@ current-context: upsert-cluster
 
 	cat, err := catalog.Load(context.Background(), "icekube_upsert", iceberg.Properties{
 		"type":        "sql",
-		"uri":         filepath.Join(tmpDir, "catalog.db"),
+		"uri":         filepath.Join(tmpDir, "catalog.db") + "?_pragma=busy_timeout(5000)",
 		"sql.dialect": "sqlite",
 		"sql.driver":  "sqlite",
 		"warehouse":   "file://" + filepath.Join(tmpDir, "warehouse"),

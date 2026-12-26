@@ -157,7 +157,7 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	if !ok {
 		return nil
 	}
-	return s.commitTurn(ctx, CurrentStateViewIdent(sourceTable), func(ctx context.Context) error {
+	return s.limited(ctx, fmt.Sprintf("update of view %v", CurrentStateViewIdent(sourceTable)), func(ctx context.Context) error {
 		return s.ensureCurrentStateView(ctx, vc, sourceTable, tblSchema)
 	})
 }

@@ -283,7 +283,7 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]boo
 		if ctx.Err() != nil {
 			return
 		}
-		tbl, err := r.store.Catalog().LoadTable(ctx, rc.EffectiveTableIdent(r.cfg.Catalog.Namespace))
+		tbl, err := r.store.LoadTable(ctx, rc.EffectiveTableIdent(r.cfg.Catalog.Namespace))
 		if err != nil {
 			continue // Not created yet, or the catalog is unavailable; retried next sweep.
 		}
@@ -424,7 +424,7 @@ func (r *Runner) tombstoneRemovedCluster(ctx context.Context, cluster string) er
 	var errs []error
 	for _, rc := range r.cfg.Resources {
 		ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
-		tbl, err := r.store.Catalog().LoadTable(ctx, ident)
+		tbl, err := r.store.LoadTable(ctx, ident)
 		if icebergstore.IsNotFound(err) {
 			continue
 		}
@@ -450,7 +450,7 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 	}
 	for _, rc := range resources {
 		ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
-		tbl, err := r.store.Catalog().LoadTable(ctx, ident)
+		tbl, err := r.store.LoadTable(ctx, ident)
 		if err != nil {
 			continue
 		}
@@ -712,6 +712,15 @@ func (r *Runner) startSupportedStreams(
 		return true
 	}
 
+	for _, resCfg := range activeResources {
+		wg.Add(1)
+		go func(rc config.ResourceConfig) {
+			defer wg.Done()
+			r.runStreamLoop(ctx, entry, rc)
+		}(resCfg)
+	}
+
+	// Clusters take turns to write to this table, which must not delay their streams.
 	recorded := true
 	if err := r.store.RecordClusterProbe(ctx, r.cfg.Catalog.Namespace, r.cfg.Owner, probe, supportedNames, skippedNames); err != nil {
 		recorded = false
@@ -727,14 +736,6 @@ func (r *Runner) startSupportedStreams(
 			"supported_resources", len(supportedNames),
 			"skipped_resources", len(skippedNames),
 		)
-	}
-
-	for _, resCfg := range activeResources {
-		wg.Add(1)
-		go func(rc config.ResourceConfig) {
-			defer wg.Done()
-			r.runStreamLoop(ctx, entry, rc)
-		}(resCfg)
 	}
 	return recorded
 }

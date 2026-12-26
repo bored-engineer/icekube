@@ -1,6 +1,7 @@
 package icebergstore
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,11 +132,42 @@ func IsNotFound(err error) bool {
 // EnsureResourceTable also checks the write mode before evolving a resource.
 // Internal metadata tables use an empty mode.
 func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (tbl *table.Table, err error) {
+	// Usually there is nothing to change. Do not make all clusters queue up for that.
+	if tbl, err = s.LoadTable(ctx, ident); err == nil {
+		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode); err != nil || !changed {
+			return tbl, err
+		}
+	} else if !IsNotFound(err) {
+		return nil, fmt.Errorf("load table %v: %w", ident, err)
+	}
 	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
 		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode)
 		return err
 	})
 	return tbl, err
+}
+
+// stageEvolution stages the columns and properties that tbl lacks, if any.
+func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (txn *table.Transaction, changed bool, err error) {
+	ident := tbl.Identifier()
+	if mode != "" {
+		if err := ValidateTableMode(tbl, mode, partitionByDay); err != nil {
+			return nil, false, err
+		}
+	}
+	txn = tbl.NewTransaction()
+	if err := txn.UpdateSchema(true, false).UnionByNameWith(candidateSchema).Commit(); err != nil {
+		return nil, false, fmt.Errorf("stage schema evolution for %v: %w", ident, err)
+	}
+	staged, err := txn.StagedTable()
+	if err != nil {
+		return nil, false, fmt.Errorf("stage schema evolution for %v: %w", ident, err)
+	}
+	set, remove := s.propertyChanges(ident, tbl.Properties())
+	if staged.Schema().Equals(tbl.Schema()) && len(set)+len(remove) == 0 {
+		return txn, false, nil
+	}
+	return txn, true, s.stageProperties(tbl, txn)
 }
 
 func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (*table.Table, error) {
@@ -182,17 +214,9 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 				return nil, fmt.Errorf("reload table %v for schema evolution: %w", ident, err)
 			}
 		}
-		txn := tbl.NewTransaction()
-		if mode != "" {
-			if err := ValidateTableMode(tbl, mode, partitionByDay); err != nil {
-				return nil, err
-			}
-		}
-		if err := txn.UpdateSchema(true, false).UnionByNameWith(candidateSchema).Commit(); err != nil {
-			return nil, fmt.Errorf("stage schema evolution for %v: %w", ident, err)
-		}
-		if err := s.stageProperties(tbl, txn); err != nil {
-			return nil, err
+		txn, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode)
+		if err != nil || !changed {
+			return tbl, err
 		}
 		updated, err := txn.Commit(ctx)
 		if err == nil {
@@ -489,7 +513,7 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 // resyncs to compute minimal diffs and synthesize DELETED tombstones for offline
 // deletes. Rows before the cluster's latest daily snapshot are not read.
 func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cluster string) (*ClusterState, error) {
-	tbl, err := s.cat.LoadTable(ctx, ident)
+	tbl, err := s.LoadTable(ctx, ident)
 	if err != nil {
 		return nil, fmt.Errorf("load table %v for live UID scan: %w", ident, err)
 	}
@@ -505,8 +529,11 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 		table.WithRowFilter(filter),
 		table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColOp, schema.ColTS),
 	)
+	ctx, progress, stop := s.watchdog(ctx)
+	defer stop()
 	sc, records, err := scan.ToArrowRecords(ctx)
 	if err != nil {
+		err = cmp.Or(stalled(ctx), err)
 		return nil, fmt.Errorf("scan live UIDs for %v cluster=%s: %w", ident, cluster, err)
 	}
 
@@ -522,8 +549,9 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 	opIdx := sc.FieldIndices(schema.ColOp)[0]
 	tsIdx := sc.FieldIndices(schema.ColTS)[0]
 	for rec, err := range records {
+		progress()
 		if err != nil {
-			return nil, err
+			return nil, cmp.Or(stalled(ctx), err)
 		}
 		uidArr := rec.Column(uidIdx).(*array.String)
 		rvArr := rec.Column(rvIdx).(*array.Int64)
@@ -612,7 +640,7 @@ func upsertSnapshotProps(cluster, rv string) iceberg.Properties {
 // deleting nothing, if the checkpoint changes meanwhile, i.e. the cluster is
 // being synced again.
 func (s *Store) DeleteCluster(ctx context.Context, ident table.Identifier, cluster string) error {
-	tbl, err := s.cat.LoadTable(ctx, ident)
+	tbl, err := s.LoadTable(ctx, ident)
 	if err != nil {
 		return err
 	}

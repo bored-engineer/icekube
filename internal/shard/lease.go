@@ -35,6 +35,14 @@ type LeasePeerDiscoverer struct {
 	LeaseDuration time.Duration
 	RenewInterval time.Duration
 	Logger        *slog.Logger
+
+	seen map[string]renewal // by Lease name; only used by Run
+}
+
+// renewal is the last known renewal of a Lease.
+type renewal struct {
+	stamp time.Time // by the clock of its holder
+	at    time.Time // by ours
 }
 
 // Run continuously renews this pod's Lease and invokes onPeers whenever the
@@ -199,7 +207,10 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 		return nil, err
 	}
 
-	now := time.Now().UTC()
+	now := time.Now()
+	if d.seen == nil {
+		d.seen = make(map[string]renewal)
+	}
 	var peers []string
 	for _, l := range list.Items {
 		if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity == "" || l.Spec.RenewTime == nil {
@@ -209,9 +220,19 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 		if l.Spec.LeaseDurationSeconds != nil && *l.Spec.LeaseDurationSeconds > 0 {
 			dur = time.Duration(*l.Spec.LeaseDurationSeconds) * time.Second
 		}
-		if now.Sub(l.Spec.RenewTime.Time) <= dur {
+		// Clocks of nodes can differ by more than a Lease lasts. Compare them only for a
+		// Lease that is new to us, and from then on measure when its renewals arrive.
+		last, known := d.seen[l.Name]
+		if stamp := l.Spec.RenewTime.Time; !known || !stamp.Equal(last.stamp) {
+			last = renewal{stamp: stamp, at: now}
+			if !known && stamp.Before(now) {
+				last.at = stamp
+			}
+			d.seen[l.Name] = last
+		}
+		if now.Sub(last.at) <= dur {
 			peers = append(peers, *l.Spec.HolderIdentity)
-		} else if now.Sub(l.Spec.RenewTime.Time) > max(abandonedAfter, dur) {
+		} else if now.Sub(last.at) > max(abandonedAfter, dur) {
 			// Left behind by a pod that was killed; nothing else would remove it.
 			_ = d.Client.CoordinationV1().Leases(d.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{
 				Preconditions: &metav1.Preconditions{ResourceVersion: &l.ResourceVersion},

@@ -3,20 +3,25 @@ package runner
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 
 	"github.com/bored-engineer/icekube/internal/batch"
 	"github.com/bored-engineer/icekube/internal/config"
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
+	"github.com/bored-engineer/icekube/internal/k8s"
 )
 
 // fakeCluster is an API server whose identity, resourceVersion, and pods can change.
@@ -500,4 +505,41 @@ func TestPersistentlyClosedDayBacksOff(t *testing.T) {
 	if n := f.resyncs.Load(); n < 2 || n > 4 {
 		t.Fatalf("%d resyncs in 3s", n)
 	}
+}
+
+// slowClustersTable answers no request for icekube_clusters.
+type slowClustersTable struct{ catalog.Catalog }
+
+func (c slowClustersTable) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	if ident[len(ident)-1] == icebergstore.ClustersTableName {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.Catalog.LoadTable(ctx, ident)
+}
+
+func TestStreamsDoNotWaitForProbeRecord(t *testing.T) {
+	r := newTestRunner(t, icebergstore.NewStore(slowClustersTable{newTestCatalog(t)}), "append")
+	f := &fakeCluster{rv: "100", watch: holdWatch}
+	entry := f.start(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	probe := &k8s.ClusterProbe{Cluster: entry.Name, Resources: map[schema.GroupVersionResource]k8s.DiscoveredResource{
+		r.cfg.Resources[0].GVR(): {Kind: "Pod", Verbs: []string{"list", "watch"}},
+	}}
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.startSupportedStreams(ctx, entry, probe, true, map[int]bool{}, &wg, slog.Default())
+	}()
+	for f.watches.Load() == 0 && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Error("no watch was opened")
+	}
+	cancel()
+	<-done
+	wg.Wait()
 }
