@@ -81,7 +81,7 @@ type TableStats struct {
 	MetadataDeleted  int
 }
 
-// CompactTable compacts small Parquet files, sorts rows by (__uid, __rv),
+// CompactTable compacts small Parquet files, sorts rows by (namespace, name, __uid, __rv),
 // optionally prunes superseded/deleted rows past Options.Retention, and
 // optionally expires old Iceberg snapshots.
 //
@@ -581,35 +581,25 @@ func uniqueDeleteFiles(tasks []table.FileScanTask) []iceberg.DataFile {
 	return out
 }
 
-type rowKey struct {
-	idx      int64
-	snapshot bool
-	uid      string
-	rv       int64
-	ts       int64
-}
-
-// compareRowKeys puts SNAPSHOT rows first, so that queries for either only events or
-// only the snapshot can skip row groups.
-func compareRowKeys(a, b rowKey) int {
-	if a.snapshot != b.snapshot {
-		if a.snapshot {
-			return -1
-		}
-		return 1
-	}
-	return cmp.Or(
-		cmp.Compare(a.uid, b.uid),
-		cmp.Compare(a.rv, b.rv),
-		cmp.Compare(a.ts, b.ts),
-		cmp.Compare(a.idx, b.idx),
-	)
-}
-
 // objectRows holds the ordering columns of a resource table.
 type objectRows struct {
-	uids, ops []string
-	rvs, tss  []int64
+	namespaces, names []string // empty for rows without metadata, like inferred tombstones
+	uids, ops         []string
+	rvs, tss          []int64
+}
+
+// compare orders rows for storage. Sorting by name before the random UID puts the
+// near-identical objects of a workload next to each other, and all rows of an object
+// stay together, which is what Parquet compresses best.
+func (o objectRows) compare(a, b int64) int {
+	return cmp.Or(
+		cmp.Compare(o.namespaces[a], o.namespaces[b]),
+		cmp.Compare(o.names[a], o.names[b]),
+		cmp.Compare(o.uids[a], o.uids[b]),
+		cmp.Compare(o.rvs[a], o.rvs[b]),
+		cmp.Compare(o.tss[a], o.tss[b]),
+		cmp.Compare(a, b),
+	)
 }
 
 // readObjectRows returns false if arrowTbl is not a resource table.
@@ -624,10 +614,12 @@ func readObjectRows(arrowTbl arrow.Table) (objectRows, bool) {
 		cols = append(cols, arrowTbl.Column(idx[0]))
 	}
 	return objectRows{
-		uids: extractStringCol(cols[0], n),
-		ops:  extractStringCol(cols[1], n),
-		rvs:  extractInt64Col(cols[2], n),
-		tss:  extractTimestampCol(cols[3], n),
+		namespaces: extractMetadataField(arrowTbl, "namespace"),
+		names:      extractMetadataField(arrowTbl, "name"),
+		uids:       extractStringCol(cols[0], n),
+		ops:        extractStringCol(cols[1], n),
+		rvs:        extractInt64Col(cols[2], n),
+		tss:        extractTimestampCol(cols[3], n),
 	}, true
 }
 
@@ -644,7 +636,7 @@ func (o objectRows) latest() map[string]int {
 }
 
 // selectAndSortRows computes which row indices survive retention pruning (if enabled)
-// and returns them sorted by (__uid, __rv, __ts) for resource tables or (__cluster, __ts)
+// and returns them in the order of objectRows.compare for resource tables or (__cluster, __ts)
 // for append-only metadata tables (icekube_clusters, icekube_errors).
 func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutoffMicros int64) ([]int64, error) {
 	rows, ok := readObjectRows(arrowTbl)
@@ -661,7 +653,7 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutof
 			}
 		}
 	}
-	kept := make([]rowKey, 0, len(rows.uids))
+	kept := make([]int64, 0, len(rows.uids))
 	for i, uid := range rows.uids {
 		if prune && rows.tss[i] < cutoffMicros {
 			// Clock skew can place an older version inside the retention window.
@@ -670,15 +662,10 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutof
 				continue
 			}
 		}
-		kept = append(kept, rowKey{idx: int64(i), snapshot: rows.ops[i] == batch.OpSnapshot, uid: uid, rv: rows.rvs[i], ts: rows.tss[i]})
+		kept = append(kept, int64(i))
 	}
-	slices.SortFunc(kept, compareRowKeys)
-
-	indices := make([]int64, len(kept))
-	for i, k := range kept {
-		indices[i] = k.idx
-	}
-	return indices, nil
+	slices.SortFunc(kept, rows.compare)
+	return kept, nil
 }
 
 // selectAndSortMetadataRows handles append-only metadata tables (icekube_clusters,
@@ -849,6 +836,32 @@ func extractStringCol(col *arrow.Column, n int) []string {
 		for i := 0; i < a.Len(); i++ {
 			out = append(out, a.Value(i))
 		}
+	}
+	return out
+}
+
+// extractMetadataField returns the given string field of the metadata column, or ""
+// where it is null or the table does not have it.
+func extractMetadataField(arrowTbl arrow.Table, field string) []string {
+	out := make([]string, arrowTbl.NumRows())
+	idx := arrowTbl.Schema().FieldIndices("metadata")
+	if len(idx) == 0 {
+		return out
+	}
+	row := 0
+	for _, ch := range arrowTbl.Column(idx[0]).Data().Chunks() {
+		if meta, ok := ch.(*array.Struct); ok {
+			if f, ok := meta.DataType().(*arrow.StructType).FieldIdx(field); ok {
+				if values, ok := meta.Field(f).(*array.String); ok {
+					for i := range meta.Len() {
+						if meta.IsValid(i) && values.IsValid(i) {
+							out[row+i] = values.Value(i)
+						}
+					}
+				}
+			}
+		}
+		row += ch.Len()
 	}
 	return out
 }

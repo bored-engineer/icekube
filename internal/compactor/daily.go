@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -172,7 +171,7 @@ func writeSnapshot(ctx context.Context, tbl *table.Table, cluster string, from, 
 	if len(alive) == 0 {
 		return nil, 0, nil
 	}
-	slices.SortFunc(alive, func(a, b int64) int { return strings.Compare(rows.uids[a], rows.uids[b]) })
+	slices.SortFunc(alive, rows.compare)
 	recs, err := takeRecordBatches(ctx, arrowTbl, alive)
 	if err != nil {
 		return nil, 0, err

@@ -282,7 +282,7 @@ icekube compact --config config.yaml \
   --expire-metadata 72h
 ```
 
-* **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows by `(__uid, __rv)` with `SNAPSHOT` rows first (or `(__cluster, __ts)` for metadata tables) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers. Only partitions with at least `--min-files` files, delete files, or rows to prune are rewritten.
+* **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows (see section 8.2) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers. Only partitions with at least `--min-files` files, delete files, or rows to prune are rewritten.
 * **Retention (`--retention`)**: With daily snapshots, drops the files of whole days before `now - retention` without reading them, but never the cluster's latest snapshot day or later. Otherwise prunes superseded rows and `DELETED` tombstones older than `now - retention` individually, while **always preserving** the latest row of every live object (and the latest cluster probe per `__cluster` in `icekube_clusters`), and a winning tombstone that still masks a row inside the retention window.
 * **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints. These are Iceberg snapshots, not the daily ones.
 * **Metadata file cleanup (`--expire-metadata`)**: Every commit, including checkpoint-only ones, leaves the previous `*.metadata.json` file behind. This deletes those older than the given age that are neither current nor in the table's metadata log (the last 100 by default). A file is only deleted if it carries the table's own UUID, so tables sharing a location are safe. Tables with `gc.enabled=false`, compressed metadata files, and metadata stored outside the table's location are left alone. The storage credentials need permission to list and delete.
@@ -299,6 +299,16 @@ A snapshot must not miss rows committed after it was computed, so it is written 
 Missed days are made up for one by one, except for those already past `--retention`. A cluster without live objects gets the property but no rows.
 
 Once every cluster has one, `icekube.snapshot-floor` is raised to the earliest of the clusters' latest snapshots. The `_current` view is then redefined to only read rows from that time on, as a constant that every engine can use to skip partitions. One cluster whose snapshots fail holds the floor back, which costs speed but not correctness. Resyncs use the cluster's own latest snapshot.
+
+### 8.2 Sort Order
+Compacted files and daily snapshots of resource tables are sorted by `(metadata.namespace, metadata.name, __uid, __rv, __ts)`, within each cluster and day:
+
+* **Name before UID**: UIDs are random, while names share the prefix of their workload. Near-identical replicas become neighbours, whose repeated values Parquet's encodings and zstd remove. The UID then separates objects reusing a name.
+* **`SNAPSHOT` rows are not separated**: each sits next to the same object's changes, which it mostly repeats. Separating them would only let queries for one kind skip row groups in files with several of them (128 MB each by default).
+
+With generated objects, files were 14-24% smaller than when sorted by UID with `SNAPSHOT` rows first: 24% for 40,000 pods with many replicas, 14% for 40,000 with one or two replicas and for 15,000 Deployments. Smaller tables gain less.
+
+Filters on namespace or name can skip more data in large files, those on a single `__uid` less. Cluster-scoped objects are sorted by name. Rows without metadata, such as inferred tombstones, come first. Metadata tables are sorted by `(__cluster, __ts)`. Query results do not depend on the order, and files written by streams are only sorted once their partition is compacted.
 
 ---
 

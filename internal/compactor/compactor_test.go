@@ -120,7 +120,7 @@ func TestCompactTableBinPackAndSafeRowPruning(t *testing.T) {
 		t.Fatalf("expected checkpoint rv=70 intact after compaction, got %+v err=%v", cpAfter, err)
 	}
 
-	// Verify the exact 4 surviving rows (sorted by __uid, __rv):
+	// Verify the exact 4 surviving rows (without names, sorted by __uid, __rv):
 	// uid-longlived@10 (preserved despite >30d old!), uid-recent@60, uid-recent@70, uid-updated@30.
 	arrowTbl, err := tblAfter.Scan().ToArrowTable(ctx)
 	if err != nil {

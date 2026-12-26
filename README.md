@@ -227,6 +227,8 @@ icekube compact \
 
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`.
 
+Rows are sorted by namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `metadata.namespace` and `metadata.name` can also skip more of a large file.
+
 ### Daily snapshots
 
 For `append` tables partitioned by day, each run writes a `SNAPSHOT` row for every live object at `00:00:00` UTC of each new day, into the table itself. This means:
