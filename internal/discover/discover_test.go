@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
@@ -67,7 +68,8 @@ func rerun(t *testing.T, kubeconfig, discovery string, handler http.HandlerFunc)
 	}
 	// Every login must be one that icekube accepts.
 	for name := range out.Contexts {
-		if wrap, err := cloudauth.WrapTransport(login(t, out, name)); err != nil || wrap == nil {
+		rc := &rest.Config{Host: "https://example.com", ExecProvider: login(t, out, name)}
+		if err := cloudauth.Authenticate(rc); err != nil || rc.ExecProvider != nil {
 			t.Errorf("%s: login not usable: %v", name, err)
 		}
 	}
@@ -849,6 +851,53 @@ func TestAKSTenants(t *testing.T) {
 	if got, err := rerun(t, path, tenants, handler); err == nil || names(got) != want {
 		t.Errorf("denied subscription with previous kubeconfig: %s, %v", names(got), err)
 	}
+}
+
+// The certificate of a local account gives full access, so it must stay out of the ConfigMap.
+func TestAKSLocalAccounts(t *testing.T) {
+	defer func() { azureCredential = cloudauth.AzureCredential }()
+	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	const prefix = "/subscriptions/S1/resourcegroups/RG/providers/Microsoft.ContainerService/managedClusters/"
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			kc := "clusters: [{name: x, cluster: {server: 'https://x.example.com', certificate-authority-data: " + ca + "}}]\n" +
+				"users: [{name: u, user: {client-certificate-data: c2VjcmV0, client-key-data: c2VjcmV0, token: secret}}]"
+			fmt.Fprintf(w, `{"kubeconfigs":[{"value":%q}]}`, base64.StdEncoding.EncodeToString([]byte(kc)))
+			return
+		}
+		cluster := func(name, properties string) string {
+			return fmt.Sprintf(`{"id":%q,"name":%q,"location":"westeurope","properties":{%s}}`, prefix+name, name, properties)
+		}
+		fmt.Fprintf(w, `{"value":[%s,%s,%s,%s]}`, cluster("entra", `"aadProfile":{}`), cluster("local", ""), cluster("local2", ""),
+			cluster("none", `"disableLocalAccounts":true`))
+	}
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	source := func(local bool) string {
+		return fmt.Sprintf("discovery: {aks: [{tenantID: a, subscriptions: [S1], localAccounts: %t}]}", local)
+	}
+	got, err := rerun(t, path, source(true), handler)
+	id := strings.ToLower(prefix)
+	check(t, got, err, map[string]string{
+		"azure/s1/rg/entra":  "aks --tenant-id a",
+		"azure/s1/rg/local":  "aks --resource-id " + id + "local --tenant-id a --local-account",
+		"azure/s1/rg/local2": "aks --resource-id " + id + "local2 --tenant-id a --local-account",
+	})
+	if len(got.AuthInfos) != 2 {
+		t.Errorf("got %d users, want one per identity and kind of login", len(got.AuthInfos))
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"secret", "c2VjcmV0", "client-key", "client-certificate"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("kubeconfig contains %q", secret)
+		}
+	}
+	// Turning the option off removes them again.
+	got, err = rerun(t, path, source(false), handler)
+	check(t, got, err, map[string]string{"azure/s1/rg/entra": "aks --tenant-id a"})
 }
 
 func TestNoSources(t *testing.T) {

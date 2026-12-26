@@ -63,6 +63,7 @@ metricsAddr: ":9090"
 #     - scopes: [organizations/123456789]
 #   aks:
 #     - tenantID: 00000000-0000-0000-0000-000000000001
+#       localAccounts: false # true: also clusters without Microsoft Entra ID, with full access
 
 # Who to become in each cloud with the tokens that Kubernetes issues for the pod. Not used
 # for clouds that give the pod an identity themselves, e.g. with EKS Pod Identity.

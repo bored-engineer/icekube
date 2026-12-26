@@ -233,6 +233,8 @@ discovery:
   #   clusters: []                  # resource IDs, instead of searching subscriptions
   #   subscriptions: []             # default: all that the identity can see
   #   accountFilter: ""             # optional, instead of subscriptions
+  #   localAccounts: false          # also use clusters without Microsoft Entra ID, with a
+  #                                 # client certificate that has full access to them
   resources:
     requests:
       cpu: 50m

@@ -248,7 +248,7 @@ Such an entry cannot also search accounts or regions, but other entries of the s
 - A source without any clusters also counts as failed, unless it sets `allowEmpty: true`. Azure and the project search of Google Cloud hide what an identity may not read instead of failing, so list `subscriptions` or `projects` to keep the clusters of one when access to it is lost.
 - A cluster that is missing from the kubeconfig for longer than `removalGrace` counts as removed, and all of its objects are marked as deleted. Until then it is streamed as before. If icekube restarts in the meantime, the cluster is no longer streamed, and is only cleaned up once `staleTTL` has passed (never if that is `0s`).
 - [Filters](#selecting-clusters) select which accounts are searched and which clusters are written. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters, or fewer if they have many tags.
-- AKS clusters without Microsoft Entra ID authentication are skipped with a warning.
+- AKS clusters without Microsoft Entra ID authentication are skipped with a warning, unless the source sets [`localAccounts: true`](#aks-clusters-without-microsoft-entra-id).
 
 Each cluster in the kubeconfig carries metadata from the cloud API as the extension `client.authentication.k8s.io/exec`:
 
@@ -281,6 +281,24 @@ kubectl create job --from=cronjob/icekube-discover icekube-discover-now
 ```
 
 To see what it finds, run `icekube discover -config config.yaml -output -`, with a config that has the `discovery` section above (without `enabled`) and `resources`.
+
+### AKS clusters without Microsoft Entra ID
+
+These clusters do not accept Azure identities, only the client certificate of their local account. To include them, opt in per source:
+
+```yaml
+discovery:
+  aks:
+    - tenantID: 00000000-0000-0000-0000-000000000001
+      localAccounts: true # default: false
+```
+
+- **This gives icekube full access to those clusters.** On a cluster without Microsoft Entra ID, the user certificate has the same rights as the admin one, and Kubernetes RBAC cannot limit it to `list` and `watch`. A leaked certificate can only be revoked by rotating the certificates of the whole cluster (`az aks rotate-certs`). Prefer enabling Microsoft Entra ID where you can.
+- The identity needs no other role than "Azure Kubernetes Service Cluster User", which discovery uses anyway.
+- The certificate is not written to the kubeconfig. The streaming pods get it from Azure when they connect and keep it in memory, so they also need to reach `management.azure.com`. They get it again before it expires and when the cluster rejects it. After `az aks rotate-certs`, the next run of the discovery job also updates the CA.
+- Clusters with Microsoft Entra ID always use tokens, never a certificate, even if access is denied. Clusters with neither Microsoft Entra ID nor local accounts are skipped.
+
+EKS and GKE need no such option, as all of their clusters accept identities of their cloud.
 
 ### Using your own job
 
@@ -349,11 +367,12 @@ users:
         args: [token, eks, --cluster, my-cluster, --region, us-east-1] # optional: --role-arn (repeatable), --external-id
         # args: [token, gke] # optional: --impersonate-service-account
         # args: [token, aks] # optional: --tenant-id, --client-id, --server-id
+        # args: [token, aks, --local-account, --resource-id, /subscriptions/...] # without Microsoft Entra ID
 ```
 
-With `provideClusterInfo: true`, `--cluster`, `--region` and `--server-id` default to the metadata in the extension described above, so clusters with the same identity can share a user.
+With `provideClusterInfo: true`, `--cluster`, `--region`, `--server-id` and `--resource-id` default to the metadata in the extension described above, so clusters with the same identity can share a user.
 
-icekube recognizes this command and gets the token itself instead of starting a process, unless `env` is set. The same kubeconfig works with `kubectl` if `icekube` is installed. The identity needs permission to `list` and `watch` the configured resources in each cluster.
+icekube recognizes this command and gets the token or certificate itself instead of starting a process, unless `env` is set. The same kubeconfig works with `kubectl` if `icekube` is installed. The identity needs permission to `list` and `watch` the configured resources in each cluster.
 
 Other exec plugins can be copied into a shared volume by `initContainers`.
 

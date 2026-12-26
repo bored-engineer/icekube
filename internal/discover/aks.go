@@ -9,19 +9,13 @@ import (
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
-	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/bored-engineer/icekube/internal/cloudauth"
 	"github.com/bored-engineer/icekube/internal/config"
 	"github.com/bored-engineer/icekube/internal/filter"
 )
 
-const (
-	subscriptionsVersion = "2022-12-01"
-	aksVersion           = "2024-09-01"
-)
+const subscriptionsVersion = "2022-12-01"
 
 // azureCredential is replaced by tests.
 var azureCredential = cloudauth.AzureCredential
@@ -32,20 +26,18 @@ func (f *finder) findAKS(ctx context.Context, s config.AKSSource) (out result) {
 		out.fail(scope{provider: "aks"}, fmt.Errorf("find Azure credentials: %w", err))
 		return out
 	}
-	pipeline := runtime.NewPipeline("icekube", "", runtime.PipelineOptions{
-		PerRetry: []policy.Policy{runtime.NewBearerTokenPolicy(cred, []string{"https://management.azure.com/.default"}, nil)},
-	}, &policy.ClientOptions{Transport: f.http, Retry: policy.RetryOptions{MaxRetries: 4, RetryDelay: f.retryWait}})
+	azure := cloudauth.NewAzure(cred, f.azure, f.http, f.retryWait)
 
 	if len(s.Clusters) > 0 {
 		return parallel(ctx, f.limits, f.limits.requests, s.Clusters, func(ctx context.Context, id string) result {
-			return f.listedAKS(ctx, pipeline, id, s)
+			return f.listedAKS(ctx, azure, id, s)
 		})
 	}
 	subscriptions := s.Subscriptions
 	if len(subscriptions) == 0 {
 		listCtx, cancel := f.limits.context(ctx)
 		defer cancel()
-		all, err := listAzure[azureSubscription](listCtx, pipeline, f.azure+"/subscriptions?api-version="+subscriptionsVersion)
+		all, err := listAzure[azureSubscription](listCtx, azure, "/subscriptions?api-version="+subscriptionsVersion)
 		if err != nil {
 			out.fail(scope{provider: "aks"}, fmt.Errorf("list subscriptions: %w", err))
 			return out
@@ -61,7 +53,7 @@ func (f *finder) findAKS(ctx context.Context, s config.AKSSource) (out result) {
 		subscriptions, out = selectAccounts(ctx, f.limits, accounts, s.AccountFilter, nil)
 	}
 	out.add(parallel(ctx, f.limits, f.limits.requests, subscriptions, func(ctx context.Context, subscription string) result {
-		return f.subscriptionClusters(ctx, pipeline, subscription, s)
+		return f.subscriptionClusters(ctx, azure, subscription, s)
 	}))
 	return out
 }
@@ -77,30 +69,32 @@ type aksCluster struct {
 	SystemData         struct{ CreatedAt string }
 	Properties         struct {
 		ProvisioningState string
-		AADProfile        *struct{ ServerAppID string }
+		// AADProfile is nil without Microsoft Entra ID authentication.
+		AADProfile           *struct{ ServerAppID string }
+		DisableLocalAccounts bool
 	}
 }
 
-func (f *finder) subscriptionClusters(ctx context.Context, pipeline runtime.Pipeline, subscription string, s config.AKSSource) (out result) {
+func (f *finder) subscriptionClusters(ctx context.Context, azure cloudauth.Azure, subscription string, s config.AKSSource) (out result) {
 	where := scope{provider: "aks", account: subscription}
-	all, err := listAzure[aksCluster](ctx, pipeline, f.azure+"/subscriptions/"+url.PathEscape(subscription)+
-		"/providers/Microsoft.ContainerService/managedClusters?api-version="+aksVersion)
+	all, err := listAzure[aksCluster](ctx, azure, "/subscriptions/"+url.PathEscape(subscription)+
+		"/providers/Microsoft.ContainerService/managedClusters?api-version="+cloudauth.AKSVersion)
 	if err != nil {
 		out.fail(where, err)
 		return out
 	}
 	out.searched = append(out.searched, where)
 	for _, mc := range all {
-		f.addAKSCluster(ctx, pipeline, mc, s, &out)
+		f.addAKSCluster(ctx, azure, mc, s, &out)
 	}
 	return out
 }
 
 // listedAKS reads a cluster given by its resource ID.
-func (f *finder) listedAKS(ctx context.Context, pipeline runtime.Pipeline, id string, s config.AKSSource) (out result) {
+func (f *finder) listedAKS(ctx context.Context, azure cloudauth.Azure, id string, s config.AKSSource) (out result) {
 	where := aksScope(id)
 	var mc aksCluster
-	err := callAzure(ctx, pipeline, http.MethodGet, f.azure+id+"?api-version="+aksVersion, &mc)
+	err := azure.Call(ctx, http.MethodGet, id+"?api-version="+cloudauth.AKSVersion, &mc)
 	var failed *azcore.ResponseError
 	if errors.As(err, &failed) && failed.StatusCode == http.StatusNotFound {
 		f.logger.Warn("listed cluster does not exist", "id", id)
@@ -112,7 +106,7 @@ func (f *finder) listedAKS(ctx context.Context, pipeline runtime.Pipeline, id st
 		return out
 	}
 	out.searched = append(out.searched, where)
-	f.addAKSCluster(ctx, pipeline, mc, s, &out)
+	f.addAKSCluster(ctx, azure, mc, s, &out)
 	return out
 }
 
@@ -126,15 +120,21 @@ func aksScope(id string) scope {
 	return scope{provider: "aks", account: parts[2], group: parts[4], name: parts[8]}
 }
 
-func (f *finder) addAKSCluster(ctx context.Context, pipeline runtime.Pipeline, mc aksCluster, s config.AKSSource, out *result) {
+func (f *finder) addAKSCluster(ctx context.Context, azure cloudauth.Azure, mc aksCluster, s config.AKSSource, out *result) {
 	if mc.Properties.ProvisioningState == "Creating" {
 		return
 	}
 	if mc.Properties.AADProfile == nil {
-		f.logger.Warn("skipping AKS cluster without Microsoft Entra ID authentication", "id", mc.ID)
-		return
+		if mc.Properties.DisableLocalAccounts {
+			f.logger.Warn("skipping AKS cluster that has neither Microsoft Entra ID authentication nor local accounts", "id", mc.ID)
+			return
+		}
+		if !s.LocalAccounts {
+			f.logger.Warn("skipping AKS cluster without Microsoft Entra ID authentication; localAccounts would include it", "id", mc.ID)
+			return
+		}
 	}
-	entry, err := f.newAKSCluster(ctx, pipeline, mc, s)
+	entry, err := f.newAKSCluster(ctx, azure, mc, s)
 	if err != nil {
 		failed := aksScope(mc.ID)
 		failed.location = mc.Location // smaller than any scope that was searched
@@ -144,7 +144,7 @@ func (f *finder) addAKSCluster(ctx context.Context, pipeline runtime.Pipeline, m
 	out.clusters = append(out.clusters, entry)
 }
 
-func (f *finder) newAKSCluster(ctx context.Context, pipeline runtime.Pipeline, mc aksCluster, s config.AKSSource) (cluster, error) {
+func (f *finder) newAKSCluster(ctx context.Context, azure cloudauth.Azure, mc aksCluster, s config.AKSSource) (cluster, error) {
 	// Azure is not consistent about the case of IDs.
 	parts := strings.Split(strings.ToLower(mc.ID), "/")
 	if len(parts) != 9 {
@@ -156,20 +156,11 @@ func (f *finder) newAKSCluster(ctx context.Context, pipeline runtime.Pipeline, m
 		meta: cloudauth.Metadata{Provider: "aks", ID: mc.ID, Account: parts[2], ResourceGroup: parts[4],
 			Location: mc.Location, Name: mc.Name, CreatedAt: mc.SystemData.CreatedAt, Tags: mc.Tags},
 	}
-	var creds struct{ Kubeconfigs []struct{ Value []byte } }
-	if err := callAzure(ctx, pipeline, http.MethodPost, f.azure+mc.ID+"/listClusterUserCredential?format=exec&api-version="+aksVersion, &creds); err != nil {
-		return out, fmt.Errorf("get kubeconfig: %w", err)
-	}
-	if len(creds.Kubeconfigs) == 0 {
-		return out, errors.New("get kubeconfig: none returned")
-	}
-	// Only the address is of use: the credentials are for the kubelogin command.
-	kubeconfig, err := clientcmd.Load(creds.Kubeconfigs[0].Value)
+	// Only the address is of use here. The user is a reference to the kubelogin command or,
+	// for a local account, a certificate that must not end up in the ConfigMap.
+	kubeconfig, err := azure.AKSKubeconfig(ctx, mc.ID)
 	if err != nil {
-		return out, fmt.Errorf("parse kubeconfig: %w", err)
-	}
-	if len(kubeconfig.Clusters) != 1 {
-		return out, fmt.Errorf("kubeconfig has %d clusters", len(kubeconfig.Clusters))
+		return out, err
 	}
 	for _, c := range kubeconfig.Clusters {
 		out.server, out.ca = c.Server, c.CertificateAuthorityData
@@ -180,40 +171,26 @@ func (f *finder) newAKSCluster(ctx context.Context, pipeline runtime.Pipeline, m
 	if s.ClientID != "" {
 		out.login = append(out.login, "--client-id", s.ClientID)
 	}
-	if id := mc.Properties.AADProfile.ServerAppID; id != "" && id != cloudauth.AKSServerID {
+	if mc.Properties.AADProfile == nil {
+		out.login = append(out.login, "--local-account")
+	} else if id := mc.Properties.AADProfile.ServerAppID; id != "" && id != cloudauth.AKSServerID {
 		out.meta.ServerID = id
 	}
 	return out, nil
 }
 
-func listAzure[T any](ctx context.Context, pipeline runtime.Pipeline, target string) ([]T, error) {
+func listAzure[T any](ctx context.Context, azure cloudauth.Azure, target string) ([]T, error) {
 	var all []T
 	for target != "" {
 		var page struct {
 			Value    []T
 			NextLink string
 		}
-		if err := callAzure(ctx, pipeline, http.MethodGet, target, &page); err != nil {
+		if err := azure.Call(ctx, http.MethodGet, target, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page.Value...)
 		target = page.NextLink
 	}
 	return all, nil
-}
-
-func callAzure(ctx context.Context, pipeline runtime.Pipeline, method, target string, out any) error {
-	req, err := runtime.NewRequest(ctx, method, target)
-	if err != nil {
-		return err
-	}
-	resp, err := pipeline.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if !runtime.HasStatusCode(resp, http.StatusOK) {
-		return runtime.NewResponseError(resp)
-	}
-	return runtime.UnmarshalAsJSON(resp, out)
 }

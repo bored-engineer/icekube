@@ -93,6 +93,9 @@ type AKSSource struct {
 	Subscriptions []string         `yaml:"subscriptions"`
 	AccountFilter *filter.Accounts `yaml:"accountFilter"`
 	AllowEmpty    bool             `yaml:"allowEmpty"`
+	// LocalAccounts also uses clusters without Microsoft Entra ID, by means of a client
+	// certificate that has full access to them.
+	LocalAccounts bool `yaml:"localAccounts"`
 }
 
 var (

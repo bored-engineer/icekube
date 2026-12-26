@@ -59,7 +59,7 @@ func Run(ctx context.Context, cfg *config.Config, store Store, logger *slog.Logg
 		gke:       "https://container.googleapis.com",
 		assets:    "https://cloudasset.googleapis.com",
 		projects:  "https://cloudresourcemanager.googleapis.com",
-		azure:     "https://management.azure.com",
+		azure:     cloudauth.AzureEndpoint,
 		retryWait: time.Second,
 		logger:    logger,
 	}

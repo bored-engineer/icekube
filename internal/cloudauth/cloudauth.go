@@ -32,7 +32,7 @@ import (
 	"google.golang.org/api/impersonate"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientauthv1 "k8s.io/client-go/pkg/apis/clientauthentication/v1"
-	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
 )
 
@@ -42,7 +42,9 @@ const (
   icekube token eks --cluster NAME --region REGION [--role-arn ARN]... [--external-id ID]
   icekube token gke [--impersonate-service-account EMAIL]
   icekube token aks [--tenant-id ID] [--client-id ID] [--server-id ID]
---cluster, --region and --server-id default to the metadata from "icekube discover", if
+  icekube token aks --local-account --resource-id ID [--tenant-id ID] [--client-id ID]
+--local-account gets the client certificate of a cluster without Microsoft Entra ID.
+--cluster, --region, --server-id and --resource-id default to the metadata from "icekube discover", if
 the kubeconfig sets provideClusterInfo. Several --role-arn are assumed one after the other; --external-id is for the first.`
 
 	// AKSServerID is the application ID of the API servers of all AKS clusters.
@@ -77,9 +79,15 @@ func (f tokenFunc) Token() (*oauth2.Token, error) {
 	return &oauth2.Token{AccessToken: token.AccessToken, Expiry: token.Expiry.Add(-expiryLeeway)}, nil
 }
 
-// New returns the source of tokens described by the arguments of "icekube token" and the
-// metadata of the cluster, if any. It only validates them; credentials are first looked up when a token is requested.
-func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
+// Login is a way to authenticate to a cluster, either with tokens or with a certificate.
+type Login struct {
+	tokenFunc
+	certificate func(context.Context) (*keyPair, error) // instead of tokens, if not nil
+}
+
+// New returns the login described by the arguments of "icekube token" and the
+// metadata of the cluster, if any. It only validates them; credentials are first looked up when it is used.
+func New(args []string, metadata []byte) (*Login, error) {
 	args, err := withMetadata(args, metadata)
 	if err != nil {
 		return nil, err
@@ -90,7 +98,7 @@ func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
 	provider := args[0]
 	fs := flag.NewFlagSet("token "+provider, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var source tokenFunc
+	login := &Login{}
 	validate := func() error { return nil }
 	switch provider {
 	case "eks":
@@ -108,18 +116,36 @@ func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
 			}
 			return nil
 		}
-		source = func(ctx context.Context) (*oauth2.Token, error) {
+		login.tokenFunc = func(ctx context.Context) (*oauth2.Token, error) {
 			return eksToken(ctx, *cluster, *region, *externalID, roles)
 		}
 	case "gke":
 		account := fs.String("impersonate-service-account", "", "")
-		source = func(context.Context) (*oauth2.Token, error) { return gkeToken(*account) }
+		login.tokenFunc = func(context.Context) (*oauth2.Token, error) { return gkeToken(*account) }
 	case "aks":
 		serverID := fs.String("server-id", AKSServerID, "")
 		tenantID := fs.String("tenant-id", "", "")
 		clientID := fs.String("client-id", "", "")
-		source = func(ctx context.Context) (*oauth2.Token, error) {
+		login.tokenFunc = func(ctx context.Context) (*oauth2.Token, error) {
 			return aksToken(ctx, *tenantID, *clientID, *serverID)
+		}
+		local := fs.Bool("local-account", false, "")
+		resourceID := fs.String("resource-id", "", "")
+		validate = func() error {
+			if !*local {
+				if *resourceID != "" {
+					return errors.New("token aks: --resource-id needs --local-account")
+				}
+				return nil
+			}
+			if !strings.HasPrefix(*resourceID, "/subscriptions/") {
+				return errors.New("token aks: --local-account needs the --resource-id of the cluster")
+			}
+			login.tokenFunc = nil
+			login.certificate = func(ctx context.Context) (*keyPair, error) {
+				return aksCertificate(ctx, *tenantID, *clientID, *resourceID)
+			}
+			return nil
 		}
 	default:
 		return nil, fmt.Errorf("unknown provider %q: want eks, gke or aks", provider)
@@ -133,29 +159,32 @@ func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
 	if err := validate(); err != nil {
 		return nil, err
 	}
-	return source, nil
+	return login, nil
 }
 
-// WrapTransport returns a transport wrapper that authenticates like the exec plugin
-// does, or nil if it is not "icekube token". Running the command would start a process
-// per cluster, all at the same time after a restart. Call Resolve first.
-func WrapTransport(exec *clientcmdapi.ExecConfig) (transport.WrapperFunc, error) {
-	if !isOwn(exec) {
-		return nil, nil
+// Authenticate makes a client log in like its exec plugin does, if that is "icekube token".
+// Running the command would start a process per cluster, all at the same time after a
+// restart. Call Resolve first.
+func Authenticate(rc *rest.Config) error {
+	exec := rc.ExecProvider
+	if !isOwn(exec) || len(exec.Env) > 0 { // Only a process of its own can have another environment.
+		return nil
 	}
-	if len(exec.Env) > 0 {
-		return nil, nil // Only a process of its own can have another environment.
-	}
-	source, err := New(exec.Args[1:], nil)
+	login, err := New(exec.Args[1:], nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return transport.ResettableTokenSourceWrapTransport(transport.NewCachedTokenSource(source)), nil
+	rc.ExecProvider = nil
+	if login.certificate != nil {
+		return useCertificates(rc, login.certificate)
+	}
+	rc.Wrap(transport.ResettableTokenSourceWrapTransport(transport.NewCachedTokenSource(login)))
+	return nil
 }
 
-// WriteExecCredential writes a token in the format expected from exec plugins.
+// WriteExecCredential writes a token or certificate in the format expected from exec plugins.
 // execInfo is the value of KUBERNETES_EXEC_INFO, if any.
-func WriteExecCredential(w io.Writer, source oauth2.TokenSource, execInfo string) error {
+func WriteExecCredential(w io.Writer, login *Login, execInfo string) error {
 	apiVersion := clientauthv1.SchemeGroupVersion.String()
 	if execInfo != "" {
 		var info metav1.TypeMeta
@@ -167,15 +196,33 @@ func WriteExecCredential(w io.Writer, source oauth2.TokenSource, execInfo string
 			apiVersion = info.APIVersion
 		}
 	}
-	token, err := source.Token()
+	status, err := login.status()
 	if err != nil {
 		return err
 	}
-	expiry := metav1.NewTime(token.Expiry)
 	return json.NewEncoder(w).Encode(clientauthv1.ExecCredential{
 		TypeMeta: metav1.TypeMeta{APIVersion: apiVersion, Kind: "ExecCredential"},
-		Status:   &clientauthv1.ExecCredentialStatus{Token: token.AccessToken, ExpirationTimestamp: &expiry},
+		Status:   status,
 	})
+}
+
+func (l *Login) status() (*clientauthv1.ExecCredentialStatus, error) {
+	if l.certificate != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		defer cancel()
+		pair, err := l.certificate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		expiry := metav1.NewTime(pair.Leaf.NotAfter)
+		return &clientauthv1.ExecCredentialStatus{ClientCertificateData: string(pair.certPEM), ClientKeyData: string(pair.keyPEM), ExpirationTimestamp: &expiry}, nil
+	}
+	token, err := l.Token()
+	if err != nil {
+		return nil, err
+	}
+	expiry := metav1.NewTime(token.Expiry)
+	return &clientauthv1.ExecCredentialStatus{Token: token.AccessToken, ExpirationTimestamp: &expiry}, nil
 }
 
 // cache shares credentials between clusters, as each performs its own requests.

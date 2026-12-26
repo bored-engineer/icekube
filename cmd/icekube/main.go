@@ -89,7 +89,7 @@ func setupCloudAuth(cfg *config.Config, logger *slog.Logger) {
 	}
 }
 
-// runToken acts as a kubeconfig exec plugin, whose stdout must only have the token.
+// runToken acts as a kubeconfig exec plugin, whose stdout must only have the credential.
 func runToken(args []string) {
 	execInfo := os.Getenv("KUBERNETES_EXEC_INFO")
 	metadata, err := cloudauth.MetadataFromExecInfo(execInfo)
@@ -97,12 +97,12 @@ func runToken(args []string) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	source, err := cloudauth.New(args, metadata)
+	login, err := cloudauth.New(args, metadata)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n%s\n", err, cloudauth.Usage)
 		os.Exit(2)
 	}
-	if err := cloudauth.WriteExecCredential(os.Stdout, source, execInfo); err != nil {
+	if err := cloudauth.WriteExecCredential(os.Stdout, login, execInfo); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

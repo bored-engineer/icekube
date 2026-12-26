@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -66,18 +68,23 @@ func withMetadata(args []string, raw []byte) ([]string, error) {
 		return args, nil
 	}
 	// Anything else, such as a tag that YAML took for a boolean, must not prevent logins.
-	var m struct{ Provider, Name, Location, ServerID string }
+	var m struct{ Provider, ID, Name, Location, ServerID string }
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("parse cluster metadata in extension %s: %w", MetadataExtension, err)
 	}
 	if m.Provider != args[0] {
 		return args, nil
 	}
+	if !slices.Contains(args, "--local-account") {
+		m.ID = "" // Other logins do not depend on it.
+	}
 	out := []string{args[0]}
 	for _, flag := range []struct{ provider, name, value string }{
 		{"eks", "--cluster", m.Name},
 		{"eks", "--region", m.Location},
 		{"aks", "--server-id", m.ServerID},
+		// Azure is not consistent about the case, but any change restarts the streams.
+		{"aks", "--resource-id", strings.ToLower(m.ID)},
 	} {
 		if flag.provider == m.Provider && flag.value != "" {
 			out = append(out, flag.name, flag.value)

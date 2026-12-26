@@ -97,14 +97,9 @@ func LoadClustersFromKubeconfig(path string, match MatchFunc) (clusters map[stri
 			proxyURL = rawCluster.ProxyURL
 		}
 		fp := fingerprintRestConfig(restCfg, proxyURL)
-		wrap, err := cloudauth.WrapTransport(restCfg.ExecProvider)
-		if err != nil {
+		if err := cloudauth.Authenticate(restCfg); err != nil {
 			invalid[ctxName] = fmt.Errorf("exec plugin of context %q: %w", ctxName, err)
 			continue
-		}
-		if wrap != nil {
-			restCfg.ExecProvider = nil
-			restCfg.Wrap(wrap)
 		}
 		out[ctxName] = ClusterEntry{
 			Name:        ctxName,

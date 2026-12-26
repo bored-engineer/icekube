@@ -22,6 +22,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"golang.org/x/oauth2"
+	"k8s.io/client-go/rest"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
@@ -33,9 +34,13 @@ func TestNewRejectsMistakes(t *testing.T) {
 		"eks --cluster a --region b c": "unexpected",
 		"gke --cluster a":              "not defined",
 		"eks --cluster a --region b --role-arn r": "",
-		"gke":           "",
-		"aks":           "",
-		"aks --help me": "help",
+		"gke":                 "",
+		"aks":                 "",
+		"aks --help me":       "help",
+		"aks --local-account": "--resource-id",
+		"aks --local-account --resource-id https://x":        "--resource-id",
+		"aks --resource-id /subscriptions/s":                 "--local-account",
+		"aks --local-account --resource-id /subscriptions/s": "",
 	} {
 		_, err := New(strings.Fields(args), nil)
 		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
@@ -138,7 +143,9 @@ func TestAKSToken(t *testing.T) {
 }
 
 func TestWriteExecCredential(t *testing.T) {
-	source := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", Expiry: time.Now().Add(time.Hour)})
+	source := &Login{tokenFunc: func(context.Context) (*oauth2.Token, error) {
+		return &oauth2.Token{AccessToken: "tok", Expiry: time.Now().Add(time.Hour)}, nil
+	}}
 	for info, version := range map[string]string{
 		"": "v1",
 		`{"apiVersion":"client.authentication.k8s.io/v1"}`:      "v1",
@@ -164,7 +171,7 @@ func TestWriteExecCredential(t *testing.T) {
 	}
 }
 
-func TestWrapTransportOnlyReplacesOwnCommand(t *testing.T) {
+func TestAuthenticateOnlyReplacesOwnCommand(t *testing.T) {
 	args := []string{"token", "gke"}
 	for name, tc := range map[string]struct {
 		exec      *clientcmdapi.ExecConfig
@@ -177,9 +184,10 @@ func TestWrapTransportOnlyReplacesOwnCommand(t *testing.T) {
 		"environment": {exec: &clientcmdapi.ExecConfig{Command: "icekube", Args: args, Env: []clientcmdapi.ExecEnvVar{{Name: "AWS_PROFILE", Value: "x"}}}},
 		"mistake":     {exec: &clientcmdapi.ExecConfig{Command: "icekube", Args: []string{"token", "eks"}}, bad: true},
 	} {
-		wrap, err := WrapTransport(tc.exec)
-		if (wrap != nil) != tc.wrap || (err != nil) != tc.bad {
-			t.Errorf("%s: wrap=%v err=%v", name, wrap != nil, err)
+		rc := &rest.Config{ExecProvider: tc.exec}
+		err := Authenticate(rc)
+		if (rc.WrapTransport != nil) != tc.wrap || (rc.ExecProvider == nil) != (tc.wrap || tc.exec == nil) || (err != nil) != tc.bad {
+			t.Errorf("%s: %+v err=%v", name, rc, err)
 		}
 	}
 }
@@ -191,6 +199,8 @@ func TestMetadata(t *testing.T) {
 		{"eks --region x --role-arn r", eks, "eks --cluster prod --region eu-west-1 --region x --role-arn r"},
 		{"gke", eks, "gke"}, // of another provider
 		{"aks --tenant-id t", `{"provider":"aks","serverID":"s"}`, "aks --server-id s --tenant-id t"},
+		{"aks --local-account", `{"provider":"aks","id":"/subscriptions/S/x"}`, "aks --resource-id /subscriptions/s/x --local-account"},
+		{"aks", `{"provider":"aks","id":"/subscriptions/S/x"}`, "aks"},
 		{"aks", `{"provider":"aks","name":"n","location":"l"}`, "aks"},
 		{"eks --cluster a", `{"audience":"of another plugin"}`, "eks --cluster a"},
 		{"eks", "null", "eks"},
