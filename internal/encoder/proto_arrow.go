@@ -290,7 +290,7 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 			pf.Kind = KindScalar
 			pf.ScalarKind = ft.Kind()
 			// Pointers are only sent when set, so their zero values are meaningful.
-			pf.OmitZero = sf.Type.Kind() != reflect.Pointer && hasJSONOption(jsonTag, "omitempty")
+			pf.OmitZero = sf.Type.Kind() != reflect.Pointer && (hasJSONOption(jsonTag, "omitempty") || hasJSONOption(jsonTag, "omitzero"))
 		}
 
 		d.Fields[num] = pf
@@ -890,6 +890,13 @@ func unpackScalarSlice(packed []byte, k reflect.Kind) ([]any, error) {
 				return nil, protowire.ParseError(m)
 			}
 			out = append(out, math.Float64frombits(v))
+			b = b[m:]
+		case reflect.Bool:
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return nil, protowire.ParseError(m)
+			}
+			out = append(out, v != 0)
 			b = b[m:]
 		default:
 			v, m := protowire.ConsumeVarint(b)

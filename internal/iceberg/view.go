@@ -158,8 +158,13 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 		return nil
 	}
 
+	var floor int64
+	if tbl, loadErr := s.cat.LoadTable(ctx, sourceTable); loadErr == nil {
+		tblSchema = tbl.Schema()
+		floor, _ = SnapshotFloor(tbl)
+	}
 	viewIdent := CurrentStateViewIdent(sourceTable)
-	ver, err := currentStateViewVersion(1, tblSchema.ID, sourceTable, tblSchema, 0)
+	ver, err := currentStateViewVersion(1, tblSchema.ID, sourceTable, tblSchema, floor)
 	if err != nil {
 		return fmt.Errorf("build view version for %v: %w", viewIdent, err)
 	}
@@ -178,7 +183,6 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	// Streams for several clusters may evolve the table and refresh its view
 	// concurrently. Always use the latest table schema, and check again afterwards,
 	// so that a slower stream does not leave the view without newer columns.
-	var floor int64
 	for attempt := 0; attempt < maxCommitRetries; attempt++ {
 		tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
 		if loadErr != nil {
@@ -198,13 +202,15 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	return err
 }
 
+var viewDialects = []string{"ansi", "trino", "spark", "duckdb"}
+
 func currentStateViewVersion(id int64, schemaID int, sourceTable table.Identifier, tblSchema *iceberg.Schema, floor int64) (*view.Version, error) {
 	var defaultNS table.Identifier
 	if len(sourceTable) >= 2 {
 		defaultNS = sourceTable[:len(sourceTable)-1]
 	}
-	reprs := make([]view.Representation, 0, 4)
-	for _, dialect := range []string{"ansi", "trino", "spark", "duckdb"} {
+	reprs := make([]view.Representation, 0, len(viewDialects))
+	for _, dialect := range viewDialects {
 		reprs = append(reprs, view.NewRepresentation(view.Representation{Dialect: dialect, SQL: currentStateSelectSQL(dialect, sourceTable, tblSchema, floor)}))
 	}
 	return view.NewVersion(id, schemaID, reprs, defaultNS,
@@ -230,7 +236,7 @@ func updateCurrentStateView(
 		return fmt.Errorf("load view %v: %w", viewIdent, err)
 	}
 	cur := existing.CurrentVersion()
-	upToDate := !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
+	upToDate := len(cur.Representations) == len(viewDialects) && !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
 		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema, floor)
 	})
 	if upToDate || cur.Summary[viewEngineKey] != viewEngineName {

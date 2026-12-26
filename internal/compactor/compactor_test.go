@@ -152,3 +152,25 @@ func TestCompactTableBinPackAndSafeRowPruning(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactTableMissingNamespaceIsNoOp(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cat, err := catalog.Load(ctx, "compact_missing_ns", iceberg.Properties{
+		"type":        "sql",
+		"uri":         filepath.Join(dir, "catalog.db"),
+		"sql.dialect": "sqlite",
+		"sql.driver":  "sqlite",
+		"warehouse":   "file://" + filepath.Join(dir, "warehouse"),
+	})
+	if err != nil {
+		t.Fatalf("load sqlite catalog: %v", err)
+	}
+	stats, err := CompactTable(ctx, cat, table.Identifier{"nonexistent_ns", "core_pods"}, Options{})
+	if err != nil {
+		t.Fatalf("CompactTable on missing namespace: %v", err)
+	}
+	if stats.FilesReplaced != 0 || stats.ClustersScanned != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}

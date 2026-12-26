@@ -171,3 +171,41 @@ func TestOpenAPICancellation(t *testing.T) {
 		t.Fatalf("cancellation after %v: %v", time.Since(start), err)
 	}
 }
+
+func TestCustomCRDRefNamedTimeIsNotCoerced(t *testing.T) {
+	const doc = `{
+	  "components": {
+	    "schemas": {
+	      "com.example.v1.Time": {
+	        "type": "object",
+	        "properties": {
+	          "hour": { "type": "integer", "format": "int32" },
+	          "minute": { "type": "integer", "format": "int32" }
+	        }
+	      },
+	      "com.example.v1.Schedule": {
+	        "type": "object",
+	        "x-kubernetes-group-version-kind": [
+	          { "group": "example.com", "version": "v1", "kind": "Schedule" }
+	        ],
+	        "properties": {
+	          "at": { "$ref": "#/components/schemas/com.example.v1.Time" }
+	        }
+	      }
+	    }
+	  }
+	}`
+	iceSchema, err := TranslateOpenAPIV3Doc([]byte(doc), schema.GroupVersionKind{
+		Group: "example.com", Version: "v1", Kind: "Schedule",
+	})
+	if err != nil {
+		t.Fatalf("TranslateOpenAPIV3Doc: %v", err)
+	}
+	f, ok := iceSchema.FindFieldByName("at")
+	if !ok {
+		t.Fatalf("missing field 'at'")
+	}
+	if _, ok := f.Type.(*iceberg.StructType); !ok {
+		t.Fatalf("expected custom com.example.v1.Time to translate as StructType, got %T", f.Type)
+	}
+}

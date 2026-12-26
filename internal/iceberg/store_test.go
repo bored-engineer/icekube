@@ -6,12 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	_ "modernc.org/sqlite"
 
+	"github.com/bored-engineer/icekube/internal/k8s"
 	"github.com/bored-engineer/icekube/internal/schema"
 )
 
@@ -140,5 +143,29 @@ func TestEnsureCurrentStateView(t *testing.T) {
 		if !strings.Contains(sql, "nodeName") || !strings.Contains(sql, "ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC") {
 			t.Fatalf("unexpected view SQL:\n%s", sql)
 		}
+	}
+}
+
+func TestMetadataEncodersAllowExtraTrailingColumns(t *testing.T) {
+	clusterArrow, err := table.SchemaToArrowSchema(ClustersTableSchema(), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extClusterFields := append(clusterArrow.Fields(), arrow.Field{Name: "future_col", Type: arrow.BinaryTypes.String, Nullable: true})
+	rec := encodeClusterProbe(arrow.NewSchema(extClusterFields, nil), "owner", &k8s.ClusterProbe{Cluster: "c", ProbedAt: time.Now()}, nil, nil)
+	defer rec.Release()
+	if rec.NumRows() != 1 || rec.NumCols() != int64(len(extClusterFields)) || !rec.Column(len(extClusterFields)-1).IsNull(0) {
+		t.Fatalf("unexpected cluster probe record: rows=%d cols=%d", rec.NumRows(), rec.NumCols())
+	}
+
+	errArrow, err := table.SchemaToArrowSchema(ErrorsTableSchema(), nil, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extErrFields := append(errArrow.Fields(), arrow.Field{Name: "future_col", Type: arrow.BinaryTypes.String, Nullable: true})
+	errRec := encodeErrorRecord(arrow.NewSchema(extErrFields, nil), ErrorRecord{Cluster: "c", TS: time.Now(), Owner: "owner", Phase: "watch", Reason: "unknown", Message: "boom"})
+	defer errRec.Release()
+	if errRec.NumRows() != 1 || errRec.NumCols() != int64(len(extErrFields)) || !errRec.Column(len(extErrFields)-1).IsNull(0) {
+		t.Fatalf("unexpected error record: rows=%d cols=%d", errRec.NumRows(), errRec.NumCols())
 	}
 }

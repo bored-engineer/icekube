@@ -124,6 +124,9 @@ func encodeErrorRecord(arrowSchema *arrow.Schema, rec ErrorRecord) arrow.RecordB
 		rb.Field(9).(*array.Int32Builder).AppendNull()
 	}
 	rb.Field(10).(*array.StringBuilder).Append(rec.Message)
+	for i := 11; i < arrowSchema.NumFields(); i++ {
+		rb.Field(i).AppendNull()
+	}
 
 	return rb.NewRecordBatch()
 }

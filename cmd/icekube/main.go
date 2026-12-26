@@ -105,7 +105,7 @@ func runToken(args []string) {
 func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config) error {
 	for _, rc := range cfg.Resources {
 		tbl, err := cat.LoadTable(ctx, rc.EffectiveTableIdent(cfg.Catalog.Namespace))
-		if errors.Is(err, catalog.ErrNoSuchTable) {
+		if icebergstore.IsNotFound(err) {
 			continue
 		}
 		if err != nil {
@@ -223,7 +223,7 @@ func runCompact(args []string, logger *slog.Logger) {
 // snapshots. The view stays correct without this, only slower.
 func refreshView(ctx context.Context, store *icebergstore.Store, ident table.Identifier, logger *slog.Logger) {
 	tbl, err := store.Catalog().LoadTable(ctx, ident)
-	if errors.Is(err, catalog.ErrNoSuchTable) {
+	if icebergstore.IsNotFound(err) {
 		return
 	}
 	if err == nil {

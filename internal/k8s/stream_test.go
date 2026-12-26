@@ -170,3 +170,35 @@ func TestBusyWatchListHasAbsoluteDeadline(t *testing.T) {
 		t.Fatalf("did not fallback: %v %v", supported, err)
 	}
 }
+
+func TestReadProtoWatchRejectsOversizedFrame(t *testing.T) {
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], maxProtoWatchFrameBytes+1)
+	if _, err := readProtoWatchList(bytes.NewReader(hdr[:]), func(batch.Event) error { return nil }); err == nil {
+		t.Fatalf("expected error for oversized watchlist proto frame")
+	}
+	if err := readProtoWatchStream(bytes.NewReader(hdr[:]), func(batch.Event) error { return nil }, nil); err == nil {
+		t.Fatalf("expected error for oversized watch proto frame")
+	}
+}
+
+func TestReadJSONWatchRejectsMalformedObject(t *testing.T) {
+	malformed := `{"type":"ADDED","object":"not-an-object"}` + "\n"
+	if err := readJSONWatchStream(bytes.NewBufferString(malformed), func(batch.Event) error { return nil }, nil); err == nil {
+		t.Fatalf("expected error for malformed json watch object")
+	}
+	if _, err := readJSONWatchList(bytes.NewBufferString(malformed), func(batch.Event) error { return nil }); err == nil {
+		t.Fatalf("expected error for malformed json watchlist object")
+	}
+}
+
+func TestMissingResourceVersionRejected(t *testing.T) {
+	list := &corev1.PodList{Items: []corev1.Pod{*testPod("a", "90")}}
+	if _, _, err := decodeProtoListPage(protoEnvelope(t, list), func(batch.Event) error { return nil }); err == nil {
+		t.Fatalf("expected error for protobuf list missing resourceVersion")
+	}
+	bm := `{"type":"BOOKMARK","object":{"metadata":{"annotations":{"k8s.io/initial-events-end":"true"}}}}` + "\n"
+	if _, err := readJSONWatchList(bytes.NewBufferString(bm), func(batch.Event) error { return nil }); err == nil {
+		t.Fatalf("expected error for json watchlist end bookmark missing resourceVersion")
+	}
+}

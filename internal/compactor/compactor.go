@@ -109,7 +109,7 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	stats := &TableStats{Table: strings.Join(ident, ".")}
 
 	tbl, err := cat.LoadTable(ctx, ident)
-	if errors.Is(err, catalog.ErrNoSuchTable) {
+	if icebergstore.IsNotFound(err) {
 		return stats, nil
 	}
 	if err != nil {
@@ -158,26 +158,16 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	}
 
 	if opts.ExpireSnapshotsOlderThan > 0 {
-		tbl, err = cat.LoadTable(ctx, ident)
-		if err != nil {
-			return stats, errors.Join(append(errs, fmt.Errorf("reload table %v for snapshot expiration: %w", ident, err))...)
+		if err := expireSnapshotsWithRetry(ctx, cat, ident, opts.ExpireSnapshotsOlderThan, retainLast); err != nil {
+			errs = append(errs, err)
+		} else {
+			stats.SnapshotsExpired = true
+			logger.Info("expired old snapshots",
+				"table", stats.Table,
+				"older_than", opts.ExpireSnapshotsOlderThan,
+				"retain_last", retainLast,
+			)
 		}
-		txn := tbl.NewTransaction()
-		if err := txn.ExpireSnapshots(
-			table.WithOlderThan(opts.ExpireSnapshotsOlderThan),
-			table.WithRetainLast(retainLast),
-		); err != nil {
-			return stats, errors.Join(append(errs, fmt.Errorf("stage ExpireSnapshots for %v: %w", ident, err))...)
-		}
-		if _, err := txn.Commit(ctx); err != nil {
-			return stats, errors.Join(append(errs, fmt.Errorf("commit ExpireSnapshots for %v: %w", ident, err))...)
-		}
-		stats.SnapshotsExpired = true
-		logger.Info("expired old snapshots",
-			"table", stats.Table,
-			"older_than", opts.ExpireSnapshotsOlderThan,
-			"retain_last", retainLast,
-		)
 	}
 
 	if opts.ExpireMetadataOlderThan > 0 {
@@ -188,6 +178,41 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	}
 
 	return stats, errors.Join(errs...)
+}
+
+// expireSnapshotsWithRetry commits ExpireSnapshots with OCC conflict retries so
+// concurrent streaming writers do not fail the compaction job.
+func expireSnapshotsWithRetry(ctx context.Context, cat catalog.Catalog, ident table.Identifier, olderThan time.Duration, retainLast int) error {
+	var lastErr error
+	for attempt := 0; attempt < maxCompactAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(50+rand.IntN(100)) * time.Millisecond):
+			}
+		}
+		tbl, err := cat.LoadTable(ctx, ident)
+		if err != nil {
+			return fmt.Errorf("reload table %v for snapshot expiration: %w", ident, err)
+		}
+		txn := tbl.NewTransaction()
+		if err := txn.ExpireSnapshots(
+			table.WithOlderThan(olderThan),
+			table.WithRetainLast(retainLast),
+		); err != nil {
+			return fmt.Errorf("stage ExpireSnapshots for %v: %w", ident, err)
+		}
+		_, err = txn.Commit(ctx)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, table.ErrCommitFailed) && !errors.Is(err, table.ErrCommitDiverged) {
+			return fmt.Errorf("commit ExpireSnapshots for %v: %w", ident, err)
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("commit ExpireSnapshots for %v failed after %d attempts: %w", ident, maxCompactAttempts, lastErr)
 }
 
 // maxCompactAttempts bounds how often one cluster is retried when concurrent
@@ -229,9 +254,28 @@ func filePaths(groups ...[]iceberg.DataFile) map[string]struct{} {
 // the already written rewrite instead of starting over.
 func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *TableStats) error {
 	var (
-		pending *rewrite
-		lastErr error
+		pending     *rewrite
+		pendingTbl  *table.Table
+		ambiguous   bool // true if ErrCommitDiverged made pending's commit status unknown
+		lastErr     error
 	)
+	cleanupPending := func() {
+		if pending == nil || ambiguous || len(pending.newFiles) == 0 || pendingTbl == nil {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		fsys, err := pendingTbl.FS(cleanCtx)
+		if err != nil {
+			return
+		}
+		for _, f := range pending.newFiles {
+			_ = fsys.Remove(cleanCtx, f.FilePath())
+		}
+		pending.newFiles = nil
+	}
+	defer cleanupPending()
+
 	for attempt := 0; attempt < maxCompactAttempts; attempt++ {
 		if attempt > 0 {
 			select {
@@ -262,6 +306,9 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 
 		inputs := filePaths(oldFiles, oldDeleteFiles)
 		if pending == nil || !maps.Equal(pending.inputs, inputs) {
+			cleanupPending()
+			ambiguous = false
+			pendingTbl = tbl
 			pending, err = c.rewrite(ctx, tbl, scanOpts, cluster, oldFiles, oldDeleteFiles, stats)
 			if err != nil {
 				return err
@@ -289,9 +336,13 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 				"rows_after", pending.rowsAfter,
 				"rows_pruned", pruned,
 			)
+			pending = nil
 			return nil
 		}
-		if !errors.Is(err, table.ErrCommitFailed) && !errors.Is(err, table.ErrCommitDiverged) {
+		if errors.Is(err, table.ErrCommitDiverged) {
+			ambiguous = true
+		} else if !errors.Is(err, table.ErrCommitFailed) {
+			ambiguous = true // unknown error: do not delete files that may have committed
 			return err
 		}
 		lastErr = err
@@ -520,10 +571,16 @@ func (c *clusterCompactor) rewrite(
 	return out, nil
 }
 
-// writeRecords writes and releases recs.
+// writeRecords writes and releases all recs, including any unconsumed batches
+// if WriteRecords returns an error mid-stream.
 func writeRecords(ctx context.Context, tbl *table.Table, sc *arrow.Schema, recs []arrow.RecordBatch) ([]iceberg.DataFile, error) {
+	defer func() {
+		for _, rec := range recs {
+			rec.Release()
+		}
+	}()
 	var files []iceberg.DataFile
-	// WriteRecords releases each batch as it consumes it.
+	// WriteRecords releases each batch it consumes; recordSeq retains on yield.
 	for df, err := range table.WriteRecords(ctx, tbl, sc, recordSeq(recs...)) {
 		if err != nil {
 			return nil, err
@@ -822,6 +879,7 @@ func takeRecordBatch(ctx context.Context, arrowTbl arrow.Table, indices []int64)
 func recordSeq(recs ...arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		for _, rec := range recs {
+			rec.Retain()
 			if !yield(rec, nil) {
 				return
 			}

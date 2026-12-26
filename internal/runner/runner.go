@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/discovery"
@@ -388,6 +387,10 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 func (r *Runner) stopAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.removedRetryTimer != nil {
+		r.removedRetryTimer.Stop()
+		r.removedRetryTimer = nil
+	}
 	for name, act := range r.clusters {
 		r.logger.Info("shutting down cluster workers", "cluster", name)
 		act.cancel()
@@ -407,7 +410,7 @@ func (r *Runner) tombstoneRemovedCluster(ctx context.Context, cluster string) er
 	for _, rc := range r.cfg.Resources {
 		ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 		tbl, err := r.store.Catalog().LoadTable(ctx, ident)
-		if errors.Is(err, catalog.ErrNoSuchTable) {
+		if icebergstore.IsNotFound(err) {
 			continue
 		}
 		if err != nil {
@@ -455,7 +458,7 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		return fmt.Errorf("refusing cluster cleanup: %w", err)
 	}
 	if rc.IsUpsert() {
-		if err := r.store.DeleteClusterAt(ctx, tbl, cluster); errors.Is(err, catalog.ErrNoSuchTable) {
+		if err := r.store.DeleteClusterAt(ctx, tbl, cluster); icebergstore.IsNotFound(err) {
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("delete cluster partition: %w", err)
@@ -621,10 +624,10 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	started := make(map[int]bool, len(r.cfg.Resources))
-	r.startSupportedStreams(ctx, entry, probe, true, started, &wg, log)
+	// Retry recording the probe on reprobeInterval if writing to icekube_clusters failed.
+	updated := !r.startSupportedStreams(ctx, entry, probe, true, started, &wg, log)
 
 	// CRDs may be installed, or failed API groups recover, after the first probe.
-	updated := false // since the last recorded probe
 	for {
 		var retry <-chan time.Time
 		if updated || len(started) < len(r.cfg.Resources) {
@@ -642,14 +645,14 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			log.Warn("cluster re-probe failed; retrying", "err", err)
 			continue
 		}
-		r.startSupportedStreams(ctx, entry, probe, updated, started, &wg, log)
-		updated = false
+		updated = !r.startSupportedStreams(ctx, entry, probe, updated, started, &wg, log)
 	}
 }
 
 // startSupportedStreams starts a stream for every configured resource that probe
 // reports as supported (with list+watch) and that is not in started yet (keyed by
 // index into cfg.Resources), recording the probe if it started any or record is set.
+// It returns false only when recording to icekube_clusters was attempted and failed.
 // Objects of resources the cluster no longer serves are subject to staleTTL.
 func (r *Runner) startSupportedStreams(
 	ctx context.Context,
@@ -659,7 +662,7 @@ func (r *Runner) startSupportedStreams(
 	started map[int]bool,
 	wg *sync.WaitGroup,
 	log *slog.Logger,
-) {
+) bool {
 	if len(probe.FailedGroupVersions) > 0 {
 		log.Warn("discovery failed for some API groups", "groups", probe.FailedGroupVersions)
 	}
@@ -674,14 +677,14 @@ func (r *Runner) startSupportedStreams(
 		gvrStr := fmt.Sprintf("%s/%s/%s", gvr.Group, gvr.Version, gvr.Resource)
 		discRes, ok := probe.SupportsListWatch(gvr)
 		if !ok {
+			skippedNames = append(skippedNames, gvrStr)
 			if !started[i] {
 				log.Info("skipping unsupported resource on cluster", "gvr", gvrStr)
-				skippedNames = append(skippedNames, gvrStr)
 				if _, inconclusive := probe.FailedGroupVersions[gvr.GroupVersion()]; !inconclusive && r.failingPersistently(entry.Name, resCfg) {
 					unserved = append(unserved, resCfg)
 				}
-				continue
 			}
+			continue
 		}
 		supportedNames = append(supportedNames, gvrStr)
 		if started[i] {
@@ -695,10 +698,12 @@ func (r *Runner) startSupportedStreams(
 	}
 	r.enforceStaleTTL(ctx, entry.Name, unserved)
 	if len(activeResources) == 0 && !record {
-		return
+		return true
 	}
 
+	recorded := true
 	if err := r.store.RecordClusterProbe(ctx, r.cfg.Catalog.Namespace, r.cfg.Owner, probe, supportedNames, skippedNames); err != nil {
+		recorded = false
 		log.Error("failed to record cluster probe to icekube_clusters", "err", err)
 	} else {
 		gitVer := ""
@@ -720,6 +725,7 @@ func (r *Runner) startSupportedStreams(
 			r.runStreamLoop(ctx, entry, rc)
 		}(resCfg)
 	}
+	return recorded
 }
 
 func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, rc config.ResourceConfig) {
@@ -742,6 +748,11 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		}
 		if errors.Is(err, errSchemaChanged) {
 			log.Info("cluster openapi schema changed; restarting stream")
+			backoff = time.Second
+			continue
+		}
+		if errors.Is(err, icebergstore.ErrDayClosed) {
+			log.Info("day closed for daily snapshot; restarting stream from checkpoint", "err", err)
 			backoff = time.Second
 			continue
 		}
@@ -1226,7 +1237,10 @@ func (r *Runner) runStreamOnce(
 				// without mutating committed cp (preserving optimistic fencing accuracy).
 				watchRV = lastSeenRV
 			}
-			if bookmarkDue {
+			// Only flush a bookmark/heartbeat when the watch ended cleanly; an ERROR
+			// frame after HTTP 200 must not renew UpdatedAt and mask staleTTL, and
+			// 410 Gone is about to commit a full resync anyway.
+			if watchErr == nil && bookmarkDue {
 				if fErr := flush(true); fErr != nil {
 					return fErr
 				}
@@ -1348,9 +1362,11 @@ func (r *Runner) tryResync(
 	log *slog.Logger,
 ) (*icebergstore.Checkpoint, error) {
 	if rc.IsUpsert() {
+		var prevOpaque int64
 		if prevCP != nil {
-			enc.ResumeOpaqueClock(prevCP.OpaqueMicros)
+			prevOpaque = prevCP.OpaqueMicros
 		}
+		enc.SetOpaqueClock(prevOpaque)
 		return r.resyncUpsertOverwrite(ctx, client, enc, ident, cluster, rc, prevCP, log)
 	}
 
@@ -1398,7 +1414,7 @@ func (r *Runner) resyncDiff(
 	log *slog.Logger,
 ) (*icebergstore.Checkpoint, error) {
 	enc.SetRVOffset(nextCP.RVOffset)
-	enc.ResumeOpaqueClock(nextCP.OpaqueMicros)
+	enc.SetOpaqueClock(nextCP.OpaqueMicros)
 	liveInIceberg := maps.Clone(known.Live)
 	opaque := enc.OpaqueClock() != 0
 
@@ -1568,7 +1584,7 @@ func (r *Runner) resyncUpsertOverwrite(
 	}
 	defer stage.Abort()
 
-	syncedAt := time.Now().UTC()
+	syncedAt := rowTime(prevCP)
 	flushChunk := func() error {
 		if len(chunk) == 0 {
 			return nil

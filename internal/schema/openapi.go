@@ -316,17 +316,26 @@ func extractRef(s map[string]any) string {
 }
 
 func isKnownStringScalarRef(refName string) bool {
+	if !strings.HasPrefix(refName, "io.k8s.") {
+		return false
+	}
 	return strings.HasSuffix(refName, ".Quantity") ||
 		strings.HasSuffix(refName, ".IntOrString") ||
 		strings.HasSuffix(refName, ".Duration")
 }
 
 func isKnownTimestampRef(refName string) bool {
+	if !strings.HasPrefix(refName, "io.k8s.") {
+		return false
+	}
 	return strings.HasSuffix(refName, ".Time") ||
 		strings.HasSuffix(refName, ".MicroTime")
 }
 
 func isKnownRawJSONRef(refName string) bool {
+	if !strings.HasPrefix(refName, "io.k8s.") {
+		return false
+	}
 	return strings.HasSuffix(refName, ".RawExtension") ||
 		strings.HasSuffix(refName, ".JSON") ||
 		strings.HasSuffix(refName, ".FieldsV1")

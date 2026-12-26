@@ -338,5 +338,9 @@ func encodeClusterProbe(
 		}
 	}
 
+	for i := 8; i < arrowSchema.NumFields(); i++ {
+		rb.Field(i).AppendNull()
+	}
+
 	return rb.NewRecordBatch()
 }

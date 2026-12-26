@@ -28,9 +28,10 @@ const (
 	acceptJSONOnly      = "application/json"
 	defaultListPageSize = 500
 
-	acceptMetadataOnly     = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json;q=0.9"
-	acceptMetadataListOnly = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9"
-	maxListPageRetries     = 3
+	acceptMetadataOnly      = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json;q=0.9"
+	acceptMetadataListOnly  = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9"
+	maxListPageRetries      = 3
+	maxProtoWatchFrameBytes = 64 << 20 // 64 MiB guard against corrupt/non-proto frames
 )
 
 // ErrGone is returned by WatchFrom when the Kubernetes API server responds with
@@ -390,6 +391,9 @@ func decodeProtoListPage(body []byte, onItem func(batch.Event) error) (rv, cont 
 			return "", "", err
 		}
 	}
+	if meta.ResourceVersion == "" {
+		return "", "", errors.New("incomplete Kubernetes protobuf list: missing resourceVersion")
+	}
 	return meta.ResourceVersion, meta.Continue, nil
 }
 
@@ -516,6 +520,7 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity, http.StatusNotImplemented:
+		c.skipWatchList = true
 		return "", false, nil
 	case http.StatusGone:
 		return "", true, ErrGone
@@ -599,6 +604,9 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			return "", fmt.Errorf("watchlist proto stream ended before initial-events-end bookmark: %w", err)
 		}
 		frameLen := binary.BigEndian.Uint32(lenBuf[:])
+		if frameLen > maxProtoWatchFrameBytes {
+			return "", fmt.Errorf("watchlist proto frame size %d exceeds limit %d", frameLen, maxProtoWatchFrameBytes)
+		}
 		frame := make([]byte, frameLen)
 		if _, err := io.ReadFull(r, frame); err != nil {
 			return "", err
@@ -626,6 +634,9 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			var partial metav1.PartialObjectMetadata
 			if err := partial.Unmarshal(inner); err == nil {
 				if partial.Annotations[metav1.InitialEventsAnnotationKey] == "true" {
+					if partial.ResourceVersion == "" {
+						return "", errors.New("watchlist proto initial-events-end bookmark missing resourceVersion")
+					}
 					return partial.ResourceVersion, nil
 				}
 			}
@@ -663,13 +674,20 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 			return "", fmt.Errorf("watchlist error: %s", string(we.Object))
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
-			_ = json.Unmarshal(we.Object, &hdr)
+			if err := json.Unmarshal(we.Object, &hdr); err != nil {
+				return "", fmt.Errorf("decode watchlist json bookmark: %w", err)
+			}
 			if hdr.Metadata.Annotations[metav1.InitialEventsAnnotationKey] == "true" {
+				if hdr.Metadata.ResourceVersion == "" {
+					return "", errors.New("watchlist json initial-events-end bookmark missing resourceVersion")
+				}
 				return hdr.Metadata.ResourceVersion, nil
 			}
 		case batch.OpAdded, batch.OpModified, batch.OpDeleted:
 			var hdr jsonMetaHeader
-			_ = json.Unmarshal(we.Object, &hdr)
+			if err := json.Unmarshal(we.Object, &hdr); err != nil {
+				return "", fmt.Errorf("decode watchlist json object metadata: %w", err)
+			}
 			if err := onItem(batch.Event{
 				UID:             hdr.Metadata.UID,
 				ResourceVersion: hdr.Metadata.ResourceVersion,
@@ -743,11 +761,18 @@ func (c *StreamClient) WatchFrom(
 		callbackErr = onEvent(ev)
 		return callbackErr
 	}
+	var wrappedBookmark func(string) error
+	if onBookmark != nil {
+		wrappedBookmark = func(rv string) error {
+			callbackErr = onBookmark(rv)
+			return callbackErr
+		}
+	}
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, batch.ContentTypeProtobuf) {
-		err = readProtoWatchStream(resp.Body, wrappedEvent, onBookmark)
+		err = readProtoWatchStream(resp.Body, wrappedEvent, wrappedBookmark)
 	} else {
-		err = readJSONWatchStream(resp.Body, wrappedEvent, onBookmark)
+		err = readJSONWatchStream(resp.Body, wrappedEvent, wrappedBookmark)
 	}
 	if err != nil && callbackErr == nil && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil
@@ -771,6 +796,9 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			return ignoreEOF(err)
 		}
 		frameLen := binary.BigEndian.Uint32(lenBuf[:])
+		if frameLen > maxProtoWatchFrameBytes {
+			return fmt.Errorf("watch proto frame size %d exceeds limit %d", frameLen, maxProtoWatchFrameBytes)
+		}
 		frame := make([]byte, frameLen)
 		if _, err := io.ReadFull(r, frame); err != nil {
 			return ignoreEOF(err)
@@ -844,7 +872,9 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
-			_ = json.Unmarshal(we.Object, &hdr)
+			if err := json.Unmarshal(we.Object, &hdr); err != nil {
+				return fmt.Errorf("decode watch json bookmark: %w", err)
+			}
 			if onBookmark != nil && hdr.Metadata.ResourceVersion != "" {
 				if err := onBookmark(hdr.Metadata.ResourceVersion); err != nil {
 					return err
@@ -853,7 +883,9 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 
 		case batch.OpAdded, batch.OpModified, batch.OpDeleted:
 			var hdr jsonMetaHeader
-			_ = json.Unmarshal(we.Object, &hdr)
+			if err := json.Unmarshal(we.Object, &hdr); err != nil {
+				return fmt.Errorf("decode watch json object metadata: %w", err)
+			}
 			if err := onEvent(batch.Event{
 				UID:             hdr.Metadata.UID,
 				ResourceVersion: hdr.Metadata.ResourceVersion,

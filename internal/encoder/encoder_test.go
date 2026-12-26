@@ -266,4 +266,15 @@ func TestOpaqueVersionsPreserveOrder(t *testing.T) {
 	if ts.Value(0) != 101 || ts.Value(1) != 102 || enc.OpaqueClock() != 102 {
 		t.Fatalf("clock: %v", ts)
 	}
+	// Resetting the opaque clock restores numeric RV encoding (used on resync retry).
+	enc.SetOpaqueClock(0)
+	rec2, err := enc.Encode("a", time.UnixMicro(200), []batch.Event{{UID: "x", ResourceVersion: "42", Op: batch.OpAdded}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec2.Release()
+	rv := rec2.Column(rec2.Schema().FieldIndices(kschema.ColRV)[0]).(*array.Int64)
+	if rv.Value(0) != 42 || enc.OpaqueClock() != 0 {
+		t.Fatalf("expected numeric rv=42 and opaqueClock=0 after reset, got rv=%d clock=%d", rv.Value(0), enc.OpaqueClock())
+	}
 }

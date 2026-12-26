@@ -63,6 +63,10 @@ func (e *BatchEncoder) SetRVOffset(offset int64) {
 	e.rvOffset = offset
 }
 
+// SetOpaqueClock sets the opaque-RV monotonic clock directly (e.g. resetting to
+// the committed checkpoint before retrying an aborted resync).
+func (e *BatchEncoder) SetOpaqueClock(last int64) { e.opaqueMicros = last }
+
 // ResumeOpaqueClock preserves watch order when resource versions cannot
 // be compared numerically, including across restarts and resync chunks.
 func (e *BatchEncoder) ResumeOpaqueClock(last int64) { e.opaqueMicros = max(e.opaqueMicros, last) }

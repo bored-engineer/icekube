@@ -27,6 +27,7 @@ func TestLoadRejectsMistakes(t *testing.T) {
 		"snapshots in upsert mode":   {"resources: [{version: v1, resource: pods, mode: upsert, dailySnapshot: true}]\n", "dailySnapshot"},
 		"empty file":                 {"", "no resources"},
 		"no resources":               {"owner: a\n", "no resources"},
+		"invalid lease group":        {"shard: {mode: lease, leaseGroup: 'bad/group'}\n" + resources, "leaseGroup"},
 	} {
 		if _, err := Load(tempFile(t, tc.content)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err=%v, want %q", name, err, tc.want)

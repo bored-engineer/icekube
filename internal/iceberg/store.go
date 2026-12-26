@@ -94,6 +94,12 @@ func (s *Store) EnsureTable(ctx context.Context, ident table.Identifier, candida
 	return s.EnsureResourceTable(ctx, ident, candidateSchema, partitionByDay, "")
 }
 
+// IsNotFound reports whether err indicates that the target Iceberg table or its
+// namespace does not exist yet.
+func IsNotFound(err error) bool {
+	return errors.Is(err, catalog.ErrNoSuchTable) || errors.Is(err, catalog.ErrNoSuchNamespace)
+}
+
 // EnsureResourceTable also checks the write mode before evolving a resource.
 // Internal metadata tables use an empty mode.
 func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (*table.Table, error) {
@@ -102,7 +108,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 		props["icekube.mode"] = mode
 	}
 	tbl, err := s.cat.LoadTable(ctx, ident)
-	if errors.Is(err, catalog.ErrNoSuchTable) || errors.Is(err, catalog.ErrNoSuchNamespace) {
+	if IsNotFound(err) {
 		// The namespace may exist although it cannot be created, e.g. for lack of
 		// permission, so only report that error if the table cannot be created either.
 		var nsErr error
@@ -533,7 +539,9 @@ func (s *Store) UpsertWithCheckpoint(
 		var eqDeleteFiles []iceberg.DataFile
 		if len(deleteUIDs) > 0 {
 			eqRec := buildEqualityDeleteRecord(cluster, deleteUIDs)
+			defer eqRec.Release()
 			eqSeq := func(yield func(arrow.RecordBatch, error) bool) {
+				eqRec.Retain()
 				yield(eqRec, nil)
 			}
 			var err error

@@ -15,6 +15,7 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
 )
@@ -280,6 +281,11 @@ func (c *Config) ApplyDefaults() error {
 	case "lease":
 		if c.Shard.LeaseNamespace == "" {
 			c.Shard.LeaseNamespace = "default"
+		}
+		if c.Shard.LeaseGroup != "" {
+			if errs := validation.IsValidLabelValue(c.Shard.LeaseGroup); len(errs) > 0 {
+				return fmt.Errorf("invalid shard.leaseGroup %q: %s", c.Shard.LeaseGroup, strings.Join(errs, "; "))
+			}
 		}
 	default:
 		return fmt.Errorf("invalid shard.mode %q (must be statefulset or lease)", c.Shard.Mode)
