@@ -475,7 +475,7 @@ icekube compact \
 
 `--close-grace` (default `1h`) and `--max-attempts` (default `5`) set when a day is closed for its [daily snapshot](#daily-snapshots), and how often a commit is tried if others conflict with it.
 
-In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`.
+In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`. A run is stopped after `compactor.activeDeadlineSeconds` (default 6 hours), since one that hangs would block all later ones. Finished tables and clusters are kept, and the next run continues with the rest; raise the limit if your runs take longer.
 
 Rows are sorted by namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `metadata.namespace` and `metadata.name` can also skip more of a large file.
 

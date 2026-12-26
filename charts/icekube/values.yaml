@@ -177,6 +177,7 @@ compactor:
   enabled: false
   schedule: "0 2 * * *" # Daily at 02:00 UTC
   concurrencyPolicy: Forbid
+  activeDeadlineSeconds: 21600 # 6h; a run that hangs would otherwise block all later ones
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   retention: 168h        # 7d of history; live objects are always kept (0 disables)

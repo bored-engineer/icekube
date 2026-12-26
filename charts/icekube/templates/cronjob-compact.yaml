@@ -12,6 +12,9 @@ spec:
   failedJobsHistoryLimit: {{ .Values.compactor.failedJobsHistoryLimit }}
   jobTemplate:
     spec:
+      {{- with .Values.compactor.activeDeadlineSeconds }}
+      activeDeadlineSeconds: {{ int64 . }}
+      {{- end }}
       template:
         metadata:
           labels:
