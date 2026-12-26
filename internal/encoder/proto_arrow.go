@@ -373,7 +373,7 @@ func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema
 			rb.Field(i).AppendNull()
 			continue
 		}
-		if err := appendProtoValue(rb.Field(i), v); err != nil {
+		if err := appendProtoValue(rb.Field(i), schema.Field(i).Type, v); err != nil {
 			return fmt.Errorf("field %q: %w", name, err)
 		}
 	}
@@ -719,7 +719,7 @@ func decodeProtoQuantity(raw []byte) (string, error) {
 	return "", nil
 }
 
-func appendProtoValue(b array.Builder, v any) error {
+func appendProtoValue(b array.Builder, dt arrow.DataType, v any) error {
 	if v == nil {
 		b.AppendNull()
 		return nil
@@ -737,7 +737,7 @@ func appendProtoValue(b array.Builder, v any) error {
 		case json.RawMessage:
 			builder.Append(string(val))
 		default:
-			return appendJSONValue(b, protoToJSON(v))
+			return appendJSONValue(b, dt, protoToJSON(v))
 		}
 		return nil
 
@@ -757,7 +757,7 @@ func appendProtoValue(b array.Builder, v any) error {
 		case arrow.Timestamp:
 			builder.Append(val)
 		case string:
-			return appendJSONValue(b, val)
+			return appendJSONValue(b, dt, val)
 		default:
 			builder.AppendNull()
 		}
@@ -781,16 +781,16 @@ func appendProtoValue(b array.Builder, v any) error {
 			return nil
 		}
 		builder.Append(true)
-		st := builder.Type().(*arrow.StructType)
+		st := dt.(*arrow.StructType)
 		for i := 0; i < st.NumFields(); i++ {
-			fName := st.Field(i).Name
-			fv, exists := m[fName]
+			field := st.Field(i)
+			fv, exists := m[field.Name]
 			if !exists || fv == nil {
 				builder.FieldBuilder(i).AppendNull()
 				continue
 			}
-			if err := appendProtoValue(builder.FieldBuilder(i), fv); err != nil {
-				return fmt.Errorf("%s: %w", fName, err)
+			if err := appendProtoValue(builder.FieldBuilder(i), field.Type, fv); err != nil {
+				return fmt.Errorf("%s: %w", field.Name, err)
 			}
 		}
 		return nil
@@ -802,9 +802,9 @@ func appendProtoValue(b array.Builder, v any) error {
 			return nil
 		}
 		builder.Append(true)
-		vb := builder.ValueBuilder()
+		vb, elemType := builder.ValueBuilder(), dt.(*arrow.ListType).Elem()
 		for _, elem := range arr {
-			if err := appendProtoValue(vb, elem); err != nil {
+			if err := appendProtoValue(vb, elemType, elem); err != nil {
 				return err
 			}
 		}
@@ -823,17 +823,17 @@ func appendProtoValue(b array.Builder, v any) error {
 		}
 		slices.Sort(keys)
 		kb := builder.KeyBuilder().(*array.StringBuilder)
-		ib := builder.ItemBuilder()
+		ib, itemType := builder.ItemBuilder(), dt.(*arrow.MapType).ItemType()
 		for _, k := range keys {
 			kb.Append(k)
-			if err := appendProtoValue(ib, m[k]); err != nil {
+			if err := appendProtoValue(ib, itemType, m[k]); err != nil {
 				return fmt.Errorf("map[%s]: %w", k, err)
 			}
 		}
 		return nil
 
 	default:
-		return appendJSONValue(b, v)
+		return appendJSONValue(b, dt, v)
 	}
 }
 

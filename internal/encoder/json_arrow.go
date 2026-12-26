@@ -148,7 +148,7 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 					rb.Field(i).AppendNull()
 					continue
 				}
-				if err := appendJSONValue(rb.Field(i), val); err != nil {
+				if err := appendJSONValue(rb.Field(i), e.arrowSchema.Field(i).Type, val); err != nil {
 					return nil, fmt.Errorf("encode json field %q (uid=%s): %w", name, ev.UID, err)
 				}
 			}
@@ -167,7 +167,9 @@ func isMetadataCol(name string) bool {
 	}
 }
 
-func appendJSONValue(b array.Builder, v any) error {
+// appendJSONValue appends v to b, which must be a builder for dt. The type is passed
+// along because the Type method of nested builders constructs it anew every time.
+func appendJSONValue(b array.Builder, dt arrow.DataType, v any) error {
 	if v == nil {
 		b.AppendNull()
 		return nil
@@ -278,16 +280,16 @@ func appendJSONValue(b array.Builder, v any) error {
 			return nil
 		}
 		builder.Append(true)
-		st := builder.Type().(*arrow.StructType)
+		st := dt.(*arrow.StructType)
 		for i := 0; i < st.NumFields(); i++ {
-			fName := st.Field(i).Name
-			fv, exists := m[fName]
+			field := st.Field(i)
+			fv, exists := m[field.Name]
 			if !exists || fv == nil {
 				builder.FieldBuilder(i).AppendNull()
 				continue
 			}
-			if err := appendJSONValue(builder.FieldBuilder(i), fv); err != nil {
-				return fmt.Errorf("%s: %w", fName, err)
+			if err := appendJSONValue(builder.FieldBuilder(i), field.Type, fv); err != nil {
+				return fmt.Errorf("%s: %w", field.Name, err)
 			}
 		}
 		return nil
@@ -299,9 +301,9 @@ func appendJSONValue(b array.Builder, v any) error {
 			return nil
 		}
 		builder.Append(true)
-		vb := builder.ValueBuilder()
+		vb, elemType := builder.ValueBuilder(), dt.(*arrow.ListType).Elem()
 		for _, elem := range arr {
-			if err := appendJSONValue(vb, elem); err != nil {
+			if err := appendJSONValue(vb, elemType, elem); err != nil {
 				return err
 			}
 		}
@@ -320,10 +322,10 @@ func appendJSONValue(b array.Builder, v any) error {
 		}
 		slices.Sort(keys)
 		kb := builder.KeyBuilder().(*array.StringBuilder)
-		ib := builder.ItemBuilder()
+		ib, itemType := builder.ItemBuilder(), dt.(*arrow.MapType).ItemType()
 		for _, k := range keys {
 			kb.Append(k)
-			if err := appendJSONValue(ib, m[k]); err != nil {
+			if err := appendJSONValue(ib, itemType, m[k]); err != nil {
 				return fmt.Errorf("map[%s]: %w", k, err)
 			}
 		}

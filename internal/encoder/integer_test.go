@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
@@ -15,10 +16,10 @@ func TestJSONIntegers(t *testing.T) {
 		"1e30": {"(null)", "(null)"},
 	} {
 		b32, b64 := array.NewInt32Builder(memory.DefaultAllocator), array.NewInt64Builder(memory.DefaultAllocator)
-		if err := appendJSONValue(b32, json.Number(in)); err != nil {
+		if err := appendJSONValue(b32, arrow.PrimitiveTypes.Int32, json.Number(in)); err != nil {
 			t.Fatal(err)
 		}
-		if err := appendJSONValue(b64, json.Number(in)); err != nil {
+		if err := appendJSONValue(b64, arrow.PrimitiveTypes.Int64, json.Number(in)); err != nil {
 			t.Fatal(err)
 		}
 		if got := [2]string{b32.NewArray().ValueStr(0), b64.NewArray().ValueStr(0)}; got != want {

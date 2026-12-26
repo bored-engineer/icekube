@@ -22,7 +22,7 @@ import (
 )
 
 // openAPIFor describes typ the way an API server's OpenAPI v3 document would.
-func openAPIFor(t *testing.T, gvk schema.GroupVersionKind, typ reflect.Type) []byte {
+func openAPIFor(t testing.TB, gvk schema.GroupVersionKind, typ reflect.Type) []byte {
 	t.Helper()
 	components := map[string]any{}
 	var generate func(reflect.Type) map[string]any
