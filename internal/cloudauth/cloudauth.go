@@ -232,7 +232,7 @@ func AWSConfig(ctx context.Context, region, externalID string, roles ...string) 
 			break
 		}
 		previous := cfg
-		key := strings.Join(append([]string{login, externalID}, roles[:i+1]...), " ")
+		key := strings.Join(append([]string{login, externalID}, roles[:i+1]...), "\x00")
 		cfg, err = awsConfigs.get(key, func() (aws.Config, error) {
 			if i == 0 {
 				return assumeFirstRole(previous, roles[0], externalID)
@@ -376,7 +376,7 @@ func gkeToken(impersonated string) (*oauth2.Token, error) {
 // it is not empty. With a client ID, it returns those of that application, which has to
 // trust the token issued by Kubernetes.
 func AzureCredential(tenantID, clientID string) (azcore.TokenCredential, error) {
-	return azureCreds.get(tenantID+" "+clientID, func() (azcore.TokenCredential, error) {
+	return azureCreds.get(tenantID+"\x00"+clientID, func() (azcore.TokenCredential, error) {
 		if clientID != "" {
 			options := &azidentity.WorkloadIdentityCredentialOptions{TenantID: tenantID, ClientID: clientID}
 			if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") == "" {

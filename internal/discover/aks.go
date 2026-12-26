@@ -211,6 +211,7 @@ func callAzure(ctx context.Context, pipeline runtime.Pipeline, method, target st
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
 	if !runtime.HasStatusCode(resp, http.StatusOK) {
 		return runtime.NewResponseError(resp)
 	}

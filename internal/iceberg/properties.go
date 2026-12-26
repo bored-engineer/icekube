@@ -35,8 +35,13 @@ func (s *Store) propertyChanges(ident table.Identifier, current iceberg.Properti
 		return set, nil
 	}
 	for key := range strings.SplitSeq(previous, ",") {
-		if _, ok := want[key]; !ok && current[key] != "" {
-			remove = append(remove, key)
+		if key == "" {
+			continue
+		}
+		if _, ok := want[key]; !ok {
+			if _, exists := current[key]; exists {
+				remove = append(remove, key)
+			}
 		}
 	}
 	if configured == "" {

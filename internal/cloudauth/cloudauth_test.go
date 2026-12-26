@@ -124,7 +124,7 @@ func (f *fakeAzure) GetToken(_ context.Context, o policy.TokenRequestOptions) (a
 
 func TestAKSToken(t *testing.T) {
 	fake := &fakeAzure{}
-	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{" ": fake, "tenant ": fake}}
+	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"\x00": fake, "tenant\x00": fake}}
 	defer func() { azureCreds = cache[azcore.TokenCredential]{} }()
 	for args, want := range map[string]string{"aks": AKSServerID + "/.default", "aks --tenant-id tenant": AKSServerID + "/.default", "aks --server-id custom": "custom/.default"} {
 		source, err := New(strings.Fields(args), nil)

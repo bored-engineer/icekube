@@ -196,7 +196,11 @@ func (f *finder) projectsWithClusters(ctx context.Context, tokens oauth2.TokenSo
 			if m == nil {
 				return nil, fmt.Errorf("search %s: no project in %q", scope, r.Name)
 			}
-			projects = append(projects, filter.Account{Provider: "gke", ID: m[1], Paths: append(r.Folders, r.Organization)})
+			paths := slices.Clone(r.Folders)
+			if r.Organization != "" {
+				paths = append(paths, r.Organization)
+			}
+			projects = append(projects, filter.Account{Provider: "gke", ID: m[1], Paths: paths})
 		}
 		if page.NextPageToken == "" {
 			return projects, nil
@@ -246,7 +250,11 @@ func (f *finder) projectClusters(ctx context.Context, tokens oauth2.TokenSource,
 	}
 	for _, zone := range resp.MissingZones {
 		// Clusters are either in a zone or in the region around it.
-		for _, location := range []string{zone, zone[:max(0, strings.LastIndexByte(zone, '-'))]} {
+		locations := []string{zone}
+		if i := strings.LastIndexByte(zone, '-'); i > 0 {
+			locations = append(locations, zone[:i])
+		}
+		for _, location := range locations {
 			failed := where
 			failed.location = location
 			out.fail(failed, fmt.Errorf("list clusters of project %s: no response from %s", project, zone))

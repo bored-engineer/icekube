@@ -37,6 +37,8 @@ resources:
 		"write.parquet.compression-level: 23":        "between -5 and 22 for zstd",
 		"icekube.mode: upsert":                       "cannot be set",
 		"format-version: 3":                          "cannot be set",
+		"'bad,key': value":                           "invalid property name",
+		"'': value":                                  "invalid property name",
 	} {
 		for _, content := range []string{
 			"tableProperties: {" + props + "}\nresources: [{version: v1, resource: pods}]\n",

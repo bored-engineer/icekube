@@ -211,8 +211,10 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 	if d.seen == nil {
 		d.seen = make(map[string]renewal)
 	}
+	present := make(map[string]bool, len(list.Items))
 	var peers []string
 	for _, l := range list.Items {
+		present[l.Name] = true
 		if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity == "" || l.Spec.RenewTime == nil {
 			continue
 		}
@@ -237,6 +239,11 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 			_ = d.Client.CoordinationV1().Leases(d.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{
 				Preconditions: &metav1.Preconditions{ResourceVersion: &l.ResourceVersion},
 			})
+		}
+	}
+	for name := range d.seen {
+		if !present[name] {
+			delete(d.seen, name)
 		}
 	}
 	slices.Sort(peers)

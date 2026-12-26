@@ -52,6 +52,13 @@ func TestPeersWithWrongClocks(t *testing.T) {
 			if live() {
 				t.Fatal("peer that stopped renewing counts as live")
 			}
+			if err := leases.CoordinationV1().Leases("ns").Delete(t.Context(), peer, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			live()
+			if len(d.seen) != 0 {
+				t.Fatalf("deleted lease still retained in seen map: %v", d.seen)
+			}
 		})
 	}
 }

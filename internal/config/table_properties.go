@@ -53,6 +53,9 @@ func checkCompressionLevel(props map[string]string) error {
 // Helm adds to large ones.
 func checkTableProperties(props map[string]string) error {
 	for key, value := range props {
+		if key == "" || strings.Contains(key, ",") {
+			return fmt.Errorf("tableProperties: invalid property name %q", key)
+		}
 		if strings.HasPrefix(key, "icekube.") || slices.Contains(table.ReservedProperties(), key) {
 			return fmt.Errorf("tableProperties: %s cannot be set", key)
 		}

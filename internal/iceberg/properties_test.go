@@ -60,7 +60,7 @@ func TestTableProperties(t *testing.T) {
 	ensure()
 	check("changed by a stream", "2000", nil, "x")
 
-	want = map[string]string{table.ParquetCompressionKey: "snappy"}
+	want = map[string]string{table.ParquetCompressionKey: "snappy", "empty.prop": ""}
 	if err := s.ApplyTableProperties(ctx, ident); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +69,11 @@ func TestTableProperties(t *testing.T) {
 	want = nil
 	ensure()
 	check("no longer configured", nil, nil, "x")
+	if tbl, _ := s.cat.LoadTable(ctx, ident); tbl != nil {
+		if _, exists := tbl.Properties()["empty.prop"]; exists {
+			t.Error("empty-value configured property was not removed")
+		}
+	}
 	before, _ := s.cat.LoadTable(ctx, ident)
 	if err := s.ApplyTableProperties(ctx, ident); err != nil {
 		t.Fatal(err)
