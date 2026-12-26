@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/bored-engineer/icekube/internal/cloudauth"
 	"github.com/bored-engineer/icekube/internal/metrics"
 )
 
@@ -74,6 +75,15 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 			proxyURL = rawCluster.ProxyURL
 		}
 		fp := fingerprintRestConfig(restCfg, proxyURL)
+		wrap, err := cloudauth.WrapTransport(restCfg.ExecProvider)
+		if err != nil {
+			invalid[ctxName] = fmt.Errorf("exec plugin of context %q: %w", ctxName, err)
+			continue
+		}
+		if wrap != nil {
+			restCfg.ExecProvider = nil
+			restCfg.Wrap(wrap)
+		}
 		out[ctxName] = ClusterEntry{
 			Name:        ctxName,
 			ClusterName: clusterName,
@@ -150,6 +160,9 @@ type KubeconfigWatcher struct {
 	Match        func(string) bool
 	Debounce     time.Duration
 	PollInterval time.Duration
+	// RemovalGrace is how long a context that disappeared is still published, in case
+	// whatever generates the kubeconfig left it out by mistake.
+	RemovalGrace time.Duration
 	ReloadCh     <-chan struct{} // Optional external trigger (e.g., SIGHUP)
 	Logger       *slog.Logger
 }
@@ -185,6 +198,7 @@ func (w *KubeconfigWatcher) RunWithConfigured(ctx context.Context, onChange func
 	var lastGood map[string]ClusterEntry
 	// lastInvalid holds the error of each currently invalid context.
 	var lastInvalid map[string]string
+	missingSince := make(map[string]time.Time)
 	// load resolves the kubeconfig. A context that became invalid keeps its last
 	// known-good entry: dropping it would look like the cluster was removed, which
 	// tombstones all of its objects.
@@ -214,6 +228,27 @@ func (w *KubeconfigWatcher) RunWithConfigured(ctx context.Context, onChange func
 		lastInvalid = nowInvalid
 		if len(clusters) == 0 && len(errs) > 0 {
 			return nil, errors.Join(errs...)
+		}
+		for name, prev := range lastGood {
+			_, present := clusters[name]
+			if present || nowInvalid[name] != "" {
+				delete(missingSince, name)
+				continue
+			}
+			since, known := missingSince[name]
+			if !known {
+				since = time.Now()
+				missingSince[name] = since
+			}
+			if time.Since(since) >= w.RemovalGrace {
+				delete(missingSince, name)
+				continue
+			}
+			clusters[name] = prev
+			if !known {
+				logger.Warn("cluster is missing from the kubeconfig; streaming it until the grace period ends",
+					"path", w.Path, "context", name, "removal_grace", w.RemovalGrace)
+			}
 		}
 		lastGood = clusters
 		return clusters, nil

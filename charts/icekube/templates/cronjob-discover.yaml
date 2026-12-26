@@ -1,0 +1,80 @@
+{{- if .Values.discovery.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "icekube.fullname" . }}-discover
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.discovery.schedule | quote }}
+  concurrencyPolicy: {{ .Values.discovery.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.discovery.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.discovery.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ .Values.discovery.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "icekube.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: discovery
+            {{- with .Values.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: {{ include "icekube.serviceAccountName" . }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: discover
+              image: {{ include "icekube.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args:
+                - discover
+                - --config
+                - /etc/icekube/config.yaml
+              {{- with .Values.env }}
+              env:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              {{- with .Values.envFrom }}
+              envFrom:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              resources:
+                {{- toYaml .Values.discovery.resources | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/icekube/config.yaml
+                  subPath: config.yaml
+                  readOnly: true
+                {{- with .Values.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "icekube.fullname" . }}-discover
+            {{- with .Values.extraVolumes }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

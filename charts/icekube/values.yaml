@@ -14,10 +14,14 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# Existing Kubernetes Secret containing the multi-cluster kubeconfig file.
+# Existing Secret or ConfigMap containing the multi-cluster kubeconfig file. Changes to
+# it are picked up without a restart. Restrict who can write to it: a kubeconfig can
+# make icekube run commands.
 kubeconfig:
   existingSecret: "icekube-kubeconfig"
-  secretKey: "kubeconfig"
+  existingConfigMap: "" # used instead of existingSecret if set; not for credentials.
+                        # With discovery.enabled, a ConfigMap is created unless this is set.
+  key: "kubeconfig"
 
 # Sharding mode:
 # - "statefulset": deploys a StatefulSet; each pod auto-detects its ordinal from POD_NAME.
@@ -28,6 +32,15 @@ shard:
 # Extra environment variables (e.g., AWS_REGION, S3/Iceberg credentials from Secrets).
 env: []
 envFrom: []
+
+# Extra volumes and mounts, e.g. projected service account tokens to authenticate to
+# other clouds. Also added to the compactor.
+extraVolumes: []
+extraVolumeMounts: []
+
+# Init containers of the streaming pods, e.g. to copy other kubeconfig exec plugins into
+# a volume shared through extraVolumes.
+initContainers: []
 
 # icekube YAML configuration rendered into /etc/icekube/config.yaml.
 config:
@@ -41,6 +54,7 @@ config:
   listPageTimeout: 30s
   watchTimeout: 5m
   staleTTL: 24h
+  removalGrace: 1h # how long a cluster must be missing from the kubeconfig to count as removed
   metricsAddr: ":9090"
 
   catalog:
@@ -127,3 +141,36 @@ compactor:
       memory: 512Mi
     limits:
       memory: 2Gi
+
+# Finds clusters through the APIs of cloud providers and writes their kubeconfig, which
+# replaces kubeconfig.existingSecret. Every list can have several entries, e.g. one per
+# organization, and all of them end up in the same kubeconfig. The job and the streaming
+# pods both use the serviceAccount above.
+discovery:
+  enabled: false
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  activeDeadlineSeconds: 600
+  eks: []
+  # - roleARN: arn:aws:iam::111111111111:role/icekube # optional, assumed first
+  #   externalID: ""                # optional, for roleARN
+  #   accountRole: icekube          # optional: also assume this role in each account below
+  #   accounts: []                  # default: all active accounts of the organization
+  #   excludeAccounts: ["111111111111"] # quote account IDs
+  #   regions: [us-east-1, eu-west-1]
+  gke: []
+  # - scopes: [organizations/123456789] # or folders/NUMBER; uses the Cloud Asset API
+  #   projects: []
+  #   impersonateServiceAccount: "" # optional
+  #   endpoint: ip                  # or dns
+  aks: []
+  # - tenantID: ""                  # default: tenant of the identity
+  #   subscriptions: []             # default: all that the identity can see
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi

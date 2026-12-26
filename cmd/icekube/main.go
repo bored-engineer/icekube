@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,8 +17,10 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/bored-engineer/icekube/internal/cloudauth"
 	"github.com/bored-engineer/icekube/internal/compactor"
 	"github.com/bored-engineer/icekube/internal/config"
+	"github.com/bored-engineer/icekube/internal/discover"
 	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
 	"github.com/bored-engineer/icekube/internal/metrics"
 	"github.com/bored-engineer/icekube/internal/runner"
@@ -32,7 +35,64 @@ func main() {
 		runCompact(os.Args[2:], logger)
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "token" {
+		runToken(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "discover" {
+		runDiscover(os.Args[2:])
+		return
+	}
 	runStream(os.Args[1:], logger)
+}
+
+// runDiscover writes a kubeconfig with the clusters of all configured sources.
+func runDiscover(args []string) {
+	// Stdout may be the destination of the kubeconfig.
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	slog.SetDefault(logger)
+	fs := flag.NewFlagSet("discover", flag.ExitOnError)
+	cfgPath := fs.String("config", "config.yaml", "path to icekube YAML config file")
+	output := fs.String("output", "", "file to write instead of the ConfigMap, or - for stdout")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		logger.Error("unexpected arguments; a run always covers all sources of the config", "args", fs.Args())
+		os.Exit(2)
+	}
+	// As for compaction, the pod name must not be taken for a StatefulSet ordinal.
+	_ = os.Setenv("SHARD_ORDINAL", "0")
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		logger.Error("failed to load config", "path", *cfgPath, "err", err)
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	kubeconfig, err := discover.Kubeconfig(ctx, cfg, logger)
+	if err == nil {
+		if *output != "" {
+			err = discover.WriteFile(*output, kubeconfig)
+		} else {
+			err = discover.WriteConfigMap(ctx, cfg.Discovery, kubeconfig, logger)
+		}
+	}
+	if err != nil {
+		logger.Error("cluster discovery failed; nothing was written", "err", err)
+		os.Exit(1)
+	}
+}
+
+// runToken acts as a kubeconfig exec plugin, whose stdout must only have the token.
+func runToken(args []string) {
+	source, err := cloudauth.New(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n%s\n", err, cloudauth.Usage)
+		os.Exit(2)
+	}
+	if err := cloudauth.WriteExecCredential(os.Stdout, source, os.Getenv("KUBERNETES_EXEC_INFO")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
 
 // Validate the entire plan before any retention or expiration can run.

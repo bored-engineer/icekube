@@ -49,7 +49,17 @@ jobs:
           helm template icekube charts/icekube \
             --set shard.mode=lease \
             --set replicaCount=3 \
+            --set kubeconfig.existingConfigMap=icekube-clusters \
             --set compactor.enabled=true > /dev/null
+
+      - name: Render Cluster Discovery
+        run: |
+          helm template icekube charts/icekube \
+            --set discovery.enabled=true \
+            --set 'discovery.eks[0].regions[0]=us-east-1' \
+            --set 'discovery.eks[1].regions[0]=eu-west-1' \
+            --set 'discovery.gke[0].projects[0]=example' \
+            --set 'discovery.aks[0].tenantID=example' > /dev/null
 
   docker:
     name: Docker Build Check

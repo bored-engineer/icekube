@@ -1,0 +1,185 @@
+package cloudauth
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"golang.org/x/oauth2"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+)
+
+func TestNewRejectsMistakes(t *testing.T) {
+	for args, want := range map[string]string{
+		"":                             "missing provider",
+		"eck":                          "unknown provider",
+		"eks --cluster a":              "required",
+		"eks --cluster a --region b c": "unexpected",
+		"gke --cluster a":              "not defined",
+		"eks --cluster a --region b --role-arn r": "",
+		"gke":           "",
+		"aks":           "",
+		"aks --help me": "help",
+	} {
+		_, err := New(strings.Fields(args))
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err=%v, want %q", args, err, want)
+		}
+	}
+}
+
+func fakeAWS(t *testing.T) {
+	t.Helper()
+	awsConfigs = cache[aws.Config]{}
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	t.Setenv("AWS_SESSION_TOKEN", "session")
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(t.TempDir(), "none"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+}
+
+// EKS only accepts a presigned GetCallerIdentity request that signs the name of the
+// cluster and is short-lived.
+func TestEKSToken(t *testing.T) {
+	fakeAWS(t)
+	source, err := New([]string{"eks", "--cluster", "prod", "--region", "eu-west-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := source.Token()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, ok := strings.CutPrefix(token.AccessToken, "k8s-aws-v1.")
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if !ok || err != nil {
+		t.Fatalf("token %q: %v", token.AccessToken, err)
+	}
+	u, err := url.Parse(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if u.Scheme != "https" || u.Host != "sts.eu-west-1.amazonaws.com" || q.Get("Action") != "GetCallerIdentity" ||
+		q.Get("X-Amz-Expires") != "60" || q.Get("X-Amz-SignedHeaders") != "host;x-k8s-aws-id" ||
+		q.Get("X-Amz-Security-Token") != "session" || q.Get("X-Amz-Signature") == "" {
+		t.Fatalf("unexpected request %s", u)
+	}
+	if left := time.Until(token.Expiry); left < 13*time.Minute || left > 15*time.Minute {
+		t.Fatalf("expires in %v", left)
+	}
+}
+
+func TestGKEToken(t *testing.T) {
+	googleTokens = cache[oauth2.TokenSource]{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"google","token_type":"Bearer","expires_in":3600}`))
+	}))
+	defer srv.Close()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, _ := json.Marshal(map[string]string{
+		"type": "service_account", "client_email": "a@example.com", "token_uri": srv.URL,
+		"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})),
+	})
+	path := filepath.Join(t.TempDir(), "account.json")
+	if err := os.WriteFile(path, account, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+	source, err := New([]string{"gke"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token, err := source.Token(); err != nil || token.AccessToken != "google" || time.Until(token.Expiry) < 50*time.Minute {
+		t.Fatalf("token=%+v err=%v", token, err)
+	}
+}
+
+type fakeAzure struct{ scopes []string }
+
+func (f *fakeAzure) GetToken(_ context.Context, o policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	f.scopes = o.Scopes
+	return azcore.AccessToken{Token: "azure", ExpiresOn: time.Now().Add(time.Hour)}, nil
+}
+
+func TestAKSToken(t *testing.T) {
+	fake := &fakeAzure{}
+	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"": fake, "tenant": fake}}
+	defer func() { azureCreds = cache[azcore.TokenCredential]{} }()
+	for args, want := range map[string]string{"aks": AKSServerID + "/.default", "aks --tenant-id tenant": AKSServerID + "/.default", "aks --server-id custom": "custom/.default"} {
+		source, err := New(strings.Fields(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if token, err := source.Token(); err != nil || token.AccessToken != "azure" || len(fake.scopes) != 1 || fake.scopes[0] != want {
+			t.Fatalf("%s: token=%+v scopes=%v err=%v", args, token, fake.scopes, err)
+		}
+	}
+}
+
+func TestWriteExecCredential(t *testing.T) {
+	source := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "tok", Expiry: time.Now().Add(time.Hour)})
+	for info, version := range map[string]string{
+		"": "v1",
+		`{"apiVersion":"client.authentication.k8s.io/v1"}`:      "v1",
+		`{"apiVersion":"client.authentication.k8s.io/v1beta1"}`: "v1beta1",
+	} {
+		var out bytes.Buffer
+		if err := WriteExecCredential(&out, source, info); err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			APIVersion, Kind string
+			Status           struct {
+				Token               string
+				ExpirationTimestamp time.Time
+			}
+		}
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.APIVersion != "client.authentication.k8s.io/"+version || got.Kind != "ExecCredential" || got.Status.Token != "tok" || got.Status.ExpirationTimestamp.IsZero() {
+			t.Errorf("%s: %s", info, out.String())
+		}
+	}
+}
+
+func TestWrapTransportOnlyReplacesOwnCommand(t *testing.T) {
+	args := []string{"token", "gke"}
+	for name, tc := range map[string]struct {
+		exec      *clientcmdapi.ExecConfig
+		wrap, bad bool
+	}{
+		"none":        {},
+		"own":         {exec: &clientcmdapi.ExecConfig{Command: "icekube", Args: args}, wrap: true},
+		"own path":    {exec: &clientcmdapi.ExecConfig{Command: "/usr/local/bin/icekube", Args: args}, wrap: true},
+		"other":       {exec: &clientcmdapi.ExecConfig{Command: "aws", Args: args}},
+		"environment": {exec: &clientcmdapi.ExecConfig{Command: "icekube", Args: args, Env: []clientcmdapi.ExecEnvVar{{Name: "AWS_PROFILE", Value: "x"}}}},
+		"mistake":     {exec: &clientcmdapi.ExecConfig{Command: "icekube", Args: []string{"token", "eks"}}, bad: true},
+	} {
+		wrap, err := WrapTransport(tc.exec)
+		if (wrap != nil) != tc.wrap || (err != nil) != tc.bad {
+			t.Errorf("%s: wrap=%v err=%v", name, wrap != nil, err)
+		}
+	}
+}

@@ -1,0 +1,77 @@
+{{- if .Values.discovery.enabled }}
+{{- if not (or .Values.discovery.eks .Values.discovery.gke .Values.discovery.aks) }}
+{{- fail "discovery.enabled needs at least one entry in discovery.eks, discovery.gke or discovery.aks" }}
+{{- end }}
+# Separate from the config of the streaming pods, which restart when that changes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "icekube.fullname" . }}-discover
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- with .Values.config.clusterInclude }}
+    clusterInclude:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.config.clusterExclude }}
+    clusterExclude:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    discovery:
+      configMap: {{ include "icekube.kubeconfigConfigMap" . }}
+      namespace: {{ .Release.Namespace }}
+      key: {{ .Values.kubeconfig.key }}
+      {{- with .Values.discovery.eks }}
+      eks:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.discovery.gke }}
+      gke:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.discovery.aks }}
+      aks:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    resources:
+      {{- toYaml .Values.config.resources | nindent 6 }}
+{{- if not .Values.kubeconfig.existingConfigMap }}
+---
+# Has no data here, so that upgrades keep what the job wrote.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "icekube.kubeconfigConfigMap" . }}
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "icekube.fullname" . }}-discover
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "icekube.kubeconfigConfigMap" . | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "icekube.fullname" . }}-discover
+  labels:
+    {{- include "icekube.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "icekube.fullname" . }}-discover
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "icekube.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

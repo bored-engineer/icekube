@@ -173,6 +173,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		ReloadCh: r.reloadCh,
 		Logger:   r.logger,
 	}
+	if r.cfg.RemovalGrace != nil {
+		watcher.RemovalGrace = *r.cfg.RemovalGrace
+	}
 
 	err := watcher.RunWithConfigured(ctx, func(allClusters map[string]config.ClusterEntry, names map[string]bool) {
 		r.stateMu.Lock()

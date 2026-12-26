@@ -230,6 +230,8 @@ If listed resourceVersions are behind existing rows in an `append` table, the re
 icekube/
 ├── cmd/icekube/            # CLI entrypoint (stream server + `icekube compact` subcommand, /metrics, /healthz)
 ├── internal/
+│   ├── cloudauth/          # EKS, GKE and AKS tokens, in-process or as `icekube token`
+│   ├── discover/           # `icekube discover`: kubeconfig from EKS, GKE and AKS APIs
 │   ├── config/             # YAML config, kubeconfig loader & Secret-safe fsnotify/poll/SIGHUP watcher
 │   ├── shard/              # SHA-256 Rendezvous Hashing (StatefulSet ordinal & Lease peer discovery)
 │   ├── k8s/                # Cluster probe (/version + Aggregated Discovery), WatchList/List/Watch client
@@ -255,8 +257,12 @@ icekube/
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
   * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after retention has dropped the last tombstone.
+  * **Grace period**: A context only counts as removed after being absent for `removalGrace` (default `1h`), so that a generated kubeconfig that is briefly incomplete does not delete a cluster's objects. Until then it keeps its last known entry and streams undisturbed. The period is tracked in memory; after a restart, the sweep below takes over.
   * **Failed cleanup**: The owning shard retries every minute until each table is cleaned up or the cluster is configured again.
   * **Removed while no worker was running**: The sweep includes unresolved contexts in the configured name set. With `staleTTL` set, checkpoints of clusters absent from the kubeconfig are swept at startup and hourly, and tombstoned once older than `staleTTL` (so clusters owned by another deployment sharing the tables are left alone).
+
+* **Managed clusters**: `internal/cloudauth` gets tokens for EKS (a presigned STS request), GKE and AKS (OAuth) from the default credentials of the pod. `icekube token` exposes this as an exec plugin. When a kubeconfig refers to that command, the token source is used in-process, since starting one process per cluster after a restart could exceed the pod's memory limit. Credentials are shared between clusters, and tokens are cached until they expire or are rejected.
+* **Discovery**: `icekube discover` is a separate process (a CronJob in the chart), so that the streaming pods only depend on the kubeconfig. It takes lists of EKS, GKE and AKS sources, each with its own identity: a chain of AWS roles, an impersonated Google service account or an Azure tenant. The generated `icekube token` arguments repeat that identity. A run is all or nothing: a failed or incomplete response of any source, or an unexpectedly empty one, leaves the previous kubeconfig in place. The output is deterministic and only written if it changed.
 
 ### 7.2 Sharding & Optimistic Fencing
 * Spreads clusters across worker pods via **SHA-256 Rendezvous Hashing** (moving only `~1/N` clusters on scale):

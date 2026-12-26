@@ -47,6 +47,15 @@ app.kubernetes.io/component: server
 {{- end -}}
 {{- end -}}
 
+{{- /* ConfigMap with the kubeconfig, or empty to use kubeconfig.existingSecret. */ -}}
+{{- define "icekube.kubeconfigConfigMap" -}}
+{{- if .Values.kubeconfig.existingConfigMap -}}
+{{- .Values.kubeconfig.existingConfigMap -}}
+{{- else if .Values.discovery.enabled -}}
+{{- printf "%s-clusters" (include "icekube.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "icekube.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}

@@ -1,0 +1,143 @@
+package config
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/client-go/rest"
+)
+
+// A cluster missing from the kubeconfig for a moment must not count as removed, which
+// would delete all of its objects.
+func TestRemovalGrace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	writeFile(t, path, kubeconfigV2)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	updates := make(chan map[string]ClusterEntry, 16)
+	const grace = time.Second
+	w := &KubeconfigWatcher{Path: path, Debounce: time.Millisecond, PollInterval: 20 * time.Millisecond, RemovalGrace: grace}
+	go func() { _ = w.Run(ctx, func(m map[string]ClusterEntry) { updates <- m }) }()
+	next := func() map[string]ClusterEntry {
+		t.Helper()
+		select {
+		case m := <-updates:
+			return m
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for an update")
+			return nil
+		}
+	}
+	first := next()
+	without := strings.Replace(kubeconfigV1, "tok-1", "tok-2", 1) // c2 is gone, c1 unchanged
+
+	// Back within the grace period: nothing may restart, and the period starts over.
+	writeFile(t, path, without)
+	if m := next(); !sameClusters(m, first) {
+		t.Fatalf("missing cluster was not kept as it was: %v", m)
+	}
+	time.Sleep(grace / 2)
+	writeFile(t, path, kubeconfigV2)
+	if m := next(); !sameClusters(m, first) {
+		t.Fatalf("returned cluster differs: %v", m)
+	}
+
+	gone := time.Now()
+	writeFile(t, path, without)
+	for {
+		m := next()
+		if _, kept := m["c2"]; kept {
+			continue
+		}
+		if waited := time.Since(gone); waited < grace {
+			t.Fatalf("removed after %v", waited)
+		}
+		if len(m) != 1 || m["c1"].Fingerprint != first["c1"].Fingerprint {
+			t.Fatalf("other cluster affected: %v", m)
+		}
+		return
+	}
+}
+
+func TestRemovalGraceDefault(t *testing.T) {
+	const resources = "resources: [{version: v1, resource: pods}]\n"
+	for content, want := range map[string]time.Duration{"": time.Hour, "removalGrace: 0s\n": 0, "removalGrace: 5m\n": 5 * time.Minute} {
+		if cfg, err := Load(tempFile(t, content+resources)); err != nil || *cfg.RemovalGrace != want {
+			t.Errorf("%q: err=%v, want %v", content, err, want)
+		}
+	}
+	if _, err := Load(tempFile(t, "removalGrace: -1s\n"+resources)); err == nil {
+		t.Error("negative removalGrace accepted")
+	}
+}
+
+// "icekube token" must work without the binary being there to run.
+func TestOwnExecPluginRunsInProcess(t *testing.T) {
+	t.Setenv("PATH", "")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	var auth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { auth = r.Header.Get("Authorization") }))
+	defer srv.Close()
+	load := func(cluster string) (map[string]ClusterEntry, map[string]error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "kubeconfig")
+		content := strings.Replace(kubeconfigV1, "token: tok-1", `exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: icekube
+      args: [token, eks, --region, us-east-1`+cluster+`]
+      interactiveMode: Never`, 1)
+		writeFile(t, path, strings.Replace(content, "https://c1.example.com", srv.URL+"\n    insecure-skip-tls-verify: true", 1))
+		clusters, invalid, err := LoadClustersFromKubeconfig(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return clusters, invalid
+	}
+	a, _ := load(", --cluster, a")
+	client, err := rest.HTTPClientFor(a["c1"].RestConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !strings.HasPrefix(auth, "Bearer k8s-aws-v1.") {
+		t.Fatalf("Authorization = %q", auth)
+	}
+	if b, _ := load(", --cluster, b"); a["c1"].Fingerprint == b["c1"].Fingerprint {
+		t.Fatal("changed arguments do not restart the cluster")
+	}
+	if _, invalid := load(""); invalid["c1"] == nil {
+		t.Fatal("missing --cluster was not reported")
+	}
+}
+
+func TestDiscoveryValidation(t *testing.T) {
+	for discovery, want := range map[string]string{
+		"eks: [{regions: [a]}, {regions: [b]}]":                                "",
+		"eks: [{regions: [a], accountRole: r, accounts: [012345678901]}]":      "",
+		"eks: [{regions: [a]}, {}]":                                            "eks[1]: regions",
+		"eks: [{regions: [a], externalID: x}]":                                 "roleARN",
+		"eks: [{regions: [a], accounts: ['012345678901']}]":                    "accountRole",
+		"eks: [{regions: [a], accountRole: r, accounts: [1.23456789012e+11]}]": "12 digits",
+		"eks: [{regions: [a], accountRole: 'arn:aws:iam::1:role/r'}]":          "not an ARN",
+		"gke: [{}]":                                 "projects or scopes",
+		"gke: [{scopes: [projects/a]}]":             "invalid scope",
+		"gke: [{projects: [a], endpoint: private}]": "invalid endpoint",
+		"aks: [{}, {tenantID: b}]":                  "",
+		"eks: {regions: [a]}":                       "cannot unmarshal",
+	} {
+		_, err := Load(tempFile(t, "resources: [{version: v1, resource: pods}]\ndiscovery: {"+discovery+"}\n"))
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err=%v, want %q", discovery, err, want)
+		}
+	}
+}

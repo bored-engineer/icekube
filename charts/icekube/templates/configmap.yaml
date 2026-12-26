@@ -6,7 +6,7 @@ metadata:
     {{- include "icekube.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    kubeconfig: /etc/icekube/kubeconfig/{{ .Values.kubeconfig.secretKey }}
+    kubeconfig: /etc/icekube/kubeconfig/{{ .Values.kubeconfig.key }}
     {{- if .Values.config.clusterInclude }}
     clusterInclude:
       {{- toYaml .Values.config.clusterInclude | nindent 6 }}
@@ -30,6 +30,7 @@ data:
     {{- if .Values.config.staleTTL }}
     staleTTL: {{ .Values.config.staleTTL }}
     {{- end }}
+    removalGrace: {{ .Values.config.removalGrace }}
     metricsAddr: {{ .Values.config.metricsAddr | quote }}
     catalog:
       {{- toYaml .Values.config.catalog | nindent 6 }}

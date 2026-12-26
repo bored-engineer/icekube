@@ -27,6 +27,7 @@ const (
 	DefaultProbeTimeout         = 10 * time.Second
 	DefaultListPageTimeout      = 30 * time.Second
 	DefaultWatchTimeout         = 5 * time.Minute
+	DefaultRemovalGrace         = time.Hour
 	DefaultNamespace            = "k8s"
 )
 
@@ -39,6 +40,7 @@ type Config struct {
 	Shard          ShardConfig      `yaml:"shard"`
 	Catalog        CatalogConfig    `yaml:"catalog"`
 	Resources      []ResourceConfig `yaml:"resources"`
+	Discovery      DiscoveryConfig  `yaml:"discovery"`
 
 	// Global defaults applied when per-resource fields are omitted.
 	MaxConcurrentResyncs int           `yaml:"maxConcurrentResyncs"`
@@ -50,8 +52,12 @@ type Config struct {
 	WatchTimeout         time.Duration `yaml:"watchTimeout"`
 	// StaleTTL is the maximum duration since a cluster/resource's last successful
 	// sync before its live objects are synthetically deleted (0 disables).
-	StaleTTL    time.Duration `yaml:"staleTTL"`
-	MetricsAddr string        `yaml:"metricsAddr"`
+	StaleTTL time.Duration `yaml:"staleTTL"`
+	// RemovalGrace is how long a cluster must be missing from the kubeconfig before it
+	// counts as removed and its live objects are synthetically deleted. Until then it is
+	// streamed as before. Defaults to DefaultRemovalGrace; 0 removes it immediately.
+	RemovalGrace *time.Duration `yaml:"removalGrace"`
+	MetricsAddr  string         `yaml:"metricsAddr"`
 
 	includeRegexes []*regexp.Regexp
 	excludeRegexes []*regexp.Regexp
@@ -304,6 +310,16 @@ func (c *Config) ApplyDefaults() error {
 	}
 	if c.WatchTimeout <= 0 {
 		c.WatchTimeout = DefaultWatchTimeout
+	}
+	if err := c.Discovery.applyDefaults(); err != nil {
+		return err
+	}
+	if c.RemovalGrace == nil {
+		grace := DefaultRemovalGrace
+		c.RemovalGrace = &grace
+	}
+	if *c.RemovalGrace < 0 {
+		return fmt.Errorf("invalid removalGrace %v: must not be negative", *c.RemovalGrace)
 	}
 	if c.MetricsAddr == "" {
 		c.MetricsAddr = ":9090"

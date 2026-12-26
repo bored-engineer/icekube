@@ -17,6 +17,9 @@ spec:
           labels:
             {{- include "icekube.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: compactor
+            {{- with .Values.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
         spec:
           restartPolicy: OnFailure
           serviceAccountName: {{ include "icekube.serviceAccountName" . }}
@@ -67,10 +70,16 @@ spec:
                   mountPath: /etc/icekube/config.yaml
                   subPath: config.yaml
                   readOnly: true
+                {{- with .Values.extraVolumeMounts }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
           volumes:
             - name: config
               configMap:
                 name: {{ include "icekube.fullname" . }}
+            {{- with .Values.extraVolumes }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.nodeSelector }}
           nodeSelector:
             {{- toYaml . | nindent 12 }}

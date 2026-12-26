@@ -11,6 +11,7 @@
   - **`append` (default)**: Append-only CDC stream with an automatically created multi-dialect Iceberg View (`<table>_current`) for current-state queries.
   - **`upsert`**: Direct current-state tables using Iceberg V2 Merge-on-Read Equality Deletes and atomic partition overwrites on resync.
 - **Multi-cluster & dynamic reload**: Loads target clusters from a kubeconfig file with hot reloading via `fsnotify` (Kubernetes Secret-safe), periodic SHA-256 polling, and `SIGHUP`.
+- **Cluster discovery (`icekube discover`)**: Finds EKS, GKE and AKS clusters across any number of organizations, accounts and tenants, and authenticates to them without extra binaries.
 - **Horizontal sharding**: Distributes clusters across worker pods via SHA-256 Rendezvous Hashing in either `statefulset` (ordinal) or `lease` (Deployment HA) mode.
 - **Resilient recovery**: Handles `410 Gone` via UID/RV diff resyncs (marking inferred changes with `__synthetic = true`), tombstones removed or stale (`staleTTL`) clusters, and skips unsupported resources via Aggregated Discovery.
 - **Built-in metadata tables**: Tracks cluster version/discovery/kubeconfig metadata in `icekube_clusters` and classified operational errors in `icekube_errors`.
@@ -57,6 +58,8 @@ helm install icekube oci://ghcr.io/bored-engineer/charts/icekube \
   -f values.yaml
 ```
 
+The kubeconfig can also come from a ConfigMap (`kubeconfig.existingConfigMap`) or be generated from your cloud accounts (`discovery.enabled`), see [Cluster Discovery](#cluster-discovery).
+
 See [charts/icekube/values.yaml](charts/icekube/values.yaml) for all Helm options, including `shard.mode` (`statefulset` or `lease`), `envFrom` for S3/catalog credentials, and the optional `compactor` CronJob.
 
 ---
@@ -85,6 +88,7 @@ probeTimeout: 10s
 listPageTimeout: 30s
 watchTimeout: 5m
 staleTTL: 24h           # 0s (default) disables synthetic deletes for unreachable clusters
+removalGrace: 1h        # how long a cluster must be missing from the kubeconfig to count as removed
 metricsAddr: ":9090"
 
 catalog:
@@ -131,6 +135,80 @@ resources:
 A configured context with a missing credential file remains protected from orphan cleanup, even at startup. On watch reconnect, icekube checks the UID of the `kube-system` namespace. Grant `get` access to that namespace to detect replacement clusters with higher resource versions.
 
 The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
+
+## Cluster Discovery
+
+`icekube discover` finds EKS, GKE and AKS clusters and writes a kubeconfig for them to a ConfigMap. The chart runs it as a CronJob with `discovery.enabled`. Each provider has a list of sources, with one entry per organization, account or tenant, and each entry can use its own identity:
+
+```yaml
+discovery:
+  enabled: true
+  eks:
+    # All accounts of an organization: roleARN lists the accounts, accountRole is assumed in each.
+    - roleARN: arn:aws:iam::111111111111:role/icekube
+      accountRole: icekube
+      excludeAccounts: ["111111111111"]
+      regions: [us-east-1, eu-west-1]
+    # A single account of another organization.
+    - roleARN: arn:aws:iam::222222222222:role/icekube
+      externalID: example
+      regions: [us-west-2]
+  gke:
+    - scopes: [organizations/123456789]
+    - projects: [other-org-project]
+      impersonateServiceAccount: icekube@other-org-project.iam.gserviceaccount.com
+  aks:
+    - tenantID: 00000000-0000-0000-0000-000000000001
+    - tenantID: 00000000-0000-0000-0000-000000000002
+      subscriptions: [00000000-0000-0000-0000-000000000003]
+```
+
+| Provider | Context name (`__cluster`) | Permissions of the identity |
+|---|---|---|
+| `eks` | `aws/<account>/<region>/<name>` | `eks:ListClusters` and `eks:DescribeCluster`; with `accountRole`, `sts:AssumeRole` on those roles and, without `accounts`, `organizations:ListAccounts` |
+| `gke` | `gcp/<project>/<location>/<name>` | `container.clusters.list`; for `scopes`, `cloudasset.assets.searchAllResources` and the Cloud Asset API enabled |
+| `aks` | `azure/<subscription>/<resource group>/<name>` | Read access to the clusters and the "Azure Kubernetes Service Cluster User" role |
+
+- icekube logs in to each cluster with the identity that found it, which also needs permission to `list` and `watch` the configured resources there.
+- **If any request of any source fails, nothing is written** and the job fails, so that an outage or a lost permission does not look like removed clusters. A source without any clusters is an error too, unless it sets `allowEmpty: true`. Azure hides subscriptions that an identity may not read instead of failing, so list `subscriptions` to notice when access to one is lost.
+- A cluster that is missing from the kubeconfig for longer than `removalGrace` counts as removed, and all of its objects are marked as deleted. Until then it is streamed as before. If icekube restarts in the meantime, the cluster is no longer streamed, and is only cleaned up once `staleTTL` has passed (never if that is `0s`).
+- `clusterInclude` and `clusterExclude` also apply to discovery. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters.
+- AKS clusters without Microsoft Entra ID authentication are skipped with a warning.
+
+The streaming pods restart until the first run has found clusters. Start it right after installing with:
+
+```bash
+kubectl create job --from=cronjob/icekube-discover icekube-discover-now
+```
+
+To see what it finds, run `icekube discover -config config.yaml -output -`, with a config that has the `discovery` section above (without `enabled`) and `resources`.
+
+### Using your own job
+
+Any other job can write the kubeconfig instead, to the Secret or ConfigMap set in `kubeconfig`. Changes are picked up within about a minute, without a restart, and only affect the clusters whose entries changed. Such a job should write nothing if any request fails, use stable and unique context names, and not write short-lived tokens, since every change restarts the streams of that cluster. Restrict write access to it: a kubeconfig can make icekube run commands with its own cloud permissions.
+
+### Authentication
+
+The image does not contain the exec plugins of the cloud providers. Kubeconfigs can use `icekube token` instead, which authenticates as the identity of the pod (e.g. through IRSA or workload identity, set up with `serviceAccount.annotations` and `podLabels`):
+
+```yaml
+users:
+  - name: my-cluster
+    user:
+      exec:
+        apiVersion: client.authentication.k8s.io/v1
+        interactiveMode: Never
+        command: icekube
+        args: [token, eks, --cluster, my-cluster, --region, us-east-1] # optional: --role-arn (repeatable), --external-id
+        # args: [token, gke] # optional: --impersonate-service-account
+        # args: [token, aks] # optional: --tenant-id, --server-id
+```
+
+icekube recognizes this command and gets the token itself instead of starting a process, unless `env` is set. The same kubeconfig works with `kubectl` if `icekube` is installed. The identity needs permission to `list` and `watch` the configured resources in each cluster.
+
+To reach clusters of another cloud, add a projected service account token with `extraVolumes` and `extraVolumeMounts`, and point that cloud's SDK to it with `env`. Other exec plugins can be copied into a shared volume by `initContainers`.
+
+---
 
 ## Table ownership
 

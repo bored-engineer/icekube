@@ -23,7 +23,24 @@ watchTimeout: 5m
 # Optional: synthetically delete a cluster/resource's objects if no successful
 # sync has occurred within this window (e.g., 24h). 0s disables.
 # staleTTL: 24h
+# How long a cluster must be missing from the kubeconfig before it counts as removed and
+# its objects are synthetically deleted. 0s removes it immediately.
+# removalGrace: 1h
 metricsAddr: ":9090"
+
+# Only used by "icekube discover", which writes a kubeconfig with the clusters it finds.
+# Each list can have several entries, e.g. one per organization.
+# discovery:
+#   configMap: icekube-clusters # in the namespace of the pod, or see --output
+#   eks:
+#     - roleARN: arn:aws:iam::111111111111:role/icekube
+#       accountRole: icekube # assumed in every account of the organization
+#       excludeAccounts: ["111111111111"]
+#       regions: [us-east-1]
+#   gke:
+#     - scopes: [organizations/123456789]
+#   aks:
+#     - tenantID: 00000000-0000-0000-0000-000000000001
 
 catalog:
   name: icekube
