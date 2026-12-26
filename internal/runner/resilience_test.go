@@ -259,7 +259,7 @@ func TestUnservedResourceGoesStale(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	done := make(chan struct{})
-	go r.runCluster(ctx, entry, done)
+	go r.runCluster(ctx, entry, nil, done)
 	for probes.Load() < 5 && ctx.Err() == nil {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -379,7 +379,7 @@ func TestOldFailuresDoNotCountAfterReassignment(t *testing.T) {
 	r.failingSince[r.errorKey("c", rc)] = time.Now().Add(-time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	r.runCluster(ctx, config.ClusterEntry{Name: "c"}, make(chan struct{}))
+	r.runCluster(ctx, config.ClusterEntry{Name: "c"}, nil, make(chan struct{}))
 	if r.failingPersistently("c", rc) {
 		t.Fatal("failures from a previous assignment were counted")
 	}

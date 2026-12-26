@@ -36,6 +36,8 @@ import (
 type activeCluster struct {
 	ctx         context.Context
 	fingerprint string
+	metadata    string
+	updates     chan config.ClusterEntry // of the metadata
 	cancel      context.CancelFunc
 	done        chan struct{}
 }
@@ -354,19 +356,31 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 
 	// Start newly added or restarted clusters.
 	for name, entry := range desired {
-		if _, running := r.clusters[name]; running {
+		if act, running := r.clusters[name]; running {
+			if act.updates != nil && entry.Metadata != act.metadata {
+				act.metadata = entry.Metadata
+				// Only the latest entry matters. Nothing else sends, so this cannot block.
+				select {
+				case <-act.updates:
+				default:
+				}
+				act.updates <- entry
+			}
 			continue
 		}
 		cCtx, cancel := context.WithCancel(parentCtx)
 		done := make(chan struct{})
+		updates := make(chan config.ClusterEntry, 1)
 		r.clusters[name] = &activeCluster{
 			ctx:         cCtx,
 			fingerprint: entry.Fingerprint,
+			metadata:    entry.Metadata,
+			updates:     updates,
 			cancel:      cancel,
 			done:        done,
 		}
 		r.logger.Info("starting cluster workers", "cluster", name, "resources", len(r.cfg.Resources))
-		go r.runCluster(cCtx, entry, done)
+		go r.runCluster(cCtx, entry, updates, done)
 	}
 	metrics.ActiveClusters.Set(float64(len(r.clusters)))
 }
@@ -554,7 +568,9 @@ func jitteredBackoff(base time.Duration) time.Duration {
 	return base + time.Duration(delta)
 }
 
-func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done chan struct{}) {
+// runCluster streams a cluster until ctx is done. Entries received from updates only
+// differ in metadata, which is recorded without restarting any stream.
+func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, updates <-chan config.ClusterEntry, done chan struct{}) {
 	defer close(done)
 	log := r.logger.With("cluster", entry.Name)
 
@@ -590,6 +606,8 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 		select {
 		case <-ctx.Done():
 			return
+		case entry = <-updates:
+			continue
 		case <-time.After(jitteredBackoff(backoff)):
 		}
 		if backoff < 5*time.Minute {
@@ -606,30 +624,38 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 	r.startSupportedStreams(ctx, entry, probe, true, started, &wg, log)
 
 	// CRDs may be installed, or failed API groups recover, after the first probe.
-	for len(started) < len(r.cfg.Resources) {
+	updated := false // since the last recorded probe
+	for {
+		var retry <-chan time.Time
+		if updated || len(started) < len(r.cfg.Resources) {
+			retry = time.After(jitteredBackoff(r.reprobeInterval))
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(jitteredBackoff(r.reprobeInterval)):
+		case entry = <-updates:
+			updated = true
+		case <-retry:
 		}
 		probe, err := k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
 		if err != nil {
-			log.Warn("cluster re-probe for skipped resources failed", "err", err)
+			log.Warn("cluster re-probe failed; retrying", "err", err)
 			continue
 		}
-		r.startSupportedStreams(ctx, entry, probe, false, started, &wg, log)
+		r.startSupportedStreams(ctx, entry, probe, updated, started, &wg, log)
+		updated = false
 	}
 }
 
 // startSupportedStreams starts a stream for every configured resource that probe
 // reports as supported (with list+watch) and that is not in started yet (keyed by
-// index into cfg.Resources), recording the probe if it started any or is the first.
+// index into cfg.Resources), recording the probe if it started any or record is set.
 // Objects of resources the cluster no longer serves are subject to staleTTL.
 func (r *Runner) startSupportedStreams(
 	ctx context.Context,
 	entry config.ClusterEntry,
 	probe *k8s.ClusterProbe,
-	first bool,
+	record bool,
 	started map[int]bool,
 	wg *sync.WaitGroup,
 	log *slog.Logger,
@@ -668,7 +694,7 @@ func (r *Runner) startSupportedStreams(
 		activeResources = append(activeResources, resCfg)
 	}
 	r.enforceStaleTTL(ctx, entry.Name, unserved)
-	if len(activeResources) == 0 && !first {
+	if len(activeResources) == 0 && !record {
 		return
 	}
 

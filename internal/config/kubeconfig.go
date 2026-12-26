@@ -29,7 +29,10 @@ type ClusterEntry struct {
 	ClusterName string
 	RawCluster  *clientcmdapi.Cluster
 	RestConfig  *rest.Config
+	// Fingerprint covers what is needed to connect; a change restarts the cluster.
 	Fingerprint string
+	// Metadata covers the extensions of the cluster, which are only recorded.
+	Metadata string
 }
 
 // LoadClustersFromKubeconfig parses a kubeconfig file and returns a map of
@@ -62,6 +65,13 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 			invalid[ctxName] = fmt.Errorf("build rest.Config for context %q: %w", ctxName, err)
 			continue
 		}
+		// client-go hands out the same object, with the extension of the last cluster, to
+		// all contexts that share a user.
+		restCfg.ExecProvider = restCfg.ExecProvider.DeepCopy()
+		if err := cloudauth.Resolve(restCfg.ExecProvider); err != nil {
+			invalid[ctxName] = fmt.Errorf("exec plugin of context %q: %w", ctxName, err)
+			continue
+		}
 		var rawCluster *clientcmdapi.Cluster
 		var clusterName string
 		if ctxObj != nil {
@@ -90,9 +100,19 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 			RawCluster:  rawCluster,
 			RestConfig:  restCfg,
 			Fingerprint: fp,
+			Metadata:    hashExtensions(rawCluster),
 		}
 	}
 	return out, invalid, nil
+}
+
+func hashExtensions(c *clientcmdapi.Cluster) string {
+	if c == nil || len(c.Extensions) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(c.Extensions)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
@@ -116,6 +136,7 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 		DisableCompress bool
 		ProxyURL        string // rest.Config only exposes it as an opaque func
 		ExecProvider    *clientcmdapi.ExecConfig
+		ExecMetadata    any // not part of the JSON of ExecProvider
 		AuthProvider    *clientcmdapi.AuthProviderConfig
 	}{
 		Host:            rc.Host,
@@ -137,6 +158,9 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 		ProxyURL:        proxyURL,
 		ExecProvider:    rc.ExecProvider,
 		AuthProvider:    rc.AuthProvider,
+	}
+	if rc.ExecProvider != nil && rc.ExecProvider.ProvideClusterInfo {
+		payload.ExecMetadata = rc.ExecProvider.Config
 	}
 	b, _ := json.Marshal(payload)
 	for _, path := range []string{rc.CAFile, rc.CertFile, rc.KeyFile, rc.BearerTokenFile} {
@@ -363,7 +387,7 @@ func (w *KubeconfigWatcher) RunWithConfigured(ctx context.Context, onChange func
 }
 
 func sameClusters(a, b map[string]ClusterEntry) bool {
-	return maps.EqualFunc(a, b, func(x, y ClusterEntry) bool { return x.Fingerprint == y.Fingerprint })
+	return maps.EqualFunc(a, b, func(x, y ClusterEntry) bool { return x.Fingerprint == y.Fingerprint && x.Metadata == y.Metadata })
 }
 
 func fileContentHash(path string) (string, error) {

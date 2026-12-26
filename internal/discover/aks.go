@@ -57,8 +57,10 @@ func (f *finder) findAKS(ctx context.Context, s config.AKSSource) ([]cluster, er
 
 func (f *finder) subscriptionClusters(ctx context.Context, pipeline runtime.Pipeline, subscription, tenantID string) ([]cluster, error) {
 	type managedCluster struct {
-		ID         string
-		Properties struct {
+		ID, Name, Location string
+		Tags               map[string]string
+		SystemData         struct{ CreatedAt string }
+		Properties         struct {
 			ProvisioningState string
 			AADProfile        *struct{ ServerAppID string }
 		}
@@ -99,15 +101,16 @@ func (f *finder) subscriptionClusters(ctx context.Context, pipeline runtime.Pipe
 		if len(kubeconfig.Clusters) != 1 {
 			return nil, fmt.Errorf("kubeconfig of %s has %d clusters", name, len(kubeconfig.Clusters))
 		}
-		out := cluster{name: name, token: []string{"aks"}}
+		out := cluster{name: name, login: []string{"aks"}, meta: cloudauth.Metadata{Provider: "aks", ID: mc.ID, Account: parts[2],
+			ResourceGroup: parts[4], Location: mc.Location, Name: mc.Name, CreatedAt: mc.SystemData.CreatedAt, Tags: mc.Tags}}
 		for _, c := range kubeconfig.Clusters {
 			out.server, out.ca = c.Server, c.CertificateAuthorityData
 		}
 		if tenantID != "" {
-			out.token = append(out.token, "--tenant-id", tenantID)
+			out.login = append(out.login, "--tenant-id", tenantID)
 		}
 		if id := mc.Properties.AADProfile.ServerAppID; id != "" && id != cloudauth.AKSServerID {
-			out.token = append(out.token, "--server-id", id)
+			out.meta.ServerID = id
 		}
 		clusters = append(clusters, out)
 	}

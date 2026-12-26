@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +39,8 @@ const (
   icekube token eks --cluster NAME --region REGION [--role-arn ARN]... [--external-id ID]
   icekube token gke [--impersonate-service-account EMAIL]
   icekube token aks [--tenant-id ID] [--server-id ID]
-Several --role-arn are assumed one after the other; --external-id is for the first.`
+--cluster, --region and --server-id default to the metadata from "icekube discover", if
+the kubeconfig sets provideClusterInfo. Several --role-arn are assumed one after the other; --external-id is for the first.`
 
 	// AKSServerID is the application ID of the API servers of all AKS clusters.
 	AKSServerID = "6dae42f8-4368-4678-94ff-3960e28e3630"
@@ -59,9 +59,14 @@ func (f tokenFunc) Token() (*oauth2.Token, error) {
 	return f(ctx)
 }
 
-// New returns the source of tokens described by the arguments of "icekube token". It
+// New returns the source of tokens described by the arguments of "icekube token" and the
+// metadata of the cluster, if any. It
 // only validates them; credentials are first looked up when a token is requested.
-func New(args []string) (oauth2.TokenSource, error) {
+func New(args []string, metadata []byte) (oauth2.TokenSource, error) {
+	args, err := withMetadata(args, metadata)
+	if err != nil {
+		return nil, err
+	}
 	if len(args) == 0 {
 		return nil, errors.New("missing provider: want eks, gke or aks")
 	}
@@ -113,15 +118,15 @@ func New(args []string) (oauth2.TokenSource, error) {
 
 // WrapTransport returns a transport wrapper that authenticates like the exec plugin
 // does, or nil if it is not "icekube token". Running the command would start a process
-// per cluster, all at the same time after a restart.
+// per cluster, all at the same time after a restart. Call Resolve first.
 func WrapTransport(exec *clientcmdapi.ExecConfig) (transport.WrapperFunc, error) {
-	if exec == nil || filepath.Base(exec.Command) != "icekube" || len(exec.Args) == 0 || exec.Args[0] != "token" {
+	if !isOwn(exec) {
 		return nil, nil
 	}
 	if len(exec.Env) > 0 {
 		return nil, nil // Only a process of its own can have another environment.
 	}
-	source, err := New(exec.Args[1:])
+	source, err := New(exec.Args[1:], nil)
 	if err != nil {
 		return nil, err
 	}

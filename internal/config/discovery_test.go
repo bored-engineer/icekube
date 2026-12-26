@@ -141,3 +141,57 @@ func TestDiscoveryValidation(t *testing.T) {
 		}
 	}
 }
+
+// Contexts with a shared user must each log in to their own cluster, and only what
+// matters for that may restart a cluster.
+func TestClusterMetadata(t *testing.T) {
+	t.Setenv("PATH", "")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "example")
+	var auth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { auth = r.Header.Get("Authorization") }))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	load := func(region, tag string) map[string]ClusterEntry {
+		t.Helper()
+		content := "apiVersion: v1\nkind: Config\nusers: [{name: u, user: {exec: {apiVersion: client.authentication.k8s.io/v1, command: icekube, args: [token, eks], provideClusterInfo: true, interactiveMode: Never}}}]\n"
+		clusters, contexts := "clusters:\n", "contexts:\n"
+		for _, name := range []string{"a", "b"} {
+			clusters += "- {name: " + name + ", cluster: {server: '" + srv.URL + "', insecure-skip-tls-verify: true, extensions: [{name: client.authentication.k8s.io/exec, extension: {provider: eks, name: " + name + ", location: " + region + ", tags: {t: " + tag + "}}}]}}\n"
+			contexts += "- {name: " + name + ", context: {cluster: " + name + ", user: u}}\n"
+		}
+		writeFile(t, path, content+clusters+contexts)
+		entries, invalid, err := LoadClustersFromKubeconfig(path, nil)
+		if err != nil || len(invalid) != 0 || len(entries) != 2 {
+			t.Fatalf("entries=%v invalid=%v err=%v", entries, invalid, err)
+		}
+		return entries
+	}
+	first := load("us-east-1", "x")
+	if first["a"].Fingerprint == first["b"].Fingerprint {
+		t.Error("both contexts have the login of the same cluster")
+	}
+	tokens := map[string]bool{}
+	for _, entry := range first {
+		client, err := rest.HTTPClientFor(entry.RestConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		tokens[auth] = true
+	}
+	if len(tokens) != 2 {
+		t.Errorf("%d different tokens for 2 clusters", len(tokens))
+	}
+	tagged, moved := load("us-east-1", "y")["a"], load("us-east-2", "x")["a"]
+	if tagged.Fingerprint != first["a"].Fingerprint || tagged.Metadata == first["a"].Metadata {
+		t.Error("a new tag must change the metadata but not the fingerprint")
+	}
+	if moved.Fingerprint == first["a"].Fingerprint {
+		t.Error("another region does not restart the cluster")
+	}
+}

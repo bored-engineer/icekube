@@ -68,9 +68,11 @@ func (f *finder) projectsWithClusters(ctx context.Context, tokens oauth2.TokenSo
 func (f *finder) projectClusters(ctx context.Context, tokens oauth2.TokenSource, project string, s config.GKESource) ([]cluster, error) {
 	var resp struct {
 		Clusters []struct {
-			Name, Location, SelfLink, Endpoint string
-			MasterAuth                         struct{ ClusterCaCertificate string }
-			ControlPlaneEndpointsConfig        struct {
+			Name, Location, SelfLink, Endpoint, CreateTime string
+
+			ResourceLabels              map[string]string
+			MasterAuth                  struct{ ClusterCaCertificate string }
+			ControlPlaneEndpointsConfig struct {
 				DNSEndpointConfig struct{ Endpoint string }
 			}
 		}
@@ -94,7 +96,10 @@ func (f *finder) projectClusters(ctx context.Context, tokens oauth2.TokenSource,
 		out := cluster{
 			name:   fmt.Sprintf("gcp/%s/%s/%s", project, c.Location, c.Name),
 			server: "https://" + c.Endpoint,
-			token:  []string{"gke"},
+			login:  []string{"gke"},
+			meta: cloudauth.Metadata{Provider: "gke", Account: project, Location: c.Location, Name: c.Name,
+				ID:        fmt.Sprintf("projects/%s/locations/%s/clusters/%s", project, c.Location, c.Name),
+				CreatedAt: c.CreateTime, Tags: c.ResourceLabels},
 		}
 		if s.Endpoint == "dns" {
 			host := c.ControlPlaneEndpointsConfig.DNSEndpointConfig.Endpoint
@@ -109,7 +114,7 @@ func (f *finder) projectClusters(ctx context.Context, tokens oauth2.TokenSource,
 			}
 		}
 		if s.ImpersonateServiceAccount != "" {
-			out.token = append(out.token, "--impersonate-service-account", s.ImpersonateServiceAccount)
+			out.login = append(out.login, "--impersonate-service-account", s.ImpersonateServiceAccount)
 		}
 		clusters = append(clusters, out)
 	}

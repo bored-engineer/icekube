@@ -24,6 +24,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/bored-engineer/icekube/internal/cloudauth"
 	"github.com/bored-engineer/icekube/internal/config"
 )
 
@@ -39,7 +40,8 @@ type cluster struct {
 	name   string // of the context, which becomes __cluster
 	server string
 	ca     []byte   // empty for publicly trusted certificates
-	token  []string // arguments of "icekube token"
+	login  []string // arguments of "icekube token" with the identity to use
+	meta   cloudauth.Metadata
 }
 
 // finder holds the endpoints that tests replace.
@@ -125,13 +127,20 @@ func (f *finder) kubeconfig(ctx context.Context, cfg *config.Config) ([]byte, er
 				continue
 			}
 			added++
-			out.Clusters[c.name] = &clientcmdapi.Cluster{Server: c.server, CertificateAuthorityData: c.ca}
-			out.Contexts[c.name] = &clientcmdapi.Context{Cluster: c.name, AuthInfo: c.name}
-			out.AuthInfos[c.name] = &clientcmdapi.AuthInfo{Exec: &clientcmdapi.ExecConfig{
-				APIVersion:      "client.authentication.k8s.io/v1",
-				InteractiveMode: clientcmdapi.NeverExecInteractiveMode,
-				Command:         "icekube",
-				Args:            append([]string{"token"}, c.token...),
+			extensions, err := c.meta.Extension()
+			if err != nil {
+				return nil, fmt.Errorf("metadata of %s: %w", c.name, err)
+			}
+			// Clusters with the same identity share a user; the rest is in the metadata.
+			user := strings.Join(c.login, " ")
+			out.Clusters[c.name] = &clientcmdapi.Cluster{Server: c.server, CertificateAuthorityData: c.ca, Extensions: extensions}
+			out.Contexts[c.name] = &clientcmdapi.Context{Cluster: c.name, AuthInfo: user}
+			out.AuthInfos[user] = &clientcmdapi.AuthInfo{Exec: &clientcmdapi.ExecConfig{
+				APIVersion:         "client.authentication.k8s.io/v1",
+				InteractiveMode:    clientcmdapi.NeverExecInteractiveMode,
+				Command:            "icekube",
+				Args:               append([]string{"token"}, c.login...),
+				ProvideClusterInfo: true,
 			}}
 		}
 		f.logger.Info("searched source", "source", s.name, "found", len(found[i]), "added", added)

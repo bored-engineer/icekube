@@ -84,12 +84,18 @@ func runDiscover(args []string) {
 
 // runToken acts as a kubeconfig exec plugin, whose stdout must only have the token.
 func runToken(args []string) {
-	source, err := cloudauth.New(args)
+	execInfo := os.Getenv("KUBERNETES_EXEC_INFO")
+	metadata, err := cloudauth.MetadataFromExecInfo(execInfo)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	source, err := cloudauth.New(args, metadata)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n%s\n", err, cloudauth.Usage)
 		os.Exit(2)
 	}
-	if err := cloudauth.WriteExecCredential(os.Stdout, source, os.Getenv("KUBERNETES_EXEC_INFO")); err != nil {
+	if err := cloudauth.WriteExecCredential(os.Stdout, source, execInfo); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

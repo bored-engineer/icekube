@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -58,12 +59,36 @@ func run(t *testing.T, discovery string, handler http.HandlerFunc) (*clientcmdap
 		t.Fatal(err)
 	}
 	// Every login must be one that icekube accepts.
-	for name, user := range out.AuthInfos {
-		if wrap, err := cloudauth.WrapTransport(user.Exec); err != nil || wrap == nil {
+	for name := range out.Contexts {
+		if wrap, err := cloudauth.WrapTransport(login(t, out, name)); err != nil || wrap == nil {
 			t.Errorf("%s: login not usable: %v", name, err)
 		}
 	}
 	return out, nil
+}
+
+// login returns the login of a context, combined with the metadata of its cluster.
+func login(t *testing.T, cfg *clientcmdapi.Config, name string) *clientcmdapi.ExecConfig {
+	t.Helper()
+	ctx := cfg.Contexts[name]
+	exec := cfg.AuthInfos[ctx.AuthInfo].Exec.DeepCopy()
+	exec.Config = cfg.Clusters[ctx.Cluster].Extensions[cloudauth.MetadataExtension]
+	if err := cloudauth.Resolve(exec); err != nil {
+		t.Fatal(err)
+	}
+	return exec
+}
+
+func checkMetadata(t *testing.T, cfg *clientcmdapi.Config, name, want string) {
+	t.Helper()
+	got, err := json.Marshal(cfg.Clusters[name].Extensions[cloudauth.MetadataExtension])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a, b any
+	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !reflect.DeepEqual(a, b) {
+		t.Errorf("%s: metadata %s, want %s", name, got, want)
+	}
 }
 
 func check(t *testing.T, got *clientcmdapi.Config, err error, want map[string]string) {
@@ -71,14 +96,14 @@ func check(t *testing.T, got *clientcmdapi.Config, err error, want map[string]st
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, login := range want {
+	for name, wantLogin := range want {
 		ctx := got.Contexts[name]
 		if ctx == nil {
 			t.Errorf("missing %s", name)
 			continue
 		}
-		if args := strings.Join(got.AuthInfos[ctx.AuthInfo].Exec.Args, " "); args != "token "+login {
-			t.Errorf("%s: login %q, want %q", name, args, login)
+		if args := strings.Join(login(t, got, name).Args, " "); args != "token "+wantLogin {
+			t.Errorf("%s: login %q, want %q", name, args, wantLogin)
 		}
 	}
 	if len(got.Contexts) != len(want) {
@@ -143,7 +168,8 @@ func fakeAWS(t *testing.T, fail string) {
 				caller = "444444444444"
 			}
 			reply(map[string]any{"cluster": map[string]any{"name": "main", "endpoint": "https://" + caller + ".example.com",
-				"arn": "arn:aws:eks:" + region + ":" + caller + ":cluster/main", "certificateAuthority": map[string]string{"data": ca}}})
+				"arn": "arn:aws:eks:" + region + ":" + caller + ":cluster/main", "certificateAuthority": map[string]string{"data": ca},
+				"createdAt": 1700000000, "tags": map[string]string{"env": "prod", "a": "y", "b": "1e3", "c": "null", "d": "a: b\n#"}}})
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -177,6 +203,12 @@ func TestEKSOrganizations(t *testing.T) {
 	c := got.Clusters["aws/222222222222/ok-1/main"]
 	if c.Server != "https://222222222222.example.com" || string(c.CertificateAuthorityData) != "ca" {
 		t.Errorf("wrong cluster: %+v", c)
+	}
+	checkMetadata(t, got, "aws/222222222222/ok-1/main", `{"provider":"eks","id":"arn:aws:eks:ok-1:222222222222:cluster/main",
+		"account":"222222222222","location":"ok-1","name":"main","createdAt":"2023-11-14T22:13:20Z","tags":{"env":"prod","a":"y","b":"1e3","c":"null","d":"a: b\u000a#"}}`)
+	// Two accounts of the first organization, one of the second, and the pod's own.
+	if len(got.AuthInfos) != 4 {
+		t.Errorf("%d users, want one per identity", len(got.AuthInfos))
 	}
 }
 
@@ -240,7 +272,7 @@ func TestGKE(t *testing.T) {
 			if project == "123" {
 				project = "one" // selected by its number
 			}
-			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating"},{"name":"main","location":"us","endpoint":"10.0.0.1",
+			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating"},{"name":"main","location":"us","endpoint":"10.0.0.1","createTime":"2024-01-02T03:04:05+00:00","resourceLabels":{"env":"prod"},
 				"selfLink":"https://container.googleapis.com/v1/projects/%s/locations/us/clusters/main","masterAuth":{"clusterCaCertificate":%q},
 				"controlPlaneEndpointsConfig":{"dnsEndpointConfig":{"endpoint":"gke-x.us.gke.goog"}}}]}`, missing, project, ca)
 		}
@@ -258,6 +290,8 @@ discovery:
 	if c := got.Clusters["gcp/one/us/main"]; c.Server != "https://10.0.0.1" || string(c.CertificateAuthorityData) != "ca" {
 		t.Errorf("wrong cluster: %+v", c)
 	}
+	checkMetadata(t, got, "gcp/one/us/main", `{"provider":"gke","id":"projects/one/locations/us/clusters/main","account":"one",
+		"location":"us","name":"main","createdAt":"2024-01-02T03:04:05+00:00","tags":{"env":"prod"}}`)
 	// The DNS endpoint has a public certificate.
 	if c := got.Clusters["gcp/four/us/main"]; c.Server != "https://gke-x.us.gke.goog" || len(c.CertificateAuthorityData) != 0 {
 		t.Errorf("wrong DNS cluster: %+v", c)
@@ -303,7 +337,8 @@ func TestAKSTenants(t *testing.T) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			fmt.Fprintf(w, `{"value":[{"id":%q,"properties":{"provisioningState":"Succeeded","aadProfile":{"serverAppID":"custom"}}},
+			fmt.Fprintf(w, `{"value":[{"id":%q,"name":"Main","location":"westeurope","tags":{"env":"prod"},"systemData":{"createdAt":"2024-01-02T03:04:05Z"},
+				"properties":{"provisioningState":"Succeeded","aadProfile":{"serverAppID":"custom"}}},
 				{"id":%q,"properties":{"provisioningState":"Succeeded"}},{"id":%q,"properties":{"provisioningState":"Creating","aadProfile":{}}}]}`,
 				id(sub, "Main"), id(sub, "local"), id(sub, "new"))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Main/listClusterUserCredential"):
@@ -317,13 +352,15 @@ func TestAKSTenants(t *testing.T) {
 	const tenants = "discovery: {aks: [{tenantID: a}, {tenantID: b, subscriptions: [S3]}]}"
 	got, err := run(t, tenants, handler)
 	check(t, got, err, map[string]string{
-		"azure/s1/rg/main": "aks --tenant-id a --server-id custom",
-		"azure/s2/rg/main": "aks --tenant-id a --server-id custom",
-		"azure/s3/rg/main": "aks --tenant-id b --server-id custom",
+		"azure/s1/rg/main": "aks --server-id custom --tenant-id a",
+		"azure/s2/rg/main": "aks --server-id custom --tenant-id a",
+		"azure/s3/rg/main": "aks --server-id custom --tenant-id b",
 	})
 	if c := got.Clusters["azure/s3/rg/main"]; c.Server != "https://S3.example.com" || string(c.CertificateAuthorityData) != "ca" {
 		t.Errorf("wrong cluster: %+v", c)
 	}
+	checkMetadata(t, got, "azure/s3/rg/main", `{"provider":"aks","id":"/subscriptions/S3/resourcegroups/RG/providers/Microsoft.ContainerService/managedClusters/Main",
+		"account":"s3","resourceGroup":"rg","location":"westeurope","name":"Main","createdAt":"2024-01-02T03:04:05Z","serverID":"custom","tags":{"env":"prod"}}`)
 	denied = true
 	if _, err := run(t, tenants, handler); err == nil || !strings.Contains(err.Error(), "aks[0]") {
 		t.Errorf("denied subscription: err=%v", err)

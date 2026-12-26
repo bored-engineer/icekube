@@ -37,7 +37,7 @@ func TestNewRejectsMistakes(t *testing.T) {
 		"aks":           "",
 		"aks --help me": "help",
 	} {
-		_, err := New(strings.Fields(args))
+		_, err := New(strings.Fields(args), nil)
 		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: err=%v, want %q", args, err, want)
 		}
@@ -58,7 +58,7 @@ func fakeAWS(t *testing.T) {
 // cluster and is short-lived.
 func TestEKSToken(t *testing.T) {
 	fakeAWS(t)
-	source, err := New([]string{"eks", "--cluster", "prod", "--region", "eu-west-1"})
+	source, err := New([]string{"eks", "--cluster", "prod", "--region", "eu-west-1"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestGKEToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
-	source, err := New([]string{"gke"})
+	source, err := New([]string{"gke"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestAKSToken(t *testing.T) {
 	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"": fake, "tenant": fake}}
 	defer func() { azureCreds = cache[azcore.TokenCredential]{} }()
 	for args, want := range map[string]string{"aks": AKSServerID + "/.default", "aks --tenant-id tenant": AKSServerID + "/.default", "aks --server-id custom": "custom/.default"} {
-		source, err := New(strings.Fields(args))
+		source, err := New(strings.Fields(args), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -180,6 +180,37 @@ func TestWrapTransportOnlyReplacesOwnCommand(t *testing.T) {
 		wrap, err := WrapTransport(tc.exec)
 		if (wrap != nil) != tc.wrap || (err != nil) != tc.bad {
 			t.Errorf("%s: wrap=%v err=%v", name, wrap != nil, err)
+		}
+	}
+}
+
+func TestMetadata(t *testing.T) {
+	const eks = `{"provider":"eks","name":"prod","location":"eu-west-1","tags":{"a":"b"}}`
+	for _, tc := range []struct{ args, metadata, want string }{
+		{"eks", eks, "eks --cluster prod --region eu-west-1"},
+		{"eks --region x --role-arn r", eks, "eks --cluster prod --region eu-west-1 --region x --role-arn r"},
+		{"gke", eks, "gke"}, // of another provider
+		{"aks --tenant-id t", `{"provider":"aks","serverID":"s"}`, "aks --server-id s --tenant-id t"},
+		{"aks", `{"provider":"aks","name":"n","location":"l"}`, "aks"},
+		{"eks --cluster a", `{"audience":"of another plugin"}`, "eks --cluster a"},
+		{"eks", "null", "eks"},
+		{"eks", "", "eks"},
+	} {
+		got, err := withMetadata(strings.Fields(tc.args), []byte(tc.metadata))
+		if err != nil || strings.Join(got, " ") != tc.want {
+			t.Errorf("%s with %s: %q, %v", tc.args, tc.metadata, got, err)
+		}
+	}
+	raw, err := MetadataFromExecInfo(`{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","spec":{"interactive":false,"cluster":{"server":"x","config":` + eks + `}}}`)
+	if err != nil || string(raw) != eks {
+		t.Fatalf("metadata %s, %v", raw, err)
+	}
+	if _, err := New([]string{"eks"}, raw); err != nil {
+		t.Errorf("metadata was not enough: %v", err)
+	}
+	for _, info := range []string{"", `{"spec":{"interactive":false}}`} {
+		if raw, err := MetadataFromExecInfo(info); err != nil || len(raw) != 0 {
+			t.Errorf("%q: %s, %v", info, raw, err)
 		}
 	}
 }

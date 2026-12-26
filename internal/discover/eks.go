@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
@@ -112,16 +113,21 @@ func regionClusters(ctx context.Context, region, externalID string, roles []stri
 			out := cluster{
 				name:   fmt.Sprintf("aws/%s/%s/%s", id.AccountID, region, name),
 				server: *c.Endpoint,
-				token:  []string{"eks", "--cluster", name, "--region", region},
+				login:  []string{"eks"},
+				meta: cloudauth.Metadata{Provider: "eks", ID: id.String(), Account: id.AccountID,
+					Location: region, Name: name, Tags: c.Tags},
+			}
+			if c.CreatedAt != nil {
+				out.meta.CreatedAt = c.CreatedAt.UTC().Format(time.RFC3339)
 			}
 			if out.ca, err = decodeCA(out.name, *c.CertificateAuthority.Data); err != nil {
 				return nil, err
 			}
 			for _, role := range roles {
-				out.token = append(out.token, "--role-arn", role)
+				out.login = append(out.login, "--role-arn", role)
 			}
 			if externalID != "" {
-				out.token = append(out.token, "--external-id", externalID)
+				out.login = append(out.login, "--external-id", externalID)
 			}
 			clusters = append(clusters, out)
 		}

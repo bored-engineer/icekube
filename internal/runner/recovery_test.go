@@ -386,7 +386,7 @@ func TestSkippedResourceStartsOnceServed(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.runCluster(ctx, config.ClusterEntry{Name: "c", RestConfig: &rest.Config{Host: srv.URL}}, make(chan struct{}))
+		r.runCluster(ctx, config.ClusterEntry{Name: "c", RestConfig: &rest.Config{Host: srv.URL}}, nil, make(chan struct{}))
 	}()
 	select {
 	case <-started:

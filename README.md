@@ -172,8 +172,32 @@ discovery:
 - icekube logs in to each cluster with the identity that found it, which also needs permission to `list` and `watch` the configured resources there.
 - **If any request of any source fails, nothing is written** and the job fails, so that an outage or a lost permission does not look like removed clusters. A source without any clusters is an error too, unless it sets `allowEmpty: true`. Azure hides subscriptions that an identity may not read instead of failing, so list `subscriptions` to notice when access to one is lost.
 - A cluster that is missing from the kubeconfig for longer than `removalGrace` counts as removed, and all of its objects are marked as deleted. Until then it is streamed as before. If icekube restarts in the meantime, the cluster is no longer streamed, and is only cleaned up once `staleTTL` has passed (never if that is `0s`).
-- `clusterInclude` and `clusterExclude` also apply to discovery. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters.
+- `clusterInclude` and `clusterExclude` also apply to discovery. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters, or fewer if they have many tags.
 - AKS clusters without Microsoft Entra ID authentication are skipped with a warning.
+
+Each cluster in the kubeconfig carries metadata from the cloud API as the extension `client.authentication.k8s.io/exec`:
+
+```json
+{
+  "provider": "eks",
+  "id": "arn:aws:eks:us-east-1:222222222222:cluster/prod",
+  "account": "222222222222",
+  "location": "us-east-1",
+  "name": "prod",
+  "createdAt": "2024-01-02T03:04:05Z",
+  "tags": {"team": "platform"}
+}
+```
+
+`id` is the ARN, the path of the GKE cluster or the Azure resource ID; `account` the account, project or subscription; and `tags` the tags or GKE resource labels. AKS clusters also have a `resourceGroup`. All of it is recorded in `icekube_clusters`, so do not keep secrets in tags. When it changes, icekube adds a row without interrupting the streams:
+
+```sql
+-- Trino: clusters by team
+SELECT __cluster, json_extract_scalar(
+         namedCluster.cluster.extensions['client.authentication.k8s.io/exec'], '$.tags.team') AS team
+FROM (SELECT *, row_number() OVER (PARTITION BY __cluster ORDER BY __ts DESC) AS rn FROM k8s.icekube_clusters)
+WHERE rn = 1;
+```
 
 The streaming pods restart until the first run has found clusters. Start it right after installing with:
 
@@ -203,6 +227,8 @@ users:
         # args: [token, gke] # optional: --impersonate-service-account
         # args: [token, aks] # optional: --tenant-id, --server-id
 ```
+
+With `provideClusterInfo: true`, `--cluster`, `--region` and `--server-id` default to the metadata in the extension described above, so clusters with the same identity can share a user.
 
 icekube recognizes this command and gets the token itself instead of starting a process, unless `env` is set. The same kubeconfig works with `kubectl` if `icekube` is installed. The identity needs permission to `list` and `watch` the configured resources in each cluster.
 
