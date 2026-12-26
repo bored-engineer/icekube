@@ -226,13 +226,13 @@ func runCompact(args []string, logger *slog.Logger) {
 			continue
 		}
 		stats, err := compactor.CompactTable(ctx, store.Catalog(), tgt.ident, tblOpts)
+		if tgt.append && ctx.Err() == nil {
+			refreshView(ctx, store, tgt.ident, logger)
+		}
 		if err != nil {
 			logger.Error("compaction failed", "table", tgt.ident, "err", err)
 			failed = true
 			continue
-		}
-		if tgt.append {
-			refreshView(ctx, store, tgt.ident, logger)
 		}
 		logger.Info("table compaction finished",
 			"table", stats.Table,

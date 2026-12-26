@@ -465,6 +465,9 @@ func (c *Config) MatchCluster(contextName, clusterName string, cluster *clientcm
 	if c.ClusterFilter == nil {
 		return true, nil
 	}
+	if cluster == nil {
+		cluster = &clientcmdapi.Cluster{}
+	}
 	meta, err := cloudauth.MetadataOf(cluster)
 	if err != nil {
 		return false, err

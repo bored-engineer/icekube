@@ -49,6 +49,11 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 		}
 		chains = nil
 		partition := cloudauth.AWSPartition(cloudauth.AWSLoginRegion(region))
+		if s.RoleARN != "" {
+			if parsed, err := arn.Parse(s.RoleARN); err == nil && parsed.Partition != "" {
+				partition = parsed.Partition
+			}
+		}
 		for _, id := range accounts {
 			chains = append(chains, append(slices.Clone(base), roleIn(partition, id, s.AccountRole)))
 		}

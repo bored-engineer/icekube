@@ -40,6 +40,9 @@ func (m Metadata) Extension() (map[string]runtime.Object, error) {
 
 // MetadataOf returns the metadata of a kubeconfig cluster, which is empty if it has none.
 func MetadataOf(c *clientcmdapi.Cluster) (Metadata, error) {
+	if c == nil {
+		return Metadata{}, nil
+	}
 	raw, err := json.Marshal(c.Extensions[MetadataExtension])
 	if err != nil {
 		return Metadata{}, err

@@ -192,6 +192,9 @@ func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi
 		}}
 	}
 	for name, old := range previous.Contexts {
+		if old == nil {
+			continue
+		}
 		c, user := previous.Clusters[old.Cluster], previous.AuthInfos[old.AuthInfo]
 		if seen[name] || c == nil || user == nil {
 			continue
