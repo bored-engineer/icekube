@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -206,6 +207,56 @@ func TestCertificateIsReplaced(t *testing.T) {
 	accepted.Store("three")
 	expect(http.StatusUnauthorized, 3)
 	expect(http.StatusOK, 3)
+}
+
+// Watches of other resources can go on while the connections are replaced.
+func TestReplacingCertificateKeepsRequests(t *testing.T) {
+	proceed := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/watch" {
+			w.(http.Flusher).Flush()
+			<-proceed
+			fmt.Fprint(w, "event")
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, "reason")
+	}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+	rc := restConfig(srv)
+	if err := useCertificates(rc, func(context.Context) (*keyPair, error) { return newKeyPair(t, "x", 24*time.Hour), nil }); err != nil {
+		t.Fatal(err)
+	}
+	transport := rc.Transport.(*certificateTransport)
+	transport.certs.interval = 0
+	client, err := rest.HTTPClientFor(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watch, err := client.Get(srv.URL + "/watch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Body.Close()
+	before := transport.current.Load()
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if transport.current.Load() == before {
+		t.Error("connections were not replaced")
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "reason" {
+		t.Errorf("rejected request: %q, %v", body, err)
+	}
+	close(proceed)
+	if body, err := io.ReadAll(watch.Body); err != nil || string(body) != "event" {
+		t.Errorf("watch: %q, %v", body, err)
+	}
 }
 
 func TestCertificateExpiry(t *testing.T) {

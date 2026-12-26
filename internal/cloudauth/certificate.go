@@ -8,11 +8,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/util/connrotation"
 )
 
 const (
@@ -85,21 +85,25 @@ func (c *certificates) refresh() {
 	}
 }
 
-// certificateTransport authenticates with a client certificate.
+// certificateTransport authenticates with a client certificate. Connections keep the one
+// that they were opened with, so a new certificate needs a new transport. Requests that
+// still use the old one can finish.
 type certificateTransport struct {
-	*http.Transport
-	certs *certificates
-	conns *connrotation.Dialer
+	certs   *certificates
+	create  func() *http.Transport
+	current atomic.Pointer[http.Transport]
 }
 
 // WrappedRoundTripper lets client-go find the transport.
-func (t *certificateTransport) WrappedRoundTripper() http.RoundTripper { return t.Transport }
+func (t *certificateTransport) WrappedRoundTripper() http.RoundTripper { return t.current.Load() }
+
+func (t *certificateTransport) CloseIdleConnections() { t.current.Load().CloseIdleConnections() }
 
 func (t *certificateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	sent := time.Now()
-	resp, err := t.Transport.RoundTrip(req)
+	resp, err := t.current.Load().RoundTrip(req)
 	if err == nil && resp.StatusCode == http.StatusUnauthorized && t.certs.rejected(sent) {
-		t.conns.CloseAll()
+		t.current.Swap(t.create()).CloseIdleConnections()
 	}
 	return resp, err
 }
@@ -129,15 +133,20 @@ func useCertificates(rc *rest.Config, fetch func(context.Context) (*keyPair, err
 	if proxy == nil {
 		proxy = http.ProxyFromEnvironment
 	}
-	conns := connrotation.NewDialer((&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
-	rc.Transport = &certificateTransport{certs: certs, conns: conns, Transport: utilnet.SetTransportDefaults(&http.Transport{
-		Proxy:               proxy,
-		DialContext:         conns.DialContext,
-		TLSClientConfig:     tlsConfig,
-		TLSHandshakeTimeout: requestTimeout + 10*time.Second, // includes getting the certificate
-		MaxIdleConnsPerHost: 25,
-		DisableCompression:  rc.DisableCompression,
-	})}
+	disableCompression := rc.DisableCompression
+	t := &certificateTransport{certs: certs, create: func() *http.Transport {
+		return utilnet.SetTransportDefaults(&http.Transport{
+			Proxy:               proxy,
+			DialContext:         (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			TLSClientConfig:     tlsConfig.Clone(),
+			TLSHandshakeTimeout: requestTimeout + 10*time.Second, // includes getting the certificate
+			MaxIdleConnsPerHost: 25,
+			IdleConnTimeout:     90 * time.Second, // also ends connections of replaced transports
+			DisableCompression:  disableCompression,
+		})
+	}}
+	t.current.Store(t.create())
+	rc.Transport = t
 	rc.TLSClientConfig, rc.Proxy = rest.TLSClientConfig{}, nil
 	return nil
 }
