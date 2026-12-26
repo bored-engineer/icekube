@@ -77,6 +77,7 @@ func TestTuningDefaults(t *testing.T) {
 		"orphanSweepInterval":             {cfg.OrphanSweepInterval, time.Hour},
 		"leaseDuration":                   {cfg.Shard.LeaseDuration, 30 * time.Second},
 		"maxCommitAttempts":               {cfg.Catalog.MaxCommitAttempts, 5},
+		"commitTimeout":                   {cfg.Catalog.CommitTimeout, 5 * time.Minute},
 		"discovery.searchTimeout":         {cfg.Discovery.SearchTimeout, 2 * time.Minute},
 		"discovery.maxConcurrentAccounts": {cfg.Discovery.MaxConcurrentAccounts, 32},
 		"discovery.maxConcurrentRequests": {cfg.Discovery.MaxConcurrentRequests, 8},

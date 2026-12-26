@@ -1444,7 +1444,7 @@ func (r *Runner) resyncDiff(
 		unchanged int
 		deleted   int
 	)
-	stage, err := r.store.NewResyncStage(ctx, ident)
+	stage, err := r.store.NewStage(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,7 +1596,7 @@ func (r *Runner) resyncUpsertOverwrite(
 		// on top of the overwrite as a regular upsert.
 		late = batch.NewBuffer(true, rc.MaxBatchBytes)
 	)
-	stage, err := r.store.NewResyncStage(ctx, ident)
+	stage, err := r.store.NewStage(ctx, ident)
 	if err != nil {
 		return nil, err
 	}

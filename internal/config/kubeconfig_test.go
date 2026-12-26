@@ -151,3 +151,24 @@ func TestWatcherReloadsExternalCAAndSIGHUP(t *testing.T) {
 		t.Fatal("SIGHUP did not force a fresh client")
 	}
 }
+
+// client-go picks up rotated tokens by itself, so they must not restart the streams.
+func TestTokenFileRotationKeepsFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	path, token := filepath.Join(dir, "config"), filepath.Join(dir, "token")
+	writeFile(t, path, strings.Replace(kubeconfigV1, "token: tok-1", "tokenFile: token", 1))
+	fingerprint := func(content string) string {
+		writeFile(t, token, content)
+		clusters, invalid, err := LoadClustersFromKubeconfig(path, nil)
+		if err != nil || len(invalid) > 0 {
+			t.Fatal(invalid, err)
+		}
+		if clusters["c1"].RestConfig.BearerTokenFile != token {
+			t.Fatalf("token file is %q", clusters["c1"].RestConfig.BearerTokenFile)
+		}
+		return clusters["c1"].Fingerprint
+	}
+	if fingerprint("old") != fingerprint("new") {
+		t.Fatal("fingerprint changed")
+	}
+}

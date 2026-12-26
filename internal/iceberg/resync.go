@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -13,39 +14,55 @@ import (
 	"github.com/bored-engineer/icekube/internal/schema"
 )
 
-// ResyncStage holds only the descriptors of immutable, uncommitted Parquet
+// Stage holds only the descriptors of immutable, uncommitted Parquet
 // files. No part of the new list is visible until Commit publishes the cursor.
-type ResyncStage struct {
+type Stage struct {
 	store     *Store
 	tbl       *table.Table
 	files     []iceberg.DataFile
+	deletes   []iceberg.DataFile // equality deletes
 	minTS     int64
 	attempted bool
 }
 
-func (s *Store) NewResyncStage(ctx context.Context, ident table.Identifier) (*ResyncStage, error) {
+func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, error) {
 	tbl, err := s.cat.LoadTable(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
-	return &ResyncStage{store: s, tbl: tbl, minTS: math.MaxInt64}, nil
+	return &Stage{store: s, tbl: tbl, minTS: math.MaxInt64}, nil
 }
 
-func (s *ResyncStage) Write(ctx context.Context, rec arrow.RecordBatch) error {
+func (s *Stage) Write(ctx context.Context, rec arrow.RecordBatch) error {
 	s.minTS = min(s.minTS, minTimestamp(rec))
 	for df, err := range table.WriteRecords(ctx, s.tbl, rec.Schema(), retainRecordsSeq([]arrow.RecordBatch{rec})) {
 		if err != nil {
-			return fmt.Errorf("stage resync: %w", err)
+			return fmt.Errorf("stage rows for %v: %w", s.tbl.Identifier(), err)
 		}
 		s.files = append(s.files, df)
 	}
 	return nil
 }
 
+// writeDeletes stages the removal of all committed rows with these UIDs.
+func (s *Stage) writeDeletes(ctx context.Context, cluster string, uids []string) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	rec := buildEqualityDeleteRecord(cluster, uids)
+	defer rec.Release()
+	files, err := s.tbl.NewTransaction().WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster, schema.FieldIDUID}, retainRecordsSeq([]arrow.RecordBatch{rec}))
+	if err != nil {
+		return fmt.Errorf("stage equality deletes for %v: %w", s.tbl.Identifier(), err)
+	}
+	s.deletes = files
+	return nil
+}
+
 // Abort cleans up abandoned lists. After a commit attempt the outcome can be
 // ambiguous, so only orphan-file maintenance may remove the files.
-func (s *ResyncStage) Abort() {
-	if s.attempted || len(s.files) == 0 {
+func (s *Stage) Abort() {
+	if s.attempted || len(s.files)+len(s.deletes) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -54,16 +71,16 @@ func (s *ResyncStage) Abort() {
 	if err != nil {
 		return
 	}
-	for _, f := range s.files {
+	for _, f := range slices.Concat(s.files, s.deletes) {
 		_ = fs.Remove(ctx, f.FilePath())
 	}
-	s.files = nil
+	s.files, s.deletes = nil, nil
 }
 
-func (s *ResyncStage) Commit(ctx context.Context, cluster string, prev *Checkpoint, next Checkpoint, overwrite bool) (*table.Table, error) {
-	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, s.minTS, func(tbl *table.Table, txn *table.Transaction) error {
+func (s *Stage) Commit(ctx context.Context, cluster string, prev *Checkpoint, next Checkpoint, overwrite bool) (*table.Table, error) {
+	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, s.minTS, func(ctx context.Context, tbl *table.Table, txn *table.Transaction) error {
 		if s.tbl.Metadata().TableUUID() != tbl.Metadata().TableUUID() || !s.tbl.Spec().Equals(tbl.Spec()) {
-			return fmt.Errorf("table changed during resync")
+			return fmt.Errorf("table %v was replaced or repartitioned", tbl.Identifier())
 		}
 		props := iceberg.Properties{"icekube.cluster": cluster, "icekube.rv": next.RV}
 		if overwrite {
@@ -101,13 +118,28 @@ func (s *ResyncStage) Commit(ctx context.Context, cluster string, prev *Checkpoi
 				}
 			}
 		}
+		if len(s.deletes) > 0 {
+			rd := txn.NewRowDelta(upsertSnapshotProps(cluster, next.RV)).AddRows(s.files...).AddDeletes(s.deletes...)
+			if err := rd.Commit(ctx); err != nil {
+				return fmt.Errorf("stage RowDelta for %v: %w", tbl.Identifier(), err)
+			}
+			s.attempted = true
+			return nil
+		}
 		if len(s.files) == 0 {
 			return nil
 		}
-		if err := txn.AddDataFiles(ctx, s.files, props); err != nil {
+		if err := addNewFiles(ctx, txn, s.files, props); err != nil {
 			return err
 		}
 		s.attempted = true
 		return nil
 	})
+}
+
+// addNewFiles adds files that this process has just written: their names are unique, so
+// reading all manifests of the table to look for them would be wasted, and their columns
+// have IDs.
+func addNewFiles(ctx context.Context, txn *table.Transaction, files []iceberg.DataFile, props iceberg.Properties) error {
+	return txn.AddDataFiles(ctx, files, props, table.WithoutDuplicateCheck(), table.WithoutAutoNameMapping())
 }

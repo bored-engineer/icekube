@@ -60,6 +60,10 @@ func (s *Store) stageProperties(tbl *table.Table, txn *table.Transaction) error 
 
 // ApplyTableProperties updates the configured properties of a table, if it exists.
 func (s *Store) ApplyTableProperties(ctx context.Context, ident table.Identifier) error {
+	return s.commitTurn(ctx, ident, func(ctx context.Context) error { return s.applyTableProperties(ctx, ident) })
+}
+
+func (s *Store) applyTableProperties(ctx context.Context, ident table.Identifier) error {
 	var lastErr error
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {

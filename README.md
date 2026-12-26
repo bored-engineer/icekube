@@ -138,7 +138,8 @@ resources:
 | `staleGrace` | `10m` | How long requests must have kept failing before `staleTTL` applies. |
 | `orphanSweepInterval` | `1h` | How often tables are checked for clusters that are not configured anymore. |
 | `shard.leaseDuration` | `30s` | How long after its last renewal a pod counts as gone in `lease` mode. Renewed every third of it. At least `5s`. |
-| `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many clusters share a table. |
+| `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many pods write to the same table; clusters of the same pod take turns. |
+| `catalog.commitTimeout` | `5m` | How long a commit may take, including retries, before the stream restarts from its checkpoint. |
 | `discovery.timeout`, `discovery.searchTimeout` | `8m`, `2m` | Time for all of `icekube discover`, and for each single account, region, project or cluster. |
 | `discovery.maxConcurrentAccounts`, `discovery.maxConcurrentRequests` | `32`, `8` | Simultaneous searches per source in different accounts, regions or projects, and simultaneous requests that share a rate limit. |
 
@@ -148,7 +149,7 @@ resources:
 
 A configured context with a missing credential file remains protected from orphan cleanup, even at startup. On watch reconnect, icekube checks the UID of the `kube-system` namespace. Grant `get` access to that namespace to detect replacement clusters with higher resource versions.
 
-The watcher checks referenced CA, client certificate, key and token files on each poll. `SIGHUP` forces client recreation for valid contexts.
+The watcher checks referenced CA, client certificate and key files on each poll, and restarts the streams of a cluster if they change. Token files are read again every minute without a restart. `SIGHUP` forces client recreation for valid contexts.
 
 ## Selecting Clusters
 

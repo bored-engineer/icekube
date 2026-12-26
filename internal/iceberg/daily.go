@@ -99,6 +99,12 @@ var errAlreadySet = errors.New("already set")
 
 // commitDaily appends files and raises the property key to day in one commit.
 func (s *Store) commitDaily(ctx context.Context, ident table.Identifier, key string, day int64, files []iceberg.DataFile, operation string) error {
+	return s.commitTurn(ctx, ident, func(ctx context.Context) error {
+		return s.tryCommitDaily(ctx, ident, key, day, files, operation)
+	})
+}
+
+func (s *Store) tryCommitDaily(ctx context.Context, ident table.Identifier, key string, day int64, files []iceberg.DataFile, operation string) error {
 	check := func(tbl *table.Table) error {
 		if cur, ok := microsProperty(tbl, key); ok && cur >= day {
 			return errAlreadySet
@@ -127,7 +133,7 @@ func (s *Store) commitDaily(ctx context.Context, ident table.Identifier, key str
 		txn := tbl.NewTransaction()
 		props := iceberg.Properties{"icekube.operation": operation}
 		if len(files) > 0 {
-			err = txn.AddDataFiles(ctx, files, props)
+			err = addNewFiles(ctx, txn, files, props)
 		} else {
 			err = appendNothing(ctx, tbl, txn, props)
 		}

@@ -46,16 +46,19 @@ func envelopeRow(t *testing.T, tbl *table.Table, uid string, rv int64, op string
 	return b.NewRecordBatch()
 }
 
-// hookCatalog runs hook once, right after the first LoadTable, i.e. between a
-// writer's checkpoint check and its commit.
+// hookCatalog runs hook once, right after a LoadTable (the first, unless some are skipped),
+// i.e. between a writer's checkpoint check and its commit.
 type hookCatalog struct {
 	catalog.Catalog
 	hook func()
+	skip int
 }
 
 func (c *hookCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
 	tbl, err := c.Catalog.LoadTable(ctx, ident)
-	if hook := c.hook; hook != nil {
+	if c.skip > 0 {
+		c.skip--
+	} else if hook := c.hook; hook != nil {
 		c.hook = nil
 		hook()
 	}
@@ -93,6 +96,7 @@ func TestCommitConflictIsFenced(t *testing.T) {
 				var stale []arrow.RecordBatch
 				if withRows {
 					stale = rows("u2", 110)
+					hooked.skip = 1 // to upload them
 				}
 				_, err = NewStore(hooked).AppendWithCheckpoint(ctx, ident, "a", stale, &base, Checkpoint{RV: "110", Owner: "old"})
 

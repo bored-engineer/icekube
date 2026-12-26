@@ -76,7 +76,7 @@ func TestClosedDayRejectsRows(t *testing.T) {
 	if _, err := f.store.AppendWithCheckpoint(t.Context(), f.ident, "a", []arrow.RecordBatch{late}, f.checkpoint("a"), cp); !errors.Is(err, icebergstore.ErrDayClosed) {
 		t.Fatalf("append: %v, want ErrDayClosed", err)
 	}
-	stage, err := f.store.NewResyncStage(t.Context(), f.ident)
+	stage, err := f.store.NewStage(t.Context(), f.ident)
 	if err != nil {
 		t.Fatal(err)
 	}

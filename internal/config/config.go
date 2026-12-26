@@ -124,6 +124,8 @@ type CatalogConfig struct {
 	Properties map[string]string `yaml:"properties"`
 	// MaxCommitAttempts is how often a commit is tried if others conflict with it.
 	MaxCommitAttempts int `yaml:"maxCommitAttempts"`
+	// CommitTimeout is how long a commit may take, including retries.
+	CommitTimeout time.Duration `yaml:"commitTimeout"`
 }
 
 // ResourceConfig defines a Kubernetes GVR to stream into an Iceberg table.
@@ -375,6 +377,7 @@ func (c *Config) ApplyDefaults() error {
 		def   time.Duration
 	}{
 		{&c.KubeconfigPollInterval, DefaultPollInterval},
+		{&c.Catalog.CommitTimeout, icebergstore.DefaultCommitTimeout},
 		{&c.ReprobeInterval, DefaultReprobeInterval},
 		{&c.ErrorInterval, DefaultErrorInterval},
 		{&c.MaxStreamBackoff, DefaultMaxStreamBackoff},

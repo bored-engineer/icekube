@@ -3,7 +3,6 @@ package icebergstore
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -68,41 +67,10 @@ func (s *Store) RecordError(ctx context.Context, namespace string, rec ErrorReco
 	batchRec := encodeErrorRecord(arrowSchema, rec)
 	defer batchRec.Release()
 
-	var lastErr error
-	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			tbl, err = s.cat.LoadTable(ctx, ident)
-			if err != nil {
-				return fmt.Errorf("reload %s table: %w", ErrorsTableName, err)
-			}
-		}
-		rdr, err := array.NewRecordReader(arrowSchema, []arrow.RecordBatch{batchRec})
-		if err != nil {
-			return fmt.Errorf("create error record reader: %w", err)
-		}
-		txn := tbl.NewTransaction()
-		appendErr := txn.Append(ctx, rdr, iceberg.Properties{
-			"icekube.cluster": rec.Cluster,
-			"icekube.reason":  rec.Reason,
-		})
-		rdr.Release()
-		if appendErr != nil {
-			return fmt.Errorf("stage error append: %w", appendErr)
-		}
-		if _, err := txn.Commit(ctx); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
-	}
-	return fmt.Errorf("commit error append after %d attempts: %w", s.maxCommitAttempts, lastErr)
+	return s.appendRow(ctx, ident, batchRec, iceberg.Properties{
+		"icekube.cluster": rec.Cluster,
+		"icekube.reason":  rec.Reason,
+	})
 }
 
 func encodeErrorRecord(arrowSchema *arrow.Schema, rec ErrorRecord) arrow.RecordBatch {

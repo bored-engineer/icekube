@@ -80,6 +80,7 @@ catalog:
   name: icekube
   namespace: k8s
   # maxCommitAttempts: 5 # if other pods or the compactor commit to the same table
+  # commitTimeout: 5m    # including retries
   properties:
     type: rest
     uri: http://localhost:8181

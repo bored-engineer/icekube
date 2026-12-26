@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
 	"slices"
-	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -184,38 +182,7 @@ func (s *Store) RecordClusterProbe(
 	rec := encodeClusterProbe(arrowSchema, owner, probe, supported, skipped)
 	defer rec.Release()
 
-	var lastErr error
-	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			tbl, err = s.cat.LoadTable(ctx, ident)
-			if err != nil {
-				return fmt.Errorf("reload %s table: %w", ClustersTableName, err)
-			}
-		}
-		rdr, err := array.NewRecordReader(arrowSchema, []arrow.RecordBatch{rec})
-		if err != nil {
-			return fmt.Errorf("create cluster probe record reader: %w", err)
-		}
-		txn := tbl.NewTransaction()
-		appendErr := txn.Append(ctx, rdr, iceberg.Properties{"icekube.cluster": probe.Cluster})
-		rdr.Release()
-		if appendErr != nil {
-			return fmt.Errorf("stage cluster probe append: %w", appendErr)
-		}
-		if _, err := txn.Commit(ctx); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
-	}
-	return fmt.Errorf("commit cluster probe after %d attempts: %w", s.maxCommitAttempts, lastErr)
+	return s.appendRow(ctx, ident, rec, iceberg.Properties{"icekube.cluster": probe.Cluster})
 }
 
 func encodeClusterProbe(

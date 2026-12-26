@@ -157,6 +157,12 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	if !ok {
 		return nil
 	}
+	return s.commitTurn(ctx, CurrentStateViewIdent(sourceTable), func(ctx context.Context) error {
+		return s.ensureCurrentStateView(ctx, vc, sourceTable, tblSchema)
+	})
+}
+
+func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatalog, sourceTable table.Identifier, tblSchema *iceberg.Schema) error {
 
 	var floor int64
 	if tbl, loadErr := s.cat.LoadTable(ctx, sourceTable); loadErr == nil {

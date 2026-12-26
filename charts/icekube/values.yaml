@@ -106,6 +106,7 @@ config:
 
   catalog:
     maxCommitAttempts: 5 # if other pods or the compactor commit to the same table
+    commitTimeout: 5m # including retries
     name: icekube
     namespace: k8s
     properties:

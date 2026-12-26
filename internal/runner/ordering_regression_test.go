@@ -21,7 +21,7 @@ func TestInterruptedOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rec.Release()
-	stage, err := s.NewResyncStage(c, podsIdent)
+	stage, err := s.NewStage(c, podsIdent)
 	if err != nil {
 		t.Fatal(err)
 	}

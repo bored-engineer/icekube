@@ -190,8 +190,13 @@ func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 	if rc.ExecProvider != nil && rc.ExecProvider.ProvideClusterInfo {
 		payload.ExecMetadata = rc.ExecProvider.Config
 	}
+	if rc.BearerTokenFile != "" {
+		// client-go reads it again every minute. Kubernetes rotates such tokens about
+		// hourly, which should not restart all streams.
+		payload.BearerToken = ""
+	}
 	b, _ := json.Marshal(payload)
-	for _, path := range []string{rc.CAFile, rc.CertFile, rc.KeyFile, rc.BearerTokenFile} {
+	for _, path := range []string{rc.CAFile, rc.CertFile, rc.KeyFile} {
 		if path != "" {
 			h, err := fileContentHash(path)
 			if err != nil {

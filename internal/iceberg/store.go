@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -67,12 +69,15 @@ func CheckpointKey(cluster string) string {
 type Store struct {
 	cat               catalog.Catalog
 	maxCommitAttempts int
+	commitTimeout     time.Duration
 	tableProperties   func(table.Identifier) map[string]string
+	turns             sync.Map // table -> chan struct{}, see commitTurn
 }
 
 // Options configures a Store. Zero values select the defaults.
 type Options struct {
 	MaxCommitAttempts int
+	CommitTimeout     time.Duration
 	// TableProperties returns the properties that a table should have, if any.
 	TableProperties func(table.Identifier) map[string]string
 }
@@ -81,6 +86,9 @@ type Options struct {
 func (s *Store) Configure(opts Options) {
 	if opts.MaxCommitAttempts > 0 {
 		s.maxCommitAttempts = opts.MaxCommitAttempts
+	}
+	if opts.CommitTimeout > 0 {
+		s.commitTimeout = opts.CommitTimeout
 	}
 	s.tableProperties = opts.TableProperties
 }
@@ -100,7 +108,7 @@ func Load(ctx context.Context, name string, props map[string]string) (*Store, er
 
 // NewStore wraps an existing catalog.Catalog (useful for tests).
 func NewStore(cat catalog.Catalog) *Store {
-	return &Store{cat: cat, maxCommitAttempts: DefaultMaxCommitAttempts}
+	return &Store{cat: cat, maxCommitAttempts: DefaultMaxCommitAttempts, commitTimeout: DefaultCommitTimeout}
 }
 
 // Catalog returns the underlying Iceberg catalog.
@@ -122,7 +130,15 @@ func IsNotFound(err error) bool {
 
 // EnsureResourceTable also checks the write mode before evolving a resource.
 // Internal metadata tables use an empty mode.
-func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (*table.Table, error) {
+func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (tbl *table.Table, err error) {
+	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
+		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode)
+		return err
+	})
+	return tbl, err
+}
+
+func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (*table.Table, error) {
 	props := iceberg.Properties{}
 	if mode != "" {
 		props["icekube.mode"] = mode
@@ -304,7 +320,23 @@ func (s *Store) commitWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 	minTS int64,
-	stage func(*table.Table, *table.Transaction) error,
+	stage func(context.Context, *table.Table, *table.Transaction) error,
+) (tbl *table.Table, err error) {
+	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
+		tbl, err = s.tryCommitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTS, stage)
+		return err
+	})
+	return tbl, err
+}
+
+func (s *Store) tryCommitWithCheckpoint(
+	ctx context.Context,
+	ident table.Identifier,
+	cluster string,
+	expectedPrev *Checkpoint,
+	next Checkpoint,
+	minTS int64,
+	stage func(context.Context, *table.Table, *table.Transaction) error,
 ) (*table.Table, error) {
 	if next.UpdatedAt.IsZero() {
 		next.UpdatedAt = time.Now().UTC()
@@ -355,7 +387,7 @@ func (s *Store) commitWithCheckpoint(
 			&fencedCatalog{CatalogIO: s.cat, check: check, head: snapshotID(loaded)})
 
 		txn := tbl.NewTransaction()
-		if err := stage(tbl, txn); err != nil {
+		if err := stage(ctx, tbl, txn); err != nil {
 			return nil, err
 		}
 		if err := advanceCheckpointSnapshot(ctx, tbl, txn, cluster); err != nil {
@@ -387,23 +419,11 @@ func (s *Store) AppendWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTimestamp(records...), func(_ *table.Table, txn *table.Transaction) error {
-		if len(records) == 0 {
-			return nil
-		}
-		rdr, err := array.NewRecordReader(records[0].Schema(), records)
-		if err != nil {
-			return fmt.Errorf("create record reader: %w", err)
-		}
-		defer rdr.Release()
-		if err := txn.Append(ctx, rdr, iceberg.Properties{
-			"icekube.cluster": cluster,
-			"icekube.rv":      next.RV,
-		}); err != nil {
-			return fmt.Errorf("stage append for %v: %w", ident, err)
-		}
-		return nil
-	})
+	if len(records) == 0 {
+		return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, math.MaxInt64,
+			func(context.Context, *table.Table, *table.Transaction) error { return nil })
+	}
+	return s.stageAndCommit(ctx, ident, cluster, records, nil, expectedPrev, next)
 }
 
 func isFenced(cur, expected *Checkpoint) bool {
@@ -549,48 +569,34 @@ func (s *Store) UpsertWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTimestamp(dataRecords...), func(tbl *table.Table, txn *table.Transaction) error {
-		var dataFiles []iceberg.DataFile
-		if len(dataRecords) > 0 {
-			seq := retainRecordsSeq(dataRecords)
-			for df, err := range table.WriteRecords(ctx, tbl, dataRecords[0].Schema(), seq) {
-				if err != nil {
-					return fmt.Errorf("write upsert data files for %v: %w", ident, err)
-				}
-				dataFiles = append(dataFiles, df)
-			}
-		}
+	return s.stageAndCommit(ctx, ident, cluster, dataRecords, deleteUIDs, expectedPrev, next)
+}
 
-		var eqDeleteFiles []iceberg.DataFile
-		if len(deleteUIDs) > 0 {
-			eqRec := buildEqualityDeleteRecord(cluster, deleteUIDs)
-			defer eqRec.Release()
-			eqSeq := func(yield func(arrow.RecordBatch, error) bool) {
-				eqRec.Retain()
-				yield(eqRec, nil)
-			}
-			var err error
-			eqDeleteFiles, err = txn.WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster, schema.FieldIDUID}, eqSeq)
-			if err != nil {
-				return fmt.Errorf("write equality deletes for %v: %w", ident, err)
-			}
+// stageAndCommit uploads the files once and before waiting for the turn to commit, so that
+// uploads run at the same time and conflicts do not repeat them.
+func (s *Store) stageAndCommit(
+	ctx context.Context,
+	ident table.Identifier,
+	cluster string,
+	records []arrow.RecordBatch,
+	deleteUIDs []string,
+	expectedPrev *Checkpoint,
+	next Checkpoint,
+) (*table.Table, error) {
+	stage, err := s.NewStage(ctx, ident)
+	if err != nil {
+		return nil, fmt.Errorf("load table %v: %w", ident, err)
+	}
+	defer stage.Abort()
+	for _, rec := range records {
+		if err := stage.Write(ctx, rec); err != nil {
+			return nil, err
 		}
-
-		if len(dataFiles) == 0 && len(eqDeleteFiles) == 0 {
-			return nil
-		}
-		rd := txn.NewRowDelta(upsertSnapshotProps(cluster, next.RV))
-		if len(dataFiles) > 0 {
-			rd.AddRows(dataFiles...)
-		}
-		if len(eqDeleteFiles) > 0 {
-			rd.AddDeletes(eqDeleteFiles...)
-		}
-		if err := rd.Commit(ctx); err != nil {
-			return fmt.Errorf("stage RowDelta for %v: %w", ident, err)
-		}
-		return nil
-	})
+	}
+	if err := stage.writeDeletes(ctx, cluster, deleteUIDs); err != nil {
+		return nil, err
+	}
+	return stage.Commit(ctx, cluster, expectedPrev, next, false)
 }
 
 func upsertSnapshotProps(cluster, rv string) iceberg.Properties {
@@ -616,6 +622,12 @@ func (s *Store) DeleteCluster(ctx context.Context, ident table.Identifier, clust
 // DeleteClusterAt uses the checkpoint that triggered cleanup. A fresh
 // heartbeat between the staleness check and this call must veto deletion.
 func (s *Store) DeleteClusterAt(ctx context.Context, observed *table.Table, cluster string) error {
+	return s.commitTurn(ctx, observed.Identifier(), func(ctx context.Context) error {
+		return s.deleteClusterAt(ctx, observed, cluster)
+	})
+}
+
+func (s *Store) deleteClusterAt(ctx context.Context, observed *table.Table, cluster string) error {
 	ident := observed.Identifier()
 	key := CheckpointKey(cluster)
 	expected := observed.Properties()[key]

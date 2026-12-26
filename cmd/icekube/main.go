@@ -115,6 +115,7 @@ func loadStore(ctx context.Context, cfg *config.Config) (*icebergstore.Store, er
 	}
 	store.Configure(icebergstore.Options{
 		MaxCommitAttempts: cfg.Catalog.MaxCommitAttempts,
+		CommitTimeout:     cfg.Catalog.CommitTimeout,
 		TableProperties:   cfg.TablePropertiesOf,
 	})
 	return store, nil
