@@ -322,11 +322,11 @@ func reconcileDay(ctx context.Context, tbl *table.Table, filter iceberg.BooleanE
 		}
 	}
 	if len(indices) > 0 {
-		rec, err := takeRecordBatch(ctx, live, indices)
+		recs, err := takeRecordBatches(ctx, live, indices)
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		records = append(records, rec)
+		records = append(records, recs...)
 	}
 	if len(records) == 0 {
 		return nil, nil, 0, nil
@@ -396,12 +396,16 @@ func reconcileDay(ctx context.Context, tbl *table.Table, filter iceberg.BooleanE
 				return nil, nil, 0, err
 			}
 		} else {
-			rec, err := takeRecordBatch(ctx, combined, keep)
+			recs, err := takeRecordBatches(ctx, combined, keep)
 			if err != nil {
 				return nil, nil, 0, err
 			}
-			defer rec.Release()
-			rd, err := array.NewRecordReader(sc, []arrow.RecordBatch{rec})
+			defer func() {
+				for _, rec := range recs {
+					rec.Release()
+				}
+			}()
+			rd, err := array.NewRecordReader(sc, recs)
 			if err != nil {
 				return nil, nil, 0, err
 			}
@@ -409,7 +413,7 @@ func reconcileDay(ctx context.Context, tbl *table.Table, filter iceberg.BooleanE
 			if err := txn.Overwrite(ctx, rd, props, table.WithOverwriteFilter(filter)); err != nil {
 				return nil, nil, 0, err
 			}
-			written = rec.NumRows()
+			written = int64(len(keep))
 		}
 		var err error
 		updated, err = txn.Commit(ctx)

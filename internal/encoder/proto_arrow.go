@@ -112,6 +112,10 @@ func scanObjectMetaBytes(metaBytes []byte) (uid, rv string, err error) {
 // JSON/Iceberg field names and nested descriptors, built from k8s.io/api Go structs.
 type ProtoDescriptor struct {
 	Fields map[protowire.Number]*ProtoField
+	// TypeMeta holds the apiVersion and kind of complete objects. Protobuf never
+	// carries them, but JSON has them even on embedded objects, such as the
+	// volumeClaimTemplates of a StatefulSet.
+	TypeMeta map[string]string
 }
 
 // ProtoFieldKind classifies how a protobuf field maps to an Arrow builder.
@@ -137,7 +141,7 @@ type ProtoField struct {
 	Sub        *ProtoDescriptor // non-nil for KindStruct, KindSlice of structs, KindMap of structs
 	ElemKind   ProtoFieldKind   // element kind for KindSlice / KindMap values
 	ScalarKind reflect.Kind     // Go reflect.Kind of the scalar (or scalar slice element / map value)
-	OmitZero   bool             // true when JSON omits the scalar's zero value, which protobuf still sends
+	OmitZero   bool             // true when JSON omits the zero value, which protobuf still sends
 }
 
 var (
@@ -217,6 +221,12 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 	d := &ProtoDescriptor{Fields: make(map[protowire.Number]*ProtoField)}
 	// Pre-register while holding descCacheMu to break recursive struct cycles safely.
 	descCache[t] = d
+	for gvk, typ := range DefaultProtoRegistry {
+		if typ == t {
+			apiVersion, kind := gvk.ToAPIVersionAndKind()
+			d.TypeMeta = map[string]string{"apiVersion": apiVersion, "kind": kind}
+		}
+	}
 
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
@@ -250,6 +260,7 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 		switch {
 		case ft == timeType || ft == microTimeType:
 			pf.Kind = KindTime
+			pf.OmitZero = sf.Type.Kind() != reflect.Pointer && hasJSONOption(jsonTag, "omitzero")
 		case ft == intOrStringType:
 			pf.Kind = KindIntOrString
 		case ft == quantityType:
@@ -373,6 +384,9 @@ func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema
 // values keyed by JSONName. Repeated fields accumulate into []any; maps into map[string]any.
 func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error) {
 	out := make(map[string]any)
+	for k, v := range desc.TypeMeta {
+		out[k] = v
+	}
 	b := raw
 	for len(b) > 0 {
 		num, wtype, n := protowire.ConsumeTag(b)
@@ -447,7 +461,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 			}
 			b = b[consumed:]
 			if pf.OmitZero && isZeroScalar(val) {
-				// Unset, and NULL in rows decoded from JSON.
+				// Unset, and NULL or absent in rows decoded from JSON.
 				continue
 			}
 			if pf.Inline {
@@ -466,6 +480,8 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 
 func isZeroScalar(v any) bool {
 	switch val := v.(type) {
+	case nil: // a zero time
+		return true
 	case string:
 		return val == ""
 	case int64:

@@ -515,7 +515,7 @@ func (c *clusterCompactor) rewrite(
 		rec := deleteMarkers(arrowTbl.Schema(), cluster, prune.restore)
 		out.restored = rec.NumRows()
 		out.rowsAfter += out.restored
-		for df, err := range table.WriteRecords(ctx, tbl, rec.Schema(), singleRecordSeq(rec)) {
+		for df, err := range table.WriteRecords(ctx, tbl, rec.Schema(), recordSeq(rec)) {
 			if err != nil {
 				return nil, fmt.Errorf("restore archived deletes: %w", err)
 			}
@@ -525,12 +525,12 @@ func (c *clusterCompactor) rewrite(
 	if len(keepIndices) == 0 {
 		return out, nil
 	}
-	compactedRec, err := takeRecordBatch(ctx, arrowTbl, keepIndices)
+	compacted, err := takeRecordBatches(ctx, arrowTbl, keepIndices)
 	if err != nil {
 		return nil, fmt.Errorf("materialize compacted batch for %v cluster=%q: %w", c.ident, cluster, err)
 	}
-	// WriteRecords releases compactedRec as it consumes it.
-	for df, err := range table.WriteRecords(ctx, tbl, compactedRec.Schema(), singleRecordSeq(compactedRec)) {
+	// WriteRecords releases each batch as it consumes it.
+	for df, err := range table.WriteRecords(ctx, tbl, arrowTbl.Schema(), recordSeq(compacted...)) {
 		if err != nil {
 			return nil, fmt.Errorf("write compacted parquet for %v cluster=%q: %w", c.ident, cluster, err)
 		}
@@ -757,6 +757,39 @@ func selectAndSortMetadataRows(arrowTbl arrow.Table, tableName string, prune boo
 	return indices
 }
 
+// takeRecordBatches returns the rows at indices, in order, in as few batches as
+// possible. One batch cannot hold more than 2 GiB of any string column, which the
+// history of a large cluster exceeds.
+func takeRecordBatches(ctx context.Context, arrowTbl arrow.Table, indices []int64) ([]arrow.RecordBatch, error) {
+	return splitOnOverflow(indices, func(part []int64) (arrow.RecordBatch, error) {
+		return takeRecordBatch(ctx, arrowTbl, part)
+	})
+}
+
+func splitOnOverflow(indices []int64, take func([]int64) (arrow.RecordBatch, error)) ([]arrow.RecordBatch, error) {
+	rec, err := take(indices)
+	if err == nil {
+		return []arrow.RecordBatch{rec}, nil
+	}
+	// Arrow has no dedicated error for this.
+	if len(indices) < 2 || !strings.Contains(err.Error(), "offset overflow") {
+		return nil, err
+	}
+	half := len(indices) / 2
+	first, err := splitOnOverflow(indices[:half], take)
+	if err != nil {
+		return nil, err
+	}
+	second, err := splitOnOverflow(indices[half:], take)
+	if err != nil {
+		for _, rec := range first {
+			rec.Release()
+		}
+		return nil, err
+	}
+	return append(first, second...), nil
+}
+
 func takeRecordBatch(ctx context.Context, arrowTbl arrow.Table, indices []int64) (arrow.RecordBatch, error) {
 	alloc := memory.DefaultAllocator
 	ib := array.NewInt64Builder(alloc)
@@ -812,9 +845,13 @@ func takeRecordBatch(ctx context.Context, arrowTbl arrow.Table, indices []int64)
 	return rec, nil
 }
 
-func singleRecordSeq(rec arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
+func recordSeq(recs ...arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
-		yield(rec, nil)
+		for _, rec := range recs {
+			if !yield(rec, nil) {
+				return
+			}
+		}
 	}
 }
 

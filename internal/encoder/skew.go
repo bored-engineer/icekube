@@ -17,7 +17,7 @@ func FindMissingProtoFields(iceSchema *iceberg.Schema, desc *ProtoDescriptor) []
 	}
 	var missing []string
 	for _, f := range iceSchema.Fields() {
-		if isMetadataCol(f.Name) || f.Name == "apiVersion" || f.Name == "kind" {
+		if isMetadataCol(f.Name) {
 			continue
 		}
 		checkField(f.Name, f.Type, desc, &missing)
@@ -37,6 +37,9 @@ func checkField(path string, iceType iceberg.Type, desc *ProtoDescriptor, missin
 			leaf = path[i+1:]
 			break
 		}
+	}
+	if _, ok := desc.TypeMeta[leaf]; ok {
+		return // Not part of the message, but filled in when decoding it.
 	}
 	pf := findProtoField(desc, leaf)
 	if pf == nil {
