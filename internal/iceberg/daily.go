@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand/v2"
 	"strconv"
 	"time"
 
@@ -113,12 +112,8 @@ func (s *Store) tryCommitDaily(ctx context.Context, ident table.Identifier, key 
 	}
 	var lastErr error
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond):
-			}
+		if err := waitToRetry(ctx, attempt); err != nil {
+			return err
 		}
 		loaded, err := s.cat.LoadTable(ctx, ident)
 		if err != nil {

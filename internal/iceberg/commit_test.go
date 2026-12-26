@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -223,4 +224,33 @@ func TestUnchangedTablesNeedNoTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Doubling the waits without a limit would use up the commit timeout after 12 attempts,
+// no matter how many are configured.
+func TestManyCommitAttemptsFitIntoTimeout(t *testing.T) {
+	s := newTestSQLiteStore(t)
+	ident := table.Identifier{"k8s", "p"}
+	const attempts = 40
+	synctest.Test(t, func(t *testing.T) {
+		tbl, err := s.EnsureTable(context.Background(), ident, envelopeSchema(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs := []arrow.RecordBatch{envelopeRow(t, tbl, "u", 1, batch.OpAdded, time.Now())}
+		cat := &commitCatalog{Catalog: s.cat, before: func(_ context.Context, n int32) error {
+			if n < attempts {
+				return errors.New("busy")
+			}
+			return nil
+		}}
+		s := NewStore(cat)
+		s.Configure(Options{MaxCommitAttempts: attempts})
+		if _, err := s.AppendWithCheckpoint(context.Background(), ident, "c", recs, nil, Checkpoint{RV: "1", Owner: "o"}); err != nil {
+			t.Error(err)
+		}
+		if n := cat.n.Load(); n != attempts {
+			t.Errorf("%d attempts instead of %d", n, attempts)
+		}
+	})
 }

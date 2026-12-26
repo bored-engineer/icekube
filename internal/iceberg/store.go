@@ -9,7 +9,6 @@ import (
 	"iter"
 	"maps"
 	"math"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -209,6 +208,9 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 	var lastErr error
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
 		if attempt > 0 {
+			if err := waitToRetry(ctx, attempt); err != nil {
+				return nil, err
+			}
 			tbl, err = s.cat.LoadTable(ctx, ident)
 			if err != nil {
 				return nil, fmt.Errorf("reload table %v for schema evolution: %w", ident, err)
@@ -223,13 +225,6 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 			return updated, nil
 		}
 		lastErr = err
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
 	}
 	return nil, fmt.Errorf("commit schema evolution for %v after %d attempts: %w", ident, s.maxCommitAttempts, lastErr)
 }
@@ -385,14 +380,8 @@ func (s *Store) tryCommitWithCheckpoint(
 
 	var lastErr error
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(100*(1<<(attempt-1))) * time.Millisecond
-			jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff + jitter):
-			}
+		if err := waitToRetry(ctx, attempt); err != nil {
+			return nil, err
 		}
 
 		loaded, err := s.cat.LoadTable(ctx, ident)
@@ -667,13 +656,8 @@ func (s *Store) deleteClusterAt(ctx context.Context, observed *table.Table, clus
 		return nil
 	}
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
-			}
+		if err := waitToRetry(ctx, attempt); err != nil {
+			return err
 		}
 		loaded, err := s.cat.LoadTable(ctx, ident)
 		if err != nil {

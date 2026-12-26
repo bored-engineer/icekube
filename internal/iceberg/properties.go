@@ -4,10 +4,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"math/rand/v2"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -71,12 +69,8 @@ func (s *Store) ApplyTableProperties(ctx context.Context, ident table.Identifier
 func (s *Store) applyTableProperties(ctx context.Context, ident table.Identifier) error {
 	var lastErr error
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond):
-			}
+		if err := waitToRetry(ctx, attempt); err != nil {
+			return err
 		}
 		tbl, err := s.cat.LoadTable(ctx, ident)
 		if IsNotFound(err) {

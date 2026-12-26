@@ -17,6 +17,24 @@ import (
 // DefaultCommitTimeout is how long a commit may take, including retries.
 const DefaultCommitTimeout = 5 * time.Minute
 
+// maxRetryWait keeps most of the commit timeout for attempts, however many there may be.
+const maxRetryWait = 5 * time.Second
+
+// waitToRetry waits before all attempts but the first (0), longer each time. Half of the
+// time is random, so that writers that conflicted with each other do not do so again.
+func waitToRetry(ctx context.Context, attempt int) error {
+	if attempt == 0 {
+		return nil
+	}
+	wait := min(100*time.Millisecond<<min(attempt, 10), maxRetryWait)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(wait/2 + rand.N(wait/2)):
+		return nil
+	}
+}
+
 // commitTurn runs commit while no other commit of this process to the same table does.
 // Clusters share tables, and of commits at the same time only one succeeds: without
 // taking turns, the number of attempts grows with the square of the number of clusters.
@@ -80,12 +98,8 @@ func (s *Store) appendRow(ctx context.Context, ident table.Identifier, rec arrow
 	return s.commitTurn(ctx, ident, func(ctx context.Context) error {
 		var lastErr error
 		for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-			if attempt > 0 {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond):
-				}
+			if err := waitToRetry(ctx, attempt); err != nil {
+				return err
 			}
 			tbl, err := s.cat.LoadTable(ctx, ident)
 			if err != nil {
