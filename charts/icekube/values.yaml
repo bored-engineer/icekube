@@ -226,7 +226,7 @@ discovery:
   #   projects: []
   #   clusters: []                  # projects/ID/locations/LOCATION/clusters/NAME, instead
   #   impersonateServiceAccount: "" # optional
-  #   endpoint: ip                  # or dns
+  #   endpoint: auto                # DNS if the cluster allows it, or else IP; or dns or ip
   aks: []
   # - tenantID: ""                  # default: tenant of the identity
   #   clientID: ""                  # default: identity of the pod; needs tenantID

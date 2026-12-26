@@ -121,9 +121,6 @@ func aksScope(id string) scope {
 }
 
 func (f *finder) addAKSCluster(ctx context.Context, azure cloudauth.Azure, mc aksCluster, s config.AKSSource, out *result) {
-	if mc.Properties.ProvisioningState == "Creating" {
-		return
-	}
 	if mc.Properties.AADProfile == nil {
 		if mc.Properties.DisableLocalAccounts {
 			f.logger.Warn("skipping AKS cluster that has neither Microsoft Entra ID authentication nor local accounts", "id", mc.ID)
@@ -135,6 +132,10 @@ func (f *finder) addAKSCluster(ctx context.Context, azure cloudauth.Azure, mc ak
 		}
 	}
 	entry, err := f.newAKSCluster(ctx, azure, mc, s)
+	var refused *azcore.ResponseError
+	if errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound {
+		return // deleted since it was listed
+	}
 	if err != nil {
 		failed := aksScope(mc.ID)
 		failed.location = mc.Location // smaller than any scope that was searched
@@ -155,6 +156,15 @@ func (f *finder) newAKSCluster(ctx context.Context, azure cloudauth.Azure, mc ak
 		login: []string{"aks"},
 		meta: cloudauth.Metadata{Provider: "aks", ID: mc.ID, Account: parts[2], ResourceGroup: parts[4],
 			Location: mc.Location, Name: mc.Name, CreatedAt: mc.SystemData.CreatedAt, Tags: mc.Tags},
+	}
+	// "Failed" can be about the last change to a cluster that otherwise works.
+	switch strings.ToLower(mc.Properties.ProvisioningState) {
+	case "creating":
+		out.state = starting
+		return out, nil
+	case "deleting":
+		out.state = ending
+		return out, nil
 	}
 	// Only the address is of use here. The user is a reference to the kubelogin command or,
 	// for a local account, a certificate that must not end up in the ConfigMap.

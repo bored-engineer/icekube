@@ -1,6 +1,8 @@
 package discover
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -129,7 +131,10 @@ func check(t *testing.T, got *clientcmdapi.Config, err error, want map[string]st
 
 // awsFaults has regular expressions for "account/region/cluster" of requests, where the
 // cluster is only set to describe one.
-type awsFaults struct{ denied, deleted, hangs string }
+type awsFaults struct {
+	denied, deleted, hangs string
+	status                 string // of clusters, instead of ACTIVE
+}
 
 func (f *awsFaults) hit(pattern, request string) bool {
 	return pattern != "" && regexp.MustCompile("^(?:"+pattern+")$").MatchString(request)
@@ -226,12 +231,13 @@ var awsServer = sync.OnceValue(func() string {
 			w.WriteHeader(http.StatusNotFound)
 			reply(map[string]string{"message": "gone"})
 		case r.URL.Path == "/clusters/creating":
-			reply(map[string]any{"cluster": map[string]string{"name": "creating"}})
+			reply(map[string]any{"cluster": map[string]string{"name": "creating", "status": "CREATING",
+				"arn": "arn:aws:eks:" + region + ":444444444444:cluster/creating"}})
 		default:
 			if caller == "pod" {
 				caller = "444444444444"
 			}
-			reply(map[string]any{"cluster": map[string]any{"name": "main", "endpoint": "https://" + caller + ".example.com",
+			reply(map[string]any{"cluster": map[string]any{"name": "main", "status": cmp.Or(faults.status, "ACTIVE"), "endpoint": "https://" + caller + ".example.com",
 				"arn": "arn:aws:eks:" + region + ":" + caller + ":cluster/main", "certificateAuthority": map[string]string{"data": ca},
 				"createdAt": 1700000000, "tags": map[string]string{"env": "prod", "a": "y", "b": "1e3", "c": "null", "d": "a: b\n#"}}})
 		}
@@ -566,9 +572,9 @@ func TestGKE(t *testing.T) {
 			if project == "123" {
 				project = "one" // selected by its number
 			}
-			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating"},{"name":"main","location":%q,"endpoint":"10.0.0.1","createTime":"2024-01-02T03:04:05+00:00","resourceLabels":{"env":"prod"},
+			fmt.Fprintf(w, `{"missingZones":[%s],"clusters":[{"name":"creating","status":"PROVISIONING"},{"name":"main","location":%q,"endpoint":"10.0.0.1","createTime":"2024-01-02T03:04:05+00:00","resourceLabels":{"env":"prod"},
 				"selfLink":"https://container.googleapis.com/v1/projects/%s/locations/us/clusters/main","masterAuth":{"clusterCaCertificate":%q},
-				"controlPlaneEndpointsConfig":{"dnsEndpointConfig":{"endpoint":"gke-x.us.gke.goog"}}}]}`, missing, location, project, ca)
+				"controlPlaneEndpointsConfig":{"dnsEndpointConfig":{"endpoint":"gke-x.us.gke.goog","allowExternalTraffic":%t}}}]}`, missing, location, project, ca, project == "four")
 		}
 	}
 	got, err := run(t, `
@@ -577,7 +583,7 @@ discovery:
   gke:
     - {scopes: [organizations/1], projects: ["123"]}
     - {scopes: [folders/2]}
-    - {projects: [four], endpoint: dns}
+    - {projects: [four]}
     - {projects: [empty], allowEmpty: true}
 `, handler)
 	check(t, got, err, map[string]string{"gcp/one/us/main": "gke", "gcp/two/us/main": "gke", "gcp/four/us/main": "gke"})
@@ -756,6 +762,141 @@ func TestGKEVisibleProjects(t *testing.T) {
 	hidden = "two"
 	if got, err := rerun(t, path, "discovery: {gke: [{}]}", handler); err != nil || names(got) != "gcp/alone/us/main gcp/one/us/main" {
 		t.Errorf("deleted project: %s, %v", names(got), err)
+	}
+}
+
+func TestGKEEndpoints(t *testing.T) {
+	const (
+		ip      = `"endpoint":"10.0.0.1"`
+		dnsOff  = `"dnsEndpointConfig":{"endpoint":"x.gke.goog"}`
+		dnsOn   = `"dnsEndpointConfig":{"endpoint":"x.gke.goog","allowExternalTraffic":true}`
+		noIP    = `"ipEndpointsConfig":{"enabled":false}`
+		viaIP   = "https://10.0.0.1"
+		viaDNS  = "https://x.gke.goog"
+		running = `"status":"RUNNING"`
+	)
+	config := func(parts ...string) string {
+		return `"controlPlaneEndpointsConfig":{` + strings.Join(parts, ",") + `}`
+	}
+	for name, tc := range map[string]struct {
+		cluster       []string
+		auto, dns, ip string // the server, or an error if empty
+	}{
+		"both":           {[]string{running, ip, config(dnsOn)}, viaDNS, viaDNS, viaIP},
+		"DNS turned off": {[]string{running, ip, config(dnsOff)}, viaIP, "", viaIP},
+		"before DNS":     {[]string{running, ip}, viaIP, "", viaIP},
+		"only DNS":       {[]string{running, config(dnsOn, noIP)}, viaDNS, viaDNS, ""},
+		"IP turned off":  {[]string{running, ip, config(dnsOn, noIP)}, viaDNS, viaDNS, ""},
+		"name as IP":     {[]string{running, `"endpoint":"x.gke.goog"`, config(dnsOn)}, viaDNS, viaDNS, ""},
+		"none":           {[]string{running, config(dnsOff, noIP)}, "", "", ""},
+	} {
+		handler := func(w http.ResponseWriter, r *http.Request) {
+			other := fmt.Sprintf(`{"name":"other","location":"us","status":"RUNNING",%s,%s,"masterAuth":{"clusterCaCertificate":%q}}`, ip, config(dnsOn), ca)
+			main := fmt.Sprintf(`{"name":"main","location":"us",%s,"masterAuth":{"clusterCaCertificate":%q}}`, strings.Join(tc.cluster, ","), ca)
+			if strings.HasSuffix(r.URL.Path, "/clusters/main") {
+				fmt.Fprint(w, main)
+				return
+			}
+			fmt.Fprintf(w, `{"clusters":[%s,%s]}`, main, other)
+		}
+		for endpoint, want := range map[string]string{"": tc.auto, "auto": tc.auto, "dns": tc.dns, "ip": tc.ip} {
+			for _, source := range []string{"projects: [p]", "clusters: [projects/p/locations/us/clusters/main]"} {
+				got, err := run(t, fmt.Sprintf("discovery: {gke: [{%s, endpoint: %q}]}", source, endpoint), handler)
+				var server string
+				if got != nil && got.Clusters["gcp/p/us/main"] != nil {
+					c := got.Clusters["gcp/p/us/main"]
+					server = c.Server
+					if hasCA := len(c.CertificateAuthorityData) > 0; hasCA != (server == viaIP) {
+						t.Errorf("%s, %s, endpoint %q: CA set: %t", name, source, endpoint, hasCA)
+					}
+				}
+				if server != want || (err != nil) != (want == "") {
+					t.Errorf("%s, %s, endpoint %q: server %q, want %q, err %v", name, source, endpoint, server, want, err)
+				}
+				// It must not affect other clusters.
+				if source == "projects: [p]" && (got == nil || got.Clusters["gcp/p/us/other"] == nil) {
+					t.Errorf("%s, endpoint %q: other cluster is missing", name, endpoint)
+				}
+			}
+		}
+	}
+}
+
+// Clusters that are being created or deleted are not added, which is no failure. Known ones
+// stay until they are gone, as deleting them can take long or fail.
+func TestClusterStates(t *testing.T) {
+	defer func() { azureCredential = cloudauth.AzureCredential }()
+	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	faults := fakeAWS(t)
+	const aksID = "/subscriptions/s/resourceGroups/g/providers/Microsoft.ContainerService/managedClusters/main"
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		status := faults.status
+		gke := fmt.Sprintf(`{"name":"main","location":"us","status":%q,"endpoint":"10.0.0.1","masterAuth":{"clusterCaCertificate":%q}}`, status, ca)
+		aks := fmt.Sprintf(`{"id":%q,"name":"main","location":"l","properties":{"provisioningState":%q,"aadProfile":{}}}`, aksID, status)
+		switch {
+		case r.Method == http.MethodPost && status == "Vanished":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && status != "Succeeded" && status != "Failed":
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodPost:
+			kc := "clusters: [{name: x, cluster: {server: 'https://x.example.com', certificate-authority-data: " + ca + "}}]"
+			fmt.Fprintf(w, `{"kubeconfigs":[{"value":%q}]}`, base64.StdEncoding.EncodeToString([]byte(kc)))
+		case strings.HasSuffix(r.URL.Path, "/managedClusters"):
+			fmt.Fprintf(w, `{"value":[%s]}`, aks)
+		case strings.EqualFold(r.URL.Path, aksID):
+			fmt.Fprint(w, aks)
+		case strings.HasSuffix(r.URL.Path, "/clusters"):
+			fmt.Fprintf(w, `{"clusters":[%s]}`, gke)
+		default:
+			fmt.Fprint(w, gke)
+		}
+	}
+	for _, tc := range []struct {
+		searched, listed, ready string
+		used                    []string // like any other
+		kept                    []string // only if known before
+		ignored                 []string
+	}{
+		{"eks: [{regions: [states-1]}]", "eks: [{clusters: ['arn:aws:eks:states-1:444444444444:cluster/main']}]", "ACTIVE",
+			[]string{"UPDATING"}, []string{"DELETING", "FAILED"}, []string{"CREATING", "PENDING"}},
+		{"gke: [{projects: [p]}]", "gke: [{clusters: [projects/p/locations/us/clusters/main]}]", "RUNNING",
+			[]string{"RECONCILING", "DEGRADED"}, []string{"STOPPING", "ERROR"}, []string{"PROVISIONING"}},
+		{"aks: [{subscriptions: [s]}]", "aks: [{clusters: [" + aksID + "]}]", "Succeeded",
+			[]string{"Failed"}, []string{"Deleting"}, []string{"Creating"}},
+	} {
+		for _, source := range []string{tc.searched, tc.listed} {
+			discovery := "discovery: {" + source + "}"
+			path := filepath.Join(t.TempDir(), "kubeconfig")
+			faults.status = tc.ready
+			before, err := rerun(t, path, discovery, handler)
+			if err != nil || len(before.Contexts) != 1 {
+				t.Fatalf("%s: %s, %v", source, names(before), err)
+			}
+			known, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, faults.status = range slices.Concat(tc.used, tc.kept) {
+				if _, err := rerun(t, path, discovery, handler); err != nil {
+					t.Errorf("%s, known and %s: %v", source, faults.status, err)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, known) {
+					t.Errorf("%s, known and %s: the kubeconfig changed: %v", source, faults.status, err)
+				}
+			}
+			for _, faults.status = range slices.Concat(tc.kept, tc.ignored) {
+				// Not a failed search, but there is nothing to write.
+				if _, err := run(t, discovery, handler); err == nil || !strings.Contains(err.Error(), "no clusters found that clusterFilter selects") {
+					t.Errorf("%s, new and %s: %v", source, faults.status, err)
+				}
+			}
+		}
+	}
+	// Deleted between being listed and being read.
+	faults.status = "Vanished"
+	if _, err := run(t, "discovery: {aks: [{subscriptions: [s], allowEmpty: true}]}", handler); err == nil || strings.Contains(err.Error(), "failed") {
+		t.Errorf("vanished AKS cluster: %v", err)
 	}
 }
 

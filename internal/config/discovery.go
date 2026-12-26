@@ -75,7 +75,7 @@ type GKESource struct {
 	Scopes []string `yaml:"scopes"`
 	// AccountFilter selects from the projects that are not listed in Projects.
 	AccountFilter *filter.Accounts `yaml:"accountFilter"`
-	// Endpoint is "ip" (default) or "dns".
+	// Endpoint is "dns", "ip", or "auto" (default) for DNS if the cluster allows it, or else IP.
 	Endpoint   string `yaml:"endpoint"`
 	AllowEmpty bool   `yaml:"allowEmpty"`
 }
@@ -197,10 +197,10 @@ func (d *DiscoveryConfig) applyDefaults() error {
 			}
 		}
 		if s.Endpoint == "" {
-			s.Endpoint = "ip"
+			s.Endpoint = "auto"
 		}
-		if s.Endpoint != "ip" && s.Endpoint != "dns" {
-			return fmt.Errorf("discovery.gke[%d]: invalid endpoint %q: must be ip or dns", i, s.Endpoint)
+		if s.Endpoint != "auto" && s.Endpoint != "dns" && s.Endpoint != "ip" {
+			return fmt.Errorf("discovery.gke[%d]: invalid endpoint %q: must be auto, dns or ip", i, s.Endpoint)
 		}
 	}
 	return nil

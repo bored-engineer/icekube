@@ -30,7 +30,21 @@ type cluster struct {
 	ca     []byte   // empty for publicly trusted certificates
 	login  []string // arguments of "icekube token" with the identity to use
 	meta   cloudauth.Metadata
+	// state decides whether to use the cluster. Only name and meta matter otherwise.
+	state state
 }
+
+type state int
+
+const (
+	usable state = iota
+	// starting clusters are being created and cannot be used yet.
+	starting
+	// ending clusters are being deleted or are broken for good. They are not added, but
+	// stay if they are known, since a missing cluster counts as removed and deleting one
+	// can take long or fail.
+	ending
+)
 
 // finder holds the endpoints that tests replace.
 type finder struct {
@@ -158,8 +172,14 @@ func (f *finder) search(ctx context.Context, d config.DiscoveryConfig) result {
 func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi.Config) (*clientcmdapi.Config, error) {
 	out := clientcmdapi.NewConfig()
 	seen := make(map[string]bool)
+	isEnding := make(map[string]bool)
 	excluded, kept := 0, 0
 	for _, c := range found.clusters {
+		if c.state != usable {
+			isEnding[c.name] = isEnding[c.name] || c.state == ending
+			f.logger.Info("not adding a cluster that is being created or deleted", "context", c.name)
+			continue
+		}
 		if seen[c.name] {
 			f.logger.Warn("cluster found more than once; using the first source", "context", c.name)
 			continue
@@ -200,14 +220,18 @@ func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi
 			continue
 		}
 		meta, _ := cloudauth.MetadataOf(c) // without it, the cluster is kept if anything failed
-		if !found.mayStillExist(meta) {
+		if !isEnding[name] && !found.mayStillExist(meta) {
 			continue
 		}
 		if selected, err := cfg.MatchCluster(name, old.Cluster, c); err == nil && !selected {
 			continue
 		}
 		kept++
-		f.logger.Warn("keeping a cluster that could not be checked", "context", name)
+		if isEnding[name] {
+			f.logger.Info("keeping a cluster until it is deleted", "context", name)
+		} else {
+			f.logger.Warn("keeping a cluster that could not be checked", "context", name)
+		}
 		out.Clusters[old.Cluster], out.Contexts[name] = c, old
 		if _, ok := out.AuthInfos[old.AuthInfo]; !ok {
 			out.AuthInfos[old.AuthInfo] = user

@@ -128,7 +128,7 @@ func (f *finder) listedEKS(ctx context.Context, id string, s config.EKSSource, r
 	}
 	out.searched = append(out.searched, where)
 	if c == nil {
-		f.logger.Warn("listed cluster does not exist or is still being created", "id", id)
+		f.logger.Warn("listed cluster does not exist", "id", id)
 		return out
 	}
 	out.clusters = append(out.clusters, *c)
@@ -263,7 +263,7 @@ func regionClusters(ctx context.Context, region, externalID string, roles []stri
 	return out
 }
 
-// describeEKS returns nothing for clusters that do not exist anymore or not yet.
+// describeEKS returns nothing if the cluster does not exist anymore.
 func describeEKS(ctx context.Context, client *eks.Client, name, region, externalID string, roles []string) (*cluster, error) {
 	resp, err := client.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String(name)})
 	var gone *ekstypes.ResourceNotFoundException
@@ -274,23 +274,34 @@ func describeEKS(ctx context.Context, client *eks.Client, name, region, external
 		return nil, err
 	}
 	c := resp.Cluster
-	if c == nil || c.Endpoint == nil || c.CertificateAuthority == nil || c.CertificateAuthority.Data == nil {
-		return nil, nil
+	if c == nil {
+		return nil, errors.New("empty response")
 	}
 	id, err := arn.Parse(aws.ToString(c.Arn))
 	if err != nil {
 		return nil, err
 	}
 	out := &cluster{
-		name:   fmt.Sprintf("aws/%s/%s/%s", id.AccountID, region, name),
-		server: *c.Endpoint,
-		login:  []string{"eks"},
+		name:  fmt.Sprintf("aws/%s/%s/%s", id.AccountID, region, name),
+		login: []string{"eks"},
 		meta: cloudauth.Metadata{Provider: "eks", ID: id.String(), Account: id.AccountID,
 			Location: region, Name: name, Tags: c.Tags},
 	}
 	if c.CreatedAt != nil {
 		out.meta.CreatedAt = c.CreatedAt.UTC().Format(time.RFC3339)
 	}
+	switch c.Status {
+	case ekstypes.ClusterStatusCreating, ekstypes.ClusterStatusPending:
+		out.state = starting
+		return out, nil
+	case ekstypes.ClusterStatusDeleting, ekstypes.ClusterStatusFailed:
+		out.state = ending
+		return out, nil
+	}
+	if c.Endpoint == nil || c.CertificateAuthority == nil || c.CertificateAuthority.Data == nil {
+		return nil, fmt.Errorf("the cluster is %s but has no endpoint", c.Status)
+	}
+	out.server = *c.Endpoint
 	if out.ca, err = decodeCA(*c.CertificateAuthority.Data); err != nil {
 		return nil, err
 	}

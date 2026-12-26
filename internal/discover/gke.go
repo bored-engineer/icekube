@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -210,13 +211,48 @@ func (f *finder) projectsWithClusters(ctx context.Context, tokens oauth2.TokenSo
 }
 
 type gkeCluster struct {
-	Name, Location, SelfLink, Endpoint, CreateTime string
+	Name, Location, SelfLink, Status, Endpoint, CreateTime string
 
 	ResourceLabels              map[string]string
 	MasterAuth                  struct{ ClusterCaCertificate string }
 	ControlPlaneEndpointsConfig struct {
-		DNSEndpointConfig struct{ Endpoint string }
+		DNSEndpointConfig struct {
+			Endpoint             string // also present if users may not use it
+			AllowExternalTraffic bool
+		}
+		IPEndpointsConfig struct{ Enabled *bool }
 	}
+}
+
+func (c gkeCluster) state() state {
+	switch c.Status {
+	case "PROVISIONING":
+		return starting
+	case "STOPPING", "ERROR": // Google deletes the latter by itself.
+		return ending
+	}
+	return usable
+}
+
+// useDNS chooses between the endpoints that the cluster offers. The one for DNS is on
+// Google's frontend, so it does not need a network connection to the cluster. The choice
+// only depends on the settings of the cluster, as any change restarts its streams.
+func (c gkeCluster) useDNS(want string) (bool, error) {
+	endpoints := c.ControlPlaneEndpointsConfig
+	dns := endpoints.DNSEndpointConfig.AllowExternalTraffic && endpoints.DNSEndpointConfig.Endpoint != ""
+	_, err := netip.ParseAddr(c.Endpoint)
+	ip := err == nil && (endpoints.IPEndpointsConfig.Enabled == nil || *endpoints.IPEndpointsConfig.Enabled)
+	switch {
+	case want != "ip" && dns:
+		return true, nil
+	case want != "dns" && ip:
+		return false, nil
+	case want == "auto":
+		return false, errors.New("the cluster has neither a DNS endpoint that allows external traffic nor an IP endpoint")
+	case want == "dns":
+		return false, errors.New("the cluster has no DNS endpoint that allows external traffic")
+	}
+	return false, errors.New("the cluster has no IP endpoint")
 }
 
 // projectClusters accepts that the GKE API is disabled if the number of the project
@@ -261,9 +297,6 @@ func (f *finder) projectClusters(ctx context.Context, tokens oauth2.TokenSource,
 		}
 	}
 	for _, c := range resp.Clusters {
-		if c.Endpoint == "" {
-			continue // still being created
-		}
 		entry, err := newGKECluster(c, where.account, s)
 		if err != nil {
 			out.fail(scope{provider: "gke", account: where.account, location: c.Location, name: c.Name}, err)
@@ -280,8 +313,8 @@ func (f *finder) listedGKE(ctx context.Context, tokens oauth2.TokenSource, id st
 	where := scope{provider: "gke", account: parts[1], location: parts[3], name: parts[5]}
 	var c gkeCluster
 	err := f.getGoogle(ctx, tokens, f.gke+"/v1/"+id, &c)
-	if errors.Is(err, errNotFound) || err == nil && c.Endpoint == "" {
-		f.logger.Warn("listed cluster does not exist or is still being created", "id", id)
+	if errors.Is(err, errNotFound) {
+		f.logger.Warn("listed cluster does not exist", "id", id)
 		out.searched = append(out.searched, where)
 		return out
 	}
@@ -301,9 +334,8 @@ func (f *finder) listedGKE(ctx context.Context, tokens oauth2.TokenSource, id st
 
 func newGKECluster(c gkeCluster, project string, s config.GKESource) (cluster, error) {
 	out := cluster{
-		name:   fmt.Sprintf("gcp/%s/%s/%s", project, c.Location, c.Name),
-		server: "https://" + c.Endpoint,
-		login:  []string{"gke"},
+		name:  fmt.Sprintf("gcp/%s/%s/%s", project, c.Location, c.Name),
+		login: []string{"gke"},
 		meta: cloudauth.Metadata{Provider: "gke", Account: project, Location: c.Location, Name: c.Name,
 			ID:        fmt.Sprintf("projects/%s/locations/%s/clusters/%s", project, c.Location, c.Name),
 			CreatedAt: c.CreateTime, Tags: c.ResourceLabels},
@@ -311,15 +343,19 @@ func newGKECluster(c gkeCluster, project string, s config.GKESource) (cluster, e
 	if s.ImpersonateServiceAccount != "" {
 		out.login = append(out.login, "--impersonate-service-account", s.ImpersonateServiceAccount)
 	}
-	if s.Endpoint == "dns" {
-		host := c.ControlPlaneEndpointsConfig.DNSEndpointConfig.Endpoint
-		if host == "" {
-			return out, errors.New("the cluster has no DNS endpoint")
-		}
-		out.server = "https://" + host
+	if out.state = c.state(); out.state != usable {
 		return out, nil
 	}
-	var err error
+	dns, err := c.useDNS(s.Endpoint)
+	if err != nil {
+		return out, err
+	}
+	if dns {
+		// Its certificate is publicly trusted.
+		out.server = "https://" + c.ControlPlaneEndpointsConfig.DNSEndpointConfig.Endpoint
+		return out, nil
+	}
+	out.server = "https://" + c.Endpoint
 	out.ca, err = decodeCA(c.MasterAuth.ClusterCaCertificate)
 	return out, err
 }
