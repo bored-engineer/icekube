@@ -743,9 +743,10 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 	log := r.logger.With("cluster", entry.Name, "resource", rc.Resource, "group", rc.Group, "version", rc.Version)
 	ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 
-	backoff := time.Second
 	maxBackoff := cmp.Or(r.cfg.MaxStreamBackoff, config.DefaultMaxStreamBackoff)
 	maxClusterBackoff := cmp.Or(r.cfg.MaxClusterBackoff, config.DefaultMaxClusterBackoff)
+	backoff := min(time.Second, maxBackoff)
+	failures := 0 // since the stream last ran healthily
 	for {
 		if ctx.Err() != nil {
 			return
@@ -755,29 +756,33 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		if ctx.Err() != nil {
 			return
 		}
-		// Reset backoff if the stream ran healthily before encountering a transient error.
 		if time.Since(started) >= 30*time.Second {
-			backoff = time.Second
+			backoff, failures = min(time.Second, maxBackoff), 0
 		}
 		if errors.Is(err, errSchemaChanged) {
 			log.Info("cluster openapi schema changed; restarting stream")
-			backoff = time.Second
+			backoff, failures = min(time.Second, maxBackoff), 0
 			continue
 		}
+		failures++
+		wait := backoff
 		if errors.Is(err, icebergstore.ErrDayClosed) {
 			log.Info("day closed for daily snapshot; restarting stream from checkpoint", "err", err)
-			backoff = time.Second
-			continue
-		}
-		if errors.Is(err, icebergstore.ErrFenced) {
+			if failures == 1 {
+				continue
+			}
+			// The clock of this worker may be too far behind for any row to be accepted.
+			r.recordErrorIfNeeded(ctx, entry.Name, rc, "commit", err)
+		} else if errors.Is(err, icebergstore.ErrFenced) {
 			log.Warn("fenced by another owner; backing off", "err", err)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "commit", err)
 		} else if err != nil {
 			reason, httpStatus := classifyError(err)
-			if reason == "timeout" || httpStatus == 401 || httpStatus == 403 {
-				backoff = max(backoff, maxClusterBackoff)
+			// Once can be a token that just expired or a dropped connection.
+			if failures > 1 && (reason == "timeout" || httpStatus == 401 || httpStatus == 403) {
+				wait = max(wait, maxClusterBackoff)
 			}
-			log.Error("stream loop error; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
+			log.Error("stream loop error; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", wait)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "stream", err)
 			if r.failingPersistently(entry.Name, rc) {
 				r.enforceStaleTTL(ctx, entry.Name, []config.ResourceConfig{rc})
@@ -786,11 +791,9 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(jitteredBackoff(backoff)):
+		case <-time.After(jitteredBackoff(wait)):
 		}
-		if backoff < maxBackoff {
-			backoff = min(2*backoff, maxBackoff)
-		}
+		backoff = min(2*backoff, maxBackoff)
 	}
 }
 
@@ -875,6 +878,9 @@ func (r *Runner) recordErrorIfNeeded(ctx context.Context, cluster string, rc con
 func classifyError(err error) (reason string, httpStatus int32) {
 	if errors.Is(err, icebergstore.ErrFenced) {
 		return "fenced", 0
+	}
+	if errors.Is(err, icebergstore.ErrDayClosed) {
+		return "day_closed", 0
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout", 0

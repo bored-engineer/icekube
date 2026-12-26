@@ -454,3 +454,50 @@ func TestExpiredListIsRetriedWithoutPaging(t *testing.T) {
 		})
 	}
 }
+
+// A single rejected or slow request, e.g. because a token just expired, must not stop a
+// stream for as long as a cluster that keeps failing.
+func TestOnlyRepeatedRejectionsBackOffLong(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rejected int32
+	}{"once": {1}, "always": {1 << 30}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newTestRunner(t, icebergstore.NewStore(newTestCatalog(t)), "append")
+			f := &fakeCluster{rv: "100"}
+			f.watch = func(w http.ResponseWriter, req *http.Request) {
+				if f.watches.Load() <= tc.rejected {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				holdWatch(w, req)
+			}
+			entry := f.start(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			r.runStreamLoop(ctx, entry, r.cfg.Resources[0])
+			// The second rejection in a row waits for maxClusterBackoff.
+			if n := f.watches.Load(); n != 2 {
+				t.Fatalf("%d watches in 5s, want 2", n)
+			}
+		})
+	}
+}
+
+// If the clock of the worker is far behind, its rows are always in a closed day.
+func TestPersistentlyClosedDayBacksOff(t *testing.T) {
+	s := icebergstore.NewStore(newTestCatalog(t))
+	r := newTestRunner(t, s, "append")
+	ensurePods(t, s, true)
+	if err := s.CloseDays(t.Context(), podsIdent, time.Now().Add(time.Hour).UnixMicro()); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeCluster{rv: "100", initial: []string{jsonWatchEvent("ADDED", "p", "50", "n")}}
+	entry := f.start(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r.runStreamLoop(ctx, entry, r.cfg.Resources[0])
+	if n := f.resyncs.Load(); n < 2 || n > 4 {
+		t.Fatalf("%d resyncs in 3s", n)
+	}
+}

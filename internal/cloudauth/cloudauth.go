@@ -51,6 +51,14 @@ the kubeconfig sets provideClusterInfo. Several --role-arn are assumed one after
 	// EKS accepts tokens for 15 minutes.
 	eksTokenLifetime = 14 * time.Minute
 
+	// credentialsWindow is how long before they expire AWS credentials are replaced. The
+	// tokens that they sign expire with them, and should not do so within seconds.
+	credentialsWindow = 5 * time.Minute
+
+	// expiryLeeway makes up for the time that a request takes: client-go uses a token
+	// until the very moment that it expires.
+	expiryLeeway = 10 * time.Second
+
 	requestTimeout = 15 * time.Second
 )
 
@@ -59,7 +67,14 @@ type tokenFunc func(context.Context) (*oauth2.Token, error)
 func (f tokenFunc) Token() (*oauth2.Token, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	return f(ctx)
+	token, err := f(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if token.Expiry.IsZero() {
+		return token, nil
+	}
+	return &oauth2.Token{AccessToken: token.AccessToken, Expiry: token.Expiry.Add(-expiryLeeway)}, nil
 }
 
 // New returns the source of tokens described by the arguments of "icekube token" and the
@@ -204,6 +219,7 @@ func AWSConfig(ctx context.Context, region, externalID string, roles ...string) 
 	}
 	cfg, err := awsConfigs.get(login, func() (aws.Config, error) {
 		return awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(login), func(o *awsconfig.LoadOptions) error {
+			o.CredentialsCacheOptions = replaceEarly
 			if os.Getenv("AWS_MAX_ATTEMPTS") == "" {
 				o.RetryMaxAttempts = 5 // instead of 3, as many clusters share the rate limits
 			}
@@ -264,6 +280,8 @@ func AWSPartition(region string) string {
 	return "aws"
 }
 
+func replaceEarly(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = credentialsWindow }
+
 func assumeFirstRole(cfg aws.Config, role, externalID string) (aws.Config, error) {
 	token, err := awsToken()
 	if err != nil {
@@ -278,7 +296,7 @@ func assumeFirstRole(cfg aws.Config, role, externalID string) (aws.Config, error
 	}
 	web := stscreds.NewWebIdentityRoleProvider(sts.NewFromConfig(cfg), role, stscreds.IdentityTokenFile(token))
 	cfg = cfg.Copy()
-	cfg.Credentials = aws.NewCredentialsCache(web)
+	cfg.Credentials = aws.NewCredentialsCache(web, replaceEarly)
 	return cfg, nil
 }
 
@@ -289,7 +307,7 @@ func assumeRole(cfg aws.Config, role, externalID string) aws.Config {
 		}
 	})
 	cfg = cfg.Copy()
-	cfg.Credentials = aws.NewCredentialsCache(provider)
+	cfg.Credentials = aws.NewCredentialsCache(provider, replaceEarly)
 	return cfg
 }
 
@@ -299,7 +317,14 @@ func eksToken(ctx context.Context, cluster, region, externalID string, roles []s
 	if err != nil {
 		return nil, fmt.Errorf("load AWS config: %w", err)
 	}
-	now := time.Now()
+	expiry := time.Now().Add(eksTokenLifetime)
+	creds, err := cfg.Credentials.Retrieve(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get AWS credentials for %s: %w", cluster, err)
+	}
+	if creds.CanExpire && creds.Expires.Before(expiry) {
+		expiry = creds.Expires
+	}
 	req, err := sts.NewPresignClient(sts.NewFromConfig(cfg)).PresignGetCallerIdentity(ctx, &sts.GetCallerIdentityInput{},
 		func(o *sts.PresignOptions) {
 			o.ClientOptions = append(o.ClientOptions, func(o *sts.Options) {
@@ -317,7 +342,7 @@ func eksToken(ctx context.Context, cluster, region, externalID string, roles []s
 	}
 	return &oauth2.Token{
 		AccessToken: "k8s-aws-v1." + base64.RawURLEncoding.EncodeToString([]byte(req.URL)),
-		Expiry:      now.Add(eksTokenLifetime),
+		Expiry:      expiry,
 	}, nil
 }
 

@@ -389,6 +389,9 @@ func (c *Config) ApplyDefaults() error {
 	if err := checkTableProperties(c.TableProperties); err != nil {
 		return err
 	}
+	if err := checkCompressionLevel(c.TableProperties); err != nil {
+		return err
+	}
 	if err := c.Discovery.applyDefaults(); err != nil {
 		return err
 	}
@@ -438,6 +441,9 @@ func (c *Config) ApplyDefaults() error {
 			return fmt.Errorf("resource[%d]: dailySnapshot requires mode append and partitionByDay", i)
 		}
 		if err := checkTableProperties(r.TableProperties); err != nil {
+			return fmt.Errorf("resource[%d]: %w", i, err)
+		}
+		if err := checkCompressionLevel(c.TablePropertiesOf(r.EffectiveTableIdent(c.Catalog.Namespace))); err != nil {
 			return fmt.Errorf("resource[%d]: %w", i, err)
 		}
 		if r.FlushInterval <= 0 {

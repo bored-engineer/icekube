@@ -33,6 +33,8 @@ resources:
 		"write.target-file-size-bytes: 512MB":        "positive integer",
 		"write.parquet.row-group-size-bytes: 0":      "positive integer",
 		"write.parquet.compression-codec: zstandard": "one of",
+		"write.parquet.compression-level: high":      "integer",
+		"write.parquet.compression-level: 23":        "between -5 and 22 for zstd",
 		"icekube.mode: upsert":                       "cannot be set",
 		"format-version: 3":                          "cannot be set",
 	} {
@@ -43,6 +45,17 @@ resources:
 			if _, err := Load(tempFile(t, content)); err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: err=%v, want %q", props, err, want)
 			}
+		}
+	}
+}
+
+// The level may be set for all tables, and the codec for one of them.
+func TestCompressionLevelOfInheritedCodec(t *testing.T) {
+	for level, want := range map[string]string{"9": "", "-1": "", "15": "resource[0]: tableProperties: invalid write.parquet.compression-level 15: must be between 0 and 11 for brotli"} {
+		_, err := Load(tempFile(t, "tableProperties: {write.parquet.compression-level: "+level+"}\n"+
+			"resources: [{version: v1, resource: pods, tableProperties: {write.parquet.compression-codec: brotli}}]\n"))
+		if (want == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("level %s: err=%v, want %q", level, err, want)
 		}
 	}
 }

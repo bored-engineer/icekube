@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
@@ -24,6 +25,29 @@ var positiveProperties = []string{
 }
 
 var parquetCodecs = []string{"zstd", "gzip", "snappy", "brotli", "lz4_raw", "uncompressed"}
+
+// compressionLevels are the ranges of the codecs that have levels. Everywhere, -1 stands for
+// the default.
+var compressionLevels = map[string][2]int{"zstd": {-5, 22}, "gzip": {-3, 9}, "brotli": {0, 11}}
+
+// checkCompressionLevel validates the level in all properties of a table, since the codec
+// that it is for may be set elsewhere. Every write would fail with an invalid one.
+func checkCompressionLevel(props map[string]string) error {
+	value, ok := props[table.ParquetCompressionLevelKey]
+	if !ok {
+		return nil
+	}
+	level, err := strconv.Atoi(value)
+	if err != nil {
+		return fmt.Errorf("tableProperties: invalid %s %q: must be an integer", table.ParquetCompressionLevelKey, value)
+	}
+	codec := strings.ToLower(cmp.Or(props[table.ParquetCompressionKey], table.ParquetCompressionDefault))
+	if limits, ok := compressionLevels[codec]; ok && level != -1 && (level < limits[0] || level > limits[1]) {
+		return fmt.Errorf("tableProperties: invalid %s %d: must be between %d and %d for %s",
+			table.ParquetCompressionLevelKey, level, limits[0], limits[1], codec)
+	}
+	return nil
+}
 
 // checkTableProperties validates props, and writes whole numbers without an exponent, which
 // Helm adds to large ones.

@@ -112,6 +112,10 @@ func TestSetupPrefersNativeCredentials(t *testing.T) {
 
 // fakeSTS knows who assumed which role with what.
 func fakeSTS(t *testing.T) *[]string {
+	return fakeSTSFor(t, time.Hour)
+}
+
+func fakeSTSFor(t *testing.T, lifetime time.Duration) *[]string {
 	t.Helper()
 	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +128,7 @@ func fakeSTS(t *testing.T) *[]string {
 		}
 		calls = append(calls, strings.TrimSpace(caller+" -> "+role+" "+r.Form.Get("ExternalId")))
 		fmt.Fprintf(w, `<%[1]sResponse><%[1]sResult><Credentials><AccessKeyId>as-%[2]s</AccessKeyId><SecretAccessKey>x</SecretAccessKey><SessionToken>x</SessionToken><Expiration>%[3]s</Expiration></Credentials></%[1]sResult></%[1]sResponse>`,
-			action, role, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+			action, role, time.Now().Add(lifetime).UTC().Format(time.RFC3339))
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("AWS_ENDPOINT_URL", srv.URL)
@@ -173,6 +177,38 @@ func TestAWSTokenAssumesRoles(t *testing.T) {
 				t.Errorf("calls %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// A token is worthless once the credentials that signed it expired, however long EKS would
+// accept it otherwise.
+func TestEKSTokenExpiresWithCredentials(t *testing.T) {
+	for _, base := range []string{"", "pod"} {
+		cleanEnv(t)
+		lifetime := 15 * time.Minute // what STS uses unless asked for something else
+		calls := fakeSTSFor(t, lifetime)
+		var cfg Config
+		cfg.TokenDir, cfg.AWS.RoleARN = tokens(t, "aws"), base
+		setup(t, cfg)
+		args := []string{"eks", "--cluster", "c", "--region", "us-east-1"}
+		if base == "" {
+			args = append(args, "--role-arn", "org")
+		}
+		source, err := New(args, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, err := source.Token()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// New credentials are requested early, so that tokens never last just seconds.
+		if left := time.Until(token.Expiry); left < 5*time.Minute || left > lifetime-credentialsWindow {
+			t.Errorf("base %q: token expires in %v, credentials in %v", base, left, lifetime)
+		}
+		if _, err := source.Token(); err != nil || len(*calls) != 1 {
+			t.Errorf("base %q: calls %q, err %v", base, *calls, err)
+		}
 	}
 }
 
