@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -40,6 +41,10 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters 
 	}
 	if len(rawCfg.Contexts) == 0 {
 		return nil, nil, fmt.Errorf("kubeconfig %s contains no contexts", path)
+	}
+	// Like kubectl, resolve relative file paths against the kubeconfig's directory.
+	if err := clientcmd.ResolveLocalPaths(rawCfg); err != nil {
+		return nil, nil, fmt.Errorf("resolve paths in kubeconfig %s: %w", path, err)
 	}
 
 	out := make(map[string]ClusterEntry, len(rawCfg.Contexts))
@@ -158,6 +163,8 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 		return fmt.Errorf("hash initial kubeconfig %s: %w", w.Path, err)
 	}
 	var lastGood map[string]ClusterEntry
+	// lastInvalid holds the error of each currently invalid context.
+	var lastInvalid map[string]string
 	// load resolves the kubeconfig. A context that became invalid keeps its last
 	// known-good entry: dropping it would look like the cluster was removed, which
 	// tombstones all of its objects.
@@ -167,14 +174,19 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 			return nil, err
 		}
 		var errs []error
+		nowInvalid := make(map[string]string, len(invalid))
 		for name, ctxErr := range invalid {
+			nowInvalid[name] = ctxErr.Error()
 			errs = append(errs, ctxErr)
 			prev, known := lastGood[name]
 			if known {
 				clusters[name] = prev
 			}
-			logger.Error("invalid kubeconfig context", "path", w.Path, "context", name, "keeping_last_known_good", known, "err", ctxErr)
+			if lastInvalid[name] != ctxErr.Error() {
+				logger.Error("invalid kubeconfig context", "path", w.Path, "context", name, "keeping_last_known_good", known, "err", ctxErr)
+			}
 		}
+		lastInvalid = nowInvalid
 		if len(clusters) == 0 && len(errs) > 0 {
 			return nil, errors.Join(errs...)
 		}
@@ -208,10 +220,17 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 				"path", w.Path, "trigger", trigger, "err", err)
 			return
 		}
-		if h == lastHash {
+		changed := h != lastHash
+		if !changed && len(lastInvalid) == 0 {
 			return
 		}
+		// Files referenced by an invalid context may have been fixed even though the
+		// kubeconfig itself is unchanged.
+		prev := lastGood
 		clusters, err := load()
+		if !changed && (err != nil || sameClusters(prev, clusters)) {
+			return
+		}
 		if err != nil {
 			metrics.KubeconfigReloadsTotal.WithLabelValues("error").Inc()
 			logger.Error("invalid kubeconfig during reload; keeping last known-good config",
@@ -272,6 +291,10 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 			reload("sighup")
 		}
 	}
+}
+
+func sameClusters(a, b map[string]ClusterEntry) bool {
+	return maps.EqualFunc(a, b, func(x, y ClusterEntry) bool { return x.Fingerprint == y.Fingerprint })
 }
 
 func fileContentHash(path string) (string, error) {

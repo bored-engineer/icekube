@@ -11,6 +11,7 @@ shard:
   ordinal: 0
   count: 1
   # leaseNamespace: icekube
+  # leaseGroup: my-release # set if several icekube deployments share leaseNamespace
 
 flushInterval: 30s
 maxBatchBytes: 33554432 # 32 MiB

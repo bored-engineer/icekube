@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -99,6 +100,13 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 			if b, err := os.ReadFile(cloned.CertificateAuthority); err == nil {
 				cloned.CertificateAuthorityData = b
 			}
+		}
+		// The probe is written to a table; keep proxy credentials out of it.
+		if u, err := url.Parse(cloned.ProxyURL); err != nil {
+			cloned.ProxyURL = ""
+		} else if u.User != nil {
+			u.User = nil
+			cloned.ProxyURL = u.String()
 		}
 		nc = &NamedCluster{
 			Name:    clusterName,

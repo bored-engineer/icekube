@@ -2,19 +2,24 @@ package shard
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 )
 
 const peerLeaseLabelKey = "app.kubernetes.io/component"
 const peerLeaseLabelVal = "icekube-peer"
+const peerLeaseGroupKey = "app.kubernetes.io/instance"
+
+// abandonedAfter is how long after its last renewal a Lease is deleted.
+const abandonedAfter = time.Hour
 
 // LeasePeerDiscoverer maintains a heartbeat Kubernetes Lease for this worker pod
 // and periodically discovers live sibling worker pods for dynamic Rendezvous Hashing
@@ -22,6 +27,7 @@ const peerLeaseLabelVal = "icekube-peer"
 type LeasePeerDiscoverer struct {
 	Client        kubernetes.Interface
 	Namespace     string
+	Group         string // only Leases of the same group are peers; may be empty
 	Self          string
 	LeaseDuration time.Duration
 	RenewInterval time.Duration
@@ -46,6 +52,9 @@ func (d *LeasePeerDiscoverer) Run(ctx context.Context, onPeers func([]string)) e
 
 	var lastPeers []string
 	syncOnce := func() {
+		// A hung request must not outlast the Lease; give up and try again.
+		ctx, cancel := context.WithTimeout(ctx, renewInt)
+		defer cancel()
 		if err := d.renewSelf(ctx, leaseDur); err != nil {
 			logger.Warn("failed to renew peer heartbeat lease", "self", d.Self, "err", err)
 		}
@@ -83,6 +92,14 @@ func (d *LeasePeerDiscoverer) Run(ctx context.Context, onPeers func([]string)) e
 	}
 }
 
+func (d *LeasePeerDiscoverer) labels() map[string]string {
+	labels := map[string]string{peerLeaseLabelKey: peerLeaseLabelVal}
+	if d.Group != "" {
+		labels[peerLeaseGroupKey] = d.Group
+	}
+	return labels
+}
+
 func (d *LeasePeerDiscoverer) leaseName() string {
 	return "icekube-peer-" + d.Self
 }
@@ -98,7 +115,7 @@ func (d *LeasePeerDiscoverer) renewSelf(ctx context.Context, leaseDur time.Durat
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      d.leaseName(),
 				Namespace: d.Namespace,
-				Labels:    map[string]string{peerLeaseLabelKey: peerLeaseLabelVal},
+				Labels:    d.labels(),
 			},
 			Spec: coordinationv1.LeaseSpec{
 				HolderIdentity:       &d.Self,
@@ -114,6 +131,10 @@ func (d *LeasePeerDiscoverer) renewSelf(ctx context.Context, leaseDur time.Durat
 		return err
 	}
 
+	if existing.Labels == nil {
+		existing.Labels = make(map[string]string)
+	}
+	maps.Copy(existing.Labels, d.labels())
 	existing.Spec.HolderIdentity = &d.Self
 	existing.Spec.LeaseDurationSeconds = &durSec
 	existing.Spec.RenewTime = &now
@@ -123,7 +144,7 @@ func (d *LeasePeerDiscoverer) renewSelf(ctx context.Context, leaseDur time.Durat
 
 func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time.Duration) ([]string, error) {
 	list, err := d.Client.CoordinationV1().Leases(d.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: fmt.Sprintf("%s=%s", peerLeaseLabelKey, peerLeaseLabelVal),
+		LabelSelector: labels.SelectorFromSet(d.labels()).String(),
 	})
 	if err != nil {
 		return nil, err
@@ -141,6 +162,11 @@ func (d *LeasePeerDiscoverer) listLivePeers(ctx context.Context, defaultDur time
 		}
 		if now.Sub(l.Spec.RenewTime.Time) <= dur {
 			peers = append(peers, *l.Spec.HolderIdentity)
+		} else if now.Sub(l.Spec.RenewTime.Time) > max(abandonedAfter, dur) {
+			// Left behind by a pod that was killed; nothing else would remove it.
+			_ = d.Client.CoordinationV1().Leases(d.Namespace).Delete(ctx, l.Name, metav1.DeleteOptions{
+				Preconditions: &metav1.Preconditions{ResourceVersion: &l.ResourceVersion},
+			})
 		}
 	}
 	slices.Sort(peers)

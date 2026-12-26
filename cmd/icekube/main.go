@@ -42,8 +42,12 @@ func runCompact(args []string, logger *slog.Logger) {
 	minFiles := fs.Int("min-files", 2, "minimum data files per cluster required to trigger pure bin-pack compaction")
 	expireOlder := fs.Duration("expire-snapshots", 0, "expire Iceberg snapshots older than this duration (0 disables expiration)")
 	retainLast := fs.Int("retain-last", 1, "minimum number of recent snapshots to keep when expiring snapshots")
+	expireMetadata := fs.Duration("expire-metadata", 0, "delete unreferenced table metadata files older than this duration (0 disables)")
 	_ = fs.Parse(args)
 
+	// Compaction is not sharded. Without this, a random all-digit CronJob pod name
+	// suffix would be taken for an (out of range) StatefulSet ordinal.
+	_ = os.Setenv("SHARD_ORDINAL", "0")
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		logger.Error("failed to load config", "path", *cfgPath, "err", err)
@@ -65,12 +69,14 @@ func runCompact(args []string, logger *slog.Logger) {
 		MinFilesToCompact:        *minFiles,
 		ExpireSnapshotsOlderThan: *expireOlder,
 		RetainLastSnapshots:      *retainLast,
+		ExpireMetadataOlderThan:  *expireMetadata,
 		Logger:                   logger,
 	}
 
 	type compactTarget struct {
-		ident  table.Identifier
-		upsert bool
+		ident      table.Identifier
+		upsert     bool
+		expireOnly bool
 	}
 	targets := make([]compactTarget, 0, len(cfg.Resources)+2)
 	for _, rc := range cfg.Resources {
@@ -78,6 +84,14 @@ func runCompact(args []string, logger *slog.Logger) {
 			ident:  rc.EffectiveTableIdent(cfg.Catalog.Namespace),
 			upsert: rc.IsUpsert(),
 		})
+		if *archiveSuffix != "" && !rc.IsUpsert() {
+			// Archived days are written once as a unit, so they need no compaction, but
+			// every archived (cluster, day) adds a snapshot.
+			targets = append(targets, compactTarget{
+				ident:      compactor.ArchiveTableIdent(rc.EffectiveTableIdent(cfg.Catalog.Namespace), *archiveSuffix),
+				expireOnly: true,
+			})
+		}
 	}
 	// Also compact & maintain append-only metadata tables (icekube_clusters, icekube_errors).
 	targets = append(targets,
@@ -88,6 +102,7 @@ func runCompact(args []string, logger *slog.Logger) {
 	var failed bool
 	for _, tgt := range targets {
 		tblOpts := opts
+		tblOpts.ExpireOnly = tgt.expireOnly
 		if tgt.upsert {
 			// Upsert tables hold live state only; skip CDC daily archival and row retention pruning.
 			tblOpts.ArchiveSuffix = ""
@@ -110,6 +125,7 @@ func runCompact(args []string, logger *slog.Logger) {
 			"days_archived", stats.DaysArchived,
 			"rows_archived", stats.RowsArchived,
 			"snapshots_expired", stats.SnapshotsExpired,
+			"metadata_deleted", stats.MetadataDeleted,
 		)
 	}
 	if failed {
@@ -196,6 +212,7 @@ func runStream(args []string, logger *slog.Logger) {
 		r.SetLeaseDiscoverer(&shard.LeasePeerDiscoverer{
 			Client:    kubeClient,
 			Namespace: cfg.Shard.LeaseNamespace,
+			Group:     cfg.Shard.LeaseGroup,
 			Self:      cfg.Owner,
 			Logger:    logger,
 		})

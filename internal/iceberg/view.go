@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -30,11 +31,52 @@ func CurrentStateViewIdent(sourceTable table.Identifier) table.Identifier {
 // projects the exact live state of an append-only icekube resource table,
 // ordering each (__cluster, __uid) by numeric __rv DESC (then __ts DESC) and excluding deleted objects.
 func CurrentStateSelectSQL(sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
-	src := strings.Join(sourceTable, ".")
+	return currentStateSelectSQL("ansi", sourceTable, tblSchema)
+}
+
+var plainIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// reservedWords are SQL keywords that at least one supported dialect does not
+// accept as an unquoted column name.
+var reservedWords = map[string]bool{}
+
+func init() {
+	for _, w := range strings.Fields(`all alter analyse analyze and anti any array as asc asymmetric authorization
+		between both by case cast check collate column constraint create cross cube current_catalog current_date
+		current_path current_role current_schema current_time current_timestamp current_user deallocate default
+		deferrable delete desc describe distinct do drop else end escape except execute exists extract false
+		fetch filter for foreign from full grant group grouping having in initially inner insert intersect into
+		is join json_array json_exists json_object json_query json_table json_value lambda lateral leading left
+		like limit listagg localtime localtimestamp minus natural normalize not null offset on only or order
+		outer overlaps pivot placing prepare primary qualify recursive references returning right rollup select
+		semi session_user show skip some summarize symmetric table then time to trailing trim true uescape
+		union unique unknown unnest unpivot user using values variadic when where window with within`) {
+		reservedWords[w] = true
+	}
+}
+
+// quoteIdent quotes name for dialect if it cannot be used as is.
+func quoteIdent(dialect, name string) string {
+	if plainIdent.MatchString(name) && !reservedWords[strings.ToLower(name)] {
+		return name
+	}
+	quote := `"`
+	if dialect == "spark" {
+		quote = "`"
+	}
+	return quote + strings.ReplaceAll(name, quote, quote+quote) + quote
+}
+
+func currentStateSelectSQL(dialect string, sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
+	parts := make([]string, len(sourceTable))
+	for i, part := range sourceTable {
+		parts[i] = quoteIdent(dialect, part)
+	}
+	src := strings.Join(parts, ".")
 	if tblSchema != nil && len(tblSchema.Fields()) > 0 {
 		cols := make([]string, 0, len(tblSchema.Fields()))
 		for _, f := range tblSchema.Fields() {
-			cols = append(cols, f.Name)
+			cols = append(cols, quoteIdent(dialect, f.Name))
 		}
 		colList := strings.Join(cols, ", ")
 		return fmt.Sprintf(`SELECT %s
@@ -111,9 +153,21 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Id
 	if !ok {
 		return nil
 	}
-	// Streams for several clusters may refresh the same view concurrently.
+	// Streams for several clusters may evolve the table and refresh its view
+	// concurrently. Always use the latest table schema, and check again afterwards,
+	// so that a slower stream does not leave the view without newer columns.
 	for attempt := 0; attempt < maxCommitRetries; attempt++ {
-		if err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema); !errors.Is(err, table.ErrCommitFailed) {
+		tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
+		if loadErr != nil {
+			return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
+		}
+		latest := tbl.Schema()
+		if attempt > 0 && err == nil && latest.Equals(tblSchema) {
+			return nil
+		}
+		tblSchema = latest
+		err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema)
+		if err != nil && !errors.Is(err, table.ErrCommitFailed) {
 			return err
 		}
 	}
@@ -125,10 +179,9 @@ func currentStateViewVersion(id int64, schemaID int, sourceTable table.Identifie
 	if len(sourceTable) >= 2 {
 		defaultNS = sourceTable[:len(sourceTable)-1]
 	}
-	selectSQL := CurrentStateSelectSQL(sourceTable, tblSchema)
 	reprs := make([]view.Representation, 0, 4)
 	for _, dialect := range []string{"ansi", "trino", "spark", "duckdb"} {
-		reprs = append(reprs, view.NewRepresentation(view.Representation{Dialect: dialect, SQL: selectSQL}))
+		reprs = append(reprs, view.NewRepresentation(view.Representation{Dialect: dialect, SQL: currentStateSelectSQL(dialect, sourceTable, tblSchema)}))
 	}
 	return view.NewVersion(id, schemaID, reprs, defaultNS,
 		view.WithVersionSummary(view.VersionSummary{viewEngineKey: viewEngineName}),
@@ -152,8 +205,9 @@ func updateCurrentStateView(
 		return fmt.Errorf("load view %v: %w", viewIdent, err)
 	}
 	cur := existing.CurrentVersion()
-	selectSQL := CurrentStateSelectSQL(sourceTable, tblSchema)
-	upToDate := !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool { return r.SQL != selectSQL })
+	upToDate := !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
+		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema)
+	})
 	if upToDate || cur.Summary[viewEngineKey] != viewEngineName {
 		return nil
 	}

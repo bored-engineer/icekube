@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -27,12 +28,19 @@ const (
 	acceptProtobufFirst = "application/vnd.kubernetes.protobuf, application/json;q=0.9"
 	acceptJSONOnly      = "application/json"
 	defaultListPageSize = 500
-	maxListPageRetries  = 3
+
+	acceptMetadataOnly     = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json;q=0.9"
+	acceptMetadataListOnly = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9"
+	maxListPageRetries     = 3
 )
 
 // ErrGone is returned by WatchFrom when the Kubernetes API server responds with
 // 410 Gone (the requested resourceVersion has been compacted from etcd).
 var ErrGone = errors.New("kubernetes watch resourceVersion expired (410 Gone)")
+
+// ErrListExpired is returned by ListAll when the snapshot being paged through was
+// compacted before the last page. Items already delivered must be discarded.
+var ErrListExpired = errors.New("kubernetes list continue token expired (410 Gone)")
 
 // HTTPError represents a non-200 HTTP response from a Kubernetes API server.
 type HTTPError struct {
@@ -54,6 +62,12 @@ type StreamClient struct {
 	preferJSON      bool
 	listPageTimeout time.Duration
 	watchTimeout    time.Duration
+	watchGrace      time.Duration // how long past watchTimeout a server may keep a watch open
+	onWatchOpen     func()
+	unpaged         bool
+
+	clusterUIDOnce sync.Once
+	clusterUID     string
 }
 
 // NewStreamClient constructs a StreamClient from a Kubernetes rest.Config.
@@ -62,13 +76,84 @@ func NewStreamClient(cfg *rest.Config, preferJSON bool) (*StreamClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build http client: %w", err)
 	}
+	// Like client-go, accept a server without a scheme ("host:port").
+	base, _, err := rest.DefaultServerUrlFor(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("parse server %q: %w", cfg.Host, err)
+	}
 	return &StreamClient{
-		baseURL:         strings.TrimRight(cfg.Host, "/"),
+		baseURL:         strings.TrimRight(base.String(), "/"),
 		httpClient:      hc,
 		preferJSON:      preferJSON,
 		listPageTimeout: 30 * time.Second,
 		watchTimeout:    5 * time.Minute,
+		watchGrace:      30 * time.Second,
 	}, nil
+}
+
+// SetOnWatchOpen registers a callback invoked whenever the server accepts a WatchFrom.
+func (c *StreamClient) SetOnWatchOpen(fn func()) {
+	c.onWatchOpen = fn
+}
+
+// DisablePaging makes ListAll fetch everything in a single request, which cannot
+// expire midway.
+func (c *StreamClient) DisablePaging() {
+	c.unpaged = true
+}
+
+// ClusterUID returns the UID of the kube-system namespace, which identifies a
+// cluster for its whole lifetime, or "" if it cannot be read (e.g. RBAC forbids
+// it). The first result is cached.
+func (c *StreamClient) ClusterUID(ctx context.Context) string {
+	c.clusterUIDOnce.Do(func() {
+		var hdr jsonMetaHeader
+		if err := c.getJSON(ctx, "/api/v1/namespaces/kube-system", "namespaces", acceptMetadataOnly, &hdr); err == nil {
+			c.clusterUID = hdr.Metadata.UID
+		}
+	})
+	return c.clusterUID
+}
+
+// CurrentRV returns the server's current resourceVersion for gvr, using a
+// consistent single-item List. A value below one seen earlier means the cluster
+// was rebuilt or its etcd restored from a backup.
+func (c *StreamClient) CurrentRV(ctx context.Context, gvr schema.GroupVersionResource) (string, error) {
+	var list struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := c.getJSON(ctx, resourceURLPath(gvr)+"?limit=1", gvr.Resource, acceptMetadataListOnly, &list); err != nil {
+		return "", err
+	}
+	return list.Metadata.ResourceVersion, nil
+}
+
+func (c *StreamClient) getJSON(ctx context.Context, path, resource, accept string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, c.listPageTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", accept)
+	start := time.Now()
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		metrics.RecordK8sRequest("GET", http.MethodGet, 0, time.Since(start))
+		return fmt.Errorf("get %s: %w", resource, err)
+	}
+	defer resp.Body.Close()
+	metrics.RecordK8sRequest("GET", http.MethodGet, resp.StatusCode, time.Since(start))
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return &HTTPError{Operation: "get", Resource: resource, StatusCode: resp.StatusCode, Body: string(body)}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s response: %w", resource, err)
+	}
+	return nil
 }
 
 // SetTimeouts configures per-page List timeout and server-side Watch timeoutSeconds.
@@ -133,13 +218,18 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 
 	for {
 		q := url.Values{}
-		q.Set("limit", fmt.Sprintf("%d", defaultListPageSize))
+		if !c.unpaged {
+			q.Set("limit", fmt.Sprintf("%d", defaultListPageSize))
+		}
 		if continueToken != "" {
 			q.Set("continue", continueToken)
 		}
 
 		reqURL := c.baseURL + resourceURLPath(gvr) + "?" + q.Encode()
 		body, ct, err := c.fetchListPageWithRetry(ctx, gvr, reqURL)
+		if errors.Is(err, ErrGone) && continueToken != "" {
+			return "", ErrListExpired
+		}
 		if err != nil {
 			return "", err
 		}
@@ -173,9 +263,13 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 }
 
 func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.GroupVersionResource, reqURL string) ([]byte, string, error) {
+	timeout := c.listPageTimeout
+	if c.unpaged {
+		timeout *= 10 // the response holds every object instead of one page
+	}
 	var lastErr error
 	for attempt := 0; attempt < maxListPageRetries; attempt++ {
-		pageCtx, cancel := context.WithTimeout(ctx, c.listPageTimeout)
+		pageCtx, cancel := context.WithTimeout(ctx, timeout)
 		req, err := http.NewRequestWithContext(pageCtx, http.MethodGet, reqURL, nil)
 		if err != nil {
 			cancel()
@@ -349,7 +443,10 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	if err != nil {
 		metrics.RecordK8sRequest("WATCH", http.MethodGet, 0, 0)
 		if timedOut() {
-			return "", false, idleErr
+			// Something may be withholding the response headers until the first event,
+			// which never comes for an empty resource. If the server is unreachable
+			// instead, the List will fail as well.
+			return "", false, nil
 		}
 		return "", false, fmt.Errorf("watchlist %s: %w", gvr.Resource, err)
 	}
@@ -508,7 +605,8 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 
 // WatchFrom opens a watch stream starting at resourceVersion with bookmarks
 // enabled. It returns ErrGone if the API server rejects the resourceVersion
-// with 410 Gone, or nil when the server cleanly closes the watch stream.
+// with 410 Gone, or nil when the watch ends normally: the server closed it, or
+// kept it open past the requested timeout and it was abandoned as stalled.
 func (c *StreamClient) WatchFrom(
 	ctx context.Context,
 	gvr schema.GroupVersionResource,
@@ -519,10 +617,15 @@ func (c *StreamClient) WatchFrom(
 	q := url.Values{}
 	q.Set("watch", "true")
 	q.Set("allowWatchBookmarks", "true")
+	parent := ctx
 	if c.watchTimeout > 0 {
-		// Bounded server-side watch timeout prevents silently-dropped TCP connections
-		// behind cloud load balancers from hanging indefinitely.
-		q.Set("timeoutSeconds", fmt.Sprintf("%d", max(1, int(c.watchTimeout.Seconds()))))
+		// The server ends the watch after timeoutSeconds. The client-side deadline
+		// covers half-open connections, on which that end would never arrive.
+		seconds := max(1, int(c.watchTimeout.Seconds()))
+		q.Set("timeoutSeconds", fmt.Sprintf("%d", seconds))
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(seconds)*time.Second+c.watchGrace)
+		defer cancel()
 	}
 	if resourceVersion != "" {
 		q.Set("resourceVersion", resourceVersion)
@@ -551,11 +654,25 @@ func (c *StreamClient) WatchFrom(
 		return &HTTPError{Operation: "watch", Resource: gvr.Resource, StatusCode: resp.StatusCode, Body: string(body)}
 	}
 
+	if c.onWatchOpen != nil {
+		c.onWatchOpen()
+	}
+	// Callback errors must be reported even if the deadline passes meanwhile.
+	var callbackErr error
+	wrappedEvent := func(ev batch.Event) error {
+		callbackErr = onEvent(ev)
+		return callbackErr
+	}
 	ct := resp.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, batch.ContentTypeProtobuf) {
-		return readProtoWatchStream(resp.Body, onEvent, onBookmark)
+		err = readProtoWatchStream(resp.Body, wrappedEvent, onBookmark)
+	} else {
+		err = readJSONWatchStream(resp.Body, wrappedEvent, onBookmark)
 	}
-	return readJSONWatchStream(resp.Body, onEvent, onBookmark)
+	if err != nil && callbackErr == nil && parent.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil
+	}
+	return err
 }
 
 func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmark func(string) error) error {

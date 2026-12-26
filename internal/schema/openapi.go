@@ -75,6 +75,21 @@ func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk 
 	return TranslateOpenAPIV3Doc(raw, gvk)
 }
 
+// Revision returns an opaque value that changes when the OpenAPI v3 document
+// containing gvk changes. It only fetches the (small) index, whose URLs embed a
+// content hash.
+func Revision(disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (string, error) {
+	paths, err := disc.OpenAPIV3().Paths()
+	if err != nil {
+		return "", fmt.Errorf("list openapi v3 paths: %w", err)
+	}
+	gv, ok := paths[openAPIGroupPath(gvk.Group, gvk.Version)]
+	if !ok {
+		return "", nil
+	}
+	return gv.ServerRelativeURL(), nil
+}
+
 func openAPIGroupPath(group, version string) string {
 	if group == "" {
 		return "api/" + version

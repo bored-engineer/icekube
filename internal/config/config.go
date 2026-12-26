@@ -12,6 +12,8 @@ import (
 	"github.com/apache/iceberg-go/table"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+
+	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
 )
 
 const (
@@ -60,6 +62,9 @@ type ShardConfig struct {
 	Count int `yaml:"count"`
 	// LeaseNamespace is the namespace where heartbeat Leases are stored when Mode == "lease".
 	LeaseNamespace string `yaml:"leaseNamespace"`
+	// LeaseGroup separates independent deployments whose Leases share a namespace.
+	// It must be a valid label value.
+	LeaseGroup string `yaml:"leaseGroup"`
 }
 
 // CatalogConfig configures the Apache Iceberg catalog backend.
@@ -284,11 +289,32 @@ func (c *Config) ApplyDefaults() error {
 		}
 		c.excludeRegexes = append(c.excludeRegexes, re)
 	}
+	reserved := map[string]string{
+		icebergstore.ClustersTableName: "icekube's own metadata",
+		icebergstore.ErrorsTableName:   "icekube's own metadata",
+	}
+	for _, r := range c.Resources {
+		if !r.IsUpsert() {
+			ident := r.EffectiveTableIdent(c.Catalog.Namespace)
+			reserved[strings.ToLower(icebergstore.CurrentStateViewIdent(ident)[1])] = fmt.Sprintf("the current-state view of %q", ident[1])
+		}
+	}
+	tables := make(map[string]int, len(c.Resources))
 	for i := range c.Resources {
 		r := &c.Resources[i]
 		if r.Version == "" || r.Resource == "" {
 			return fmt.Errorf("resource[%d]: version and resource are required", i)
 		}
+		// Checkpoints and resyncs are per (table, cluster), so two resources sharing a
+		// table would delete each other's objects. Some catalogs ignore case.
+		tableName := r.EffectiveTableIdent(c.Catalog.Namespace)[1]
+		if prev, dup := tables[strings.ToLower(tableName)]; dup {
+			return fmt.Errorf("resource[%d] and resource[%d] both use table %q; set a distinct tableName", prev, i, tableName)
+		}
+		if use, ok := reserved[strings.ToLower(tableName)]; ok {
+			return fmt.Errorf("resource[%d]: table name %q is needed for %s; set a different tableName", i, tableName, use)
+		}
+		tables[strings.ToLower(tableName)] = i
 		if r.Mode == "" {
 			r.Mode = "append"
 		}

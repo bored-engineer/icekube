@@ -3,6 +3,7 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -30,14 +31,20 @@ type fixture struct {
 
 func newFixture(t *testing.T, appendMode bool) *fixture {
 	t.Helper()
-	dir := t.TempDir()
-	cat, err := catalog.Load(context.Background(), "regression", iceberg.Properties{
+	return newFixtureAt(t, appendMode, "file://"+filepath.Join(t.TempDir(), "warehouse"), nil)
+}
+
+func newFixtureAt(t *testing.T, appendMode bool, warehouse string, extra iceberg.Properties) *fixture {
+	t.Helper()
+	props := iceberg.Properties{
 		"type":        "sql",
-		"uri":         filepath.Join(dir, "catalog.db"),
+		"uri":         filepath.Join(t.TempDir(), "catalog.db"),
 		"sql.dialect": "sqlite",
 		"sql.driver":  "sqlite",
-		"warehouse":   "file://" + filepath.Join(dir, "warehouse"),
-	})
+		"warehouse":   warehouse,
+	}
+	maps.Copy(props, extra)
+	cat, err := catalog.Load(context.Background(), "regression", props)
 	if err != nil {
 		t.Fatalf("load catalog: %v", err)
 	}

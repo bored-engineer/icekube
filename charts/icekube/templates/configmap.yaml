@@ -19,6 +19,7 @@ data:
       mode: {{ .Values.shard.mode }}
       count: {{ .Values.replicaCount }}
       leaseNamespace: {{ .Release.Namespace }}
+      leaseGroup: {{ include "icekube.fullname" . | quote }}
     flushInterval: {{ .Values.config.flushInterval }}
     maxBatchBytes: {{ .Values.config.maxBatchBytes }}
     bookmarkFlush: {{ .Values.config.bookmarkFlush }}

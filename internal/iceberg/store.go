@@ -17,6 +17,7 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	_ "github.com/apache/iceberg-go/catalog/rest"
 	_ "github.com/apache/iceberg-go/catalog/sql"
+	_ "github.com/apache/iceberg-go/io/gocloud" // s3://, gs://, and abfss:// warehouses
 	"github.com/apache/iceberg-go/table"
 	_ "modernc.org/sqlite"
 
@@ -38,6 +39,13 @@ type Checkpoint struct {
 	RV        string    `json:"rv"`
 	Owner     string    `json:"owner"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	// RVOffset is added to the cluster's resourceVersions (including RV) to form
+	// __rv. It is raised when they go backwards, i.e. the cluster was rebuilt under
+	// the same name or its etcd restored, so that new rows supersede old ones.
+	RVOffset int64 `json:"rv_offset,omitempty"`
+	// ClusterUID identifies the cluster the checkpoint was taken from, if known.
+	ClusterUID string `json:"cluster_uid,omitempty"`
 }
 
 // CheckpointKey returns the Iceberg table property key for a cluster's checkpoint.
@@ -77,22 +85,24 @@ func (s *Store) Catalog() catalog.Catalog {
 // EnsureTable creates the Iceberg table if missing, or evolves its schema
 // additively via UnionByNameWith if candidateSchema introduces new fields.
 func (s *Store) EnsureTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool) (*table.Table, error) {
-	if len(ident) >= 2 {
-		ns := ident[:len(ident)-1]
-		if err := s.cat.CreateNamespace(ctx, ns, nil); err != nil && !errors.Is(err, catalog.ErrNamespaceAlreadyExists) {
-			return nil, fmt.Errorf("ensure namespace %v: %w", ns, err)
-		}
-	}
-
 	tbl, err := s.cat.LoadTable(ctx, ident)
-	if errors.Is(err, catalog.ErrNoSuchTable) {
+	if errors.Is(err, catalog.ErrNoSuchTable) || errors.Is(err, catalog.ErrNoSuchNamespace) {
+		// The namespace may exist although it cannot be created, e.g. for lack of
+		// permission, so only report that error if the table cannot be created either.
+		var nsErr error
+		if len(ident) >= 2 {
+			ns := ident[:len(ident)-1]
+			if err := s.cat.CreateNamespace(ctx, ns, nil); err != nil && !errors.Is(err, catalog.ErrNamespaceAlreadyExists) {
+				nsErr = fmt.Errorf("ensure namespace %v: %w", ns, err)
+			}
+		}
 		spec := buildPartitionSpec(partitionByDay)
 		tbl, err = s.cat.CreateTable(ctx, ident, candidateSchema, catalog.WithPartitionSpec(&spec))
 		if errors.Is(err, catalog.ErrTableAlreadyExists) {
 			tbl, err = s.cat.LoadTable(ctx, ident)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("create table %v: %w", ident, err)
+			return nil, errors.Join(fmt.Errorf("create table %v: %w", ident, err), nsErr)
 		}
 		return tbl, nil
 	}
@@ -322,11 +332,9 @@ func isFenced(cur, expected *Checkpoint, selfOwner string) bool {
 		// Another owner already initialized the checkpoint while we were cold-starting.
 		return true
 	}
-	curRV, expRV := batch.ParseRV(cur.RV), batch.ParseRV(expected.RV)
-	if curRV > 0 && expRV > 0 {
-		return curRV > expRV
-	}
-	return cur.RV != expected.RV
+	// expected was read from the table, so any difference means that the other owner
+	// committed since. Its RV may be lower if it found the cluster rebuilt.
+	return cur.RV != expected.RV || cur.RVOffset != expected.RVOffset
 }
 
 // Supersedes reports whether row a is a later state of the same object than row
@@ -344,17 +352,33 @@ func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
 	return aOp == batch.OpDeleted && bOp != batch.OpDeleted
 }
 
-// ScanLiveUIDs projects only (__uid, __rv, __op, __ts) for the given cluster from
-// the Iceberg table and returns a map of currently-live UID -> latest __rv
-// (excluding UIDs whose latest event is DELETED). Used during 410 Gone resync
-// to compute minimal diffs and synthesize DELETED tombstones for offline deletes.
+// ClusterState is the latest known state of a cluster's objects in a table.
+type ClusterState struct {
+	Live    map[string]int64 // UID -> latest __rv of objects whose latest row is not DELETED
+	Deleted map[string]int64 // UID -> latest __rv of objects whose latest row is DELETED
+	MaxRV   int64            // highest __rv of any row
+}
+
+// ScanLiveUIDs returns the Live part of ScanClusterState.
 func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluster string) (map[string]int64, error) {
+	state, err := s.ScanClusterState(ctx, ident, cluster)
+	if err != nil {
+		return nil, err
+	}
+	return state.Live, nil
+}
+
+// ScanClusterState projects only (__uid, __rv, __op, __ts) for the given cluster
+// from the Iceberg table and returns the latest state of every object. Used during
+// resyncs to compute minimal diffs and synthesize DELETED tombstones for offline
+// deletes.
+func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cluster string) (*ClusterState, error) {
 	tbl, err := s.cat.LoadTable(ctx, ident)
 	if err != nil {
 		return nil, fmt.Errorf("load table %v for live UID scan: %w", ident, err)
 	}
 	if tbl.CurrentSnapshot() == nil {
-		return map[string]int64{}, nil
+		return &ClusterState{Live: map[string]int64{}, Deleted: map[string]int64{}}, nil
 	}
 
 	scan := tbl.Scan(
@@ -400,13 +424,16 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 		}
 	}
 
-	live := make(map[string]int64, len(latest))
+	out := &ClusterState{Live: make(map[string]int64, len(latest)), Deleted: make(map[string]int64)}
 	for uid, st := range latest {
-		if st.op != batch.OpDeleted {
-			live[uid] = st.rv
+		out.MaxRV = max(out.MaxRV, st.rv)
+		if st.op == batch.OpDeleted {
+			out.Deleted[uid] = st.rv
+		} else {
+			out.Live[uid] = st.rv
 		}
 	}
-	return live, nil
+	return out, nil
 }
 
 // UpsertWithCheckpoint atomically commits a micro-batch into a mode=upsert table
@@ -505,24 +532,67 @@ func (s *Store) OverwriteClusterWithCheckpoint(
 	})
 }
 
-// DeleteCluster atomically deletes all rows for __cluster == cluster from a
-// mode=upsert table (used when a cluster is removed from kubeconfig).
+// DeleteCluster atomically deletes all rows for __cluster == cluster and its
+// checkpoint from a mode=upsert table, retrying conflicts. It returns ErrFenced,
+// deleting nothing, if the checkpoint changes meanwhile, i.e. the cluster is
+// being synced again.
 func (s *Store) DeleteCluster(ctx context.Context, ident table.Identifier, cluster string) error {
-	tbl, err := s.cat.LoadTable(ctx, ident)
-	if err != nil {
-		return err
-	}
-	if tbl.CurrentSnapshot() == nil {
+	key := CheckpointKey(cluster)
+	var (
+		expected string
+		lastErr  error
+	)
+	check := func(tbl *table.Table) error {
+		if tbl.Properties()[key] != expected {
+			return fmt.Errorf("%w: cluster=%s changed while being deleted", ErrFenced, cluster)
+		}
 		return nil
 	}
-	txn := tbl.NewTransaction()
-	filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
-	if err := txn.Delete(ctx, filter, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "cluster_removed"}); err != nil {
-		return fmt.Errorf("stage cluster delete for %v: %w", ident, err)
+	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(100*(1<<(attempt-1))+rand.IntN(100)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		loaded, err := s.cat.LoadTable(ctx, ident)
+		if err != nil {
+			return fmt.Errorf("load table %v: %w", ident, err)
+		}
+		_, hasCheckpoint := loaded.Properties()[key]
+		if attempt == 0 {
+			expected = loaded.Properties()[key]
+		} else if !hasCheckpoint && expected != "" {
+			return nil // The previous attempt landed although it reported an error.
+		} else if err := check(loaded); err != nil {
+			return err
+		}
+		if loaded.CurrentSnapshot() == nil && !hasCheckpoint {
+			return nil
+		}
+		tbl := table.New(ident, loaded.Metadata(), loaded.MetadataLocation(), loaded.FS,
+			&fencedCatalog{CatalogIO: s.cat, check: check, head: snapshotID(loaded)})
+		txn := tbl.NewTransaction()
+		if loaded.CurrentSnapshot() != nil {
+			filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
+			if err := txn.Delete(ctx, filter, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "cluster_removed"}); err != nil {
+				return fmt.Errorf("stage cluster delete for %v: %w", ident, err)
+			}
+		}
+		if hasCheckpoint {
+			if err := txn.RemoveProperties([]string{key}); err != nil {
+				return fmt.Errorf("stage checkpoint removal for %v: %w", ident, err)
+			}
+		}
+		_, err = txn.Commit(ctx)
+		if err == nil || errors.Is(err, ErrFenced) {
+			return err
+		}
+		lastErr = err
 	}
-	_ = txn.RemoveProperties([]string{CheckpointKey(cluster)})
-	_, err = txn.Commit(ctx)
-	return err
+	return fmt.Errorf("delete cluster %q from %v failed after %d attempts: %w", cluster, ident, maxCommitRetries, lastErr)
 }
 
 func retainRecordsSeq(records []arrow.RecordBatch) iter.Seq2[arrow.RecordBatch, error] {

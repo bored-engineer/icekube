@@ -50,6 +50,10 @@ spec:
                 - --expire-snapshots
                 - {{ .Values.compactor.expireSnapshots | quote }}
                 {{- end }}
+                {{- if .Values.compactor.expireMetadata }}
+                - --expire-metadata
+                - {{ .Values.compactor.expireMetadata | quote }}
+                {{- end }}
               {{- with .Values.env }}
               env:
                 {{- toYaml . | nindent 16 }}

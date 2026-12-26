@@ -14,8 +14,8 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
+        {{- with include "icekube.podAnnotations" . }}
+        {{- . | nindent 8 }}
         {{- end }}
       labels:
         {{- include "icekube.selectorLabels" . | nindent 8 }}
@@ -51,7 +51,7 @@ spec:
           {{- end }}
           ports:
             - name: metrics
-              containerPort: 9090
+              containerPort: {{ include "icekube.metricsPort" . }}
               protocol: TCP
           livenessProbe:
             httpGet:

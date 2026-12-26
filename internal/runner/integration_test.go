@@ -197,6 +197,10 @@ func TestEndToEndProtobufListWatchAnd410Rollover(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(testOpenAPIV3CoreV1))
 		case "/api/v1/pods":
+			if r.URL.Query().Get("limit") == "1" { // current resourceVersion check
+				_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"1000"},"items":[]}`))
+				return
+			}
 			if r.URL.Query().Get("sendInitialEvents") == "true" {
 				// Simulate older cluster without WatchList -> runner falls back to paginated List.
 				w.WriteHeader(http.StatusBadRequest)

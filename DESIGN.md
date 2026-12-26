@@ -72,7 +72,7 @@ flowchart LR
 ## 3. Iceberg Table Design & Full Native Schema
 
 ### 3.1 Table Layout & Partitioning
-* **One Iceberg table per GVK** named `<namespace>.<group>_<resource>` (using `core` for the empty core group, e.g., `k8s.core_pods`, `k8s.apps_deployments`, `k8s.cert_manager_io_certificates`), with an optional per-GVK `tableName` override.
+* **One Iceberg table per GVK** named `<namespace>.<group>_<resource>` (using `core` for the empty core group, e.g., `k8s.core_pods`, `k8s.apps_deployments`, `k8s.cert_manager_io_certificates`), with an optional per-GVK `tableName` override. Two resources must not share a table (e.g. two versions of one resource need a `tableName`); such configs are rejected.
   * Including the API group prevents CRD name collisions, while omitting the API version (`v1`) matches Kubernetes' single-storage-version model so `v1beta1 → v1` upgrades do not split tables.
 * **Partitioning**:
   * **`mode: append`**: `(identity(__cluster), day(__ts))` default (configurable per GVK to `identity(__cluster)`).
@@ -85,7 +85,7 @@ Alongside the full Kubernetes object structure (`apiVersion`, `kind`, `metadata`
 | :---: | :--- | :--- | :---: | :--- |
 | `1` | `__cluster` | `string` | Yes | Kubeconfig context name; partition key |
 | `2` | `__uid` | `string` | Yes | Promoted from `metadata.uid` for fast SQL `PARTITION BY` and Equality Deletes |
-| `3` | `__rv` | `long` | Yes | Numeric `metadata.resourceVersion` (etcd `modRevision`) for total ordering & cross-table point-in-time joins |
+| `3` | `__rv` | `long` | Yes | Numeric `metadata.resourceVersion` (etcd `modRevision`) for total ordering & cross-table point-in-time joins, plus an offset once a cluster has been rebuilt or restored (section 5.3) |
 | `4` | `__op` | `string` | Yes | Event operation: `ADDED`, `MODIFIED`, or `DELETED` |
 | `5` | `__synthetic` | `boolean` | Yes | `false` for live `Watch` events; `true` for cold-start `List`, `410 Gone` diff rows/tombstones, cluster removal / `staleTTL` tombstones, and archive baselines |
 | `6` | `__ts` | `timestamptz` | Yes | Ingestion commit timestamp (UTC) |
@@ -120,7 +120,7 @@ Both metadata tables are append-only, partitioned by `(identity(__cluster), day(
 * **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `__`-prefixed `snake_case` for injected metadata.
 
 ### 3.5 Multi-Cluster Version Skew & Schema Evolution
-When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`.
+When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`. The hash in the OpenAPI v3 index is compared on every watch reconnect, and a change restarts the stream with the new schema.
 
 ---
 
@@ -168,11 +168,11 @@ Each cluster's cursor is persisted atomically in Iceberg Table Properties (survi
 "icekube.checkpoint.<cluster>": "{\"rv\":\"99500\",\"owner\":\"icekube-0\",\"updated_at\":\"2026-12-25T21:40:00Z\"}"
 ```
 
-* `WatchFrom` enables `allowWatchBookmarks=true` and server-side `timeoutSeconds` (`watchTimeout`, default `5m`) so cloud load balancers never leave half-open TCP connections hanging.
+* `WatchFrom` enables `allowWatchBookmarks=true` and server-side `timeoutSeconds` (`watchTimeout`, default `5m`) and abandons a watch the server leaves open 30s past it, so half-open TCP connections never hang. Watches that keep ending right away are retried with exponential backoff (100ms to 30s).
 * Bookmark RVs are carried forward in memory across watch reconnects (separately from the committed checkpoint to preserve optimistic fencing) and flushed to Iceberg every `bookmarkFlush` (default `10m`) so quiet resources stay ahead of etcd compaction.
 
 ### 5.2 `410 Gone` & Cold-Start Recovery (`mode: append`)
-`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries). A `WatchList` stream that sends nothing for `listPageTimeout` is aborted. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
+`icekube` prefers Kubernetes 1.30+ **`WatchList`** (`sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true`) and automatically falls back to paginated **`List`** (with per-page `listPageTimeout` and 429/5xx retries). If paging outlasts etcd's history (the `continue` token expires), it lists again in a single request. A `WatchList` stream that sends nothing for `listPageTimeout` is aborted. Objects modified or deleted while the initial sync is still streaming are applied on top of it.
 
 ```mermaid
 sequenceDiagram
@@ -203,6 +203,13 @@ sequenceDiagram
 
     W->>K: Watch(resourceVersion="99500", allowWatchBookmarks=true)
 ```
+
+### 5.3 Rebuilt & Restored Clusters
+A cluster rebuilt under the same context name, or whose etcd was restored from a backup, restarts at lower resourceVersions. A watch from the old checkpoint would then stay silent, and re-listed objects would lose to their old rows. A full resync is therefore forced when:
+* the server's current resourceVersion (a `limit=1` List before each watch) is below the checkpoint, or
+* the `kube-system` namespace UID differs from `cluster_uid` in the checkpoint. This needs `get` on that namespace and is skipped if forbidden, in which case a cluster rebuilt with an already higher resourceVersion is not noticed.
+
+If listed resourceVersions are behind existing rows in an `append` table, the resync raises `rv_offset` in the checkpoint to the highest existing `__rv` and adds it to every `__rv` written from then on, keeping `__rv` increasing. `metadata.resourceVersion` always holds the original value.
 
 ---
 
@@ -242,7 +249,7 @@ icekube/
 
 ### 7.1 Kubeconfig Discovery & Dynamic Reload
 * Loads all clusters and auth (certs, tokens, OIDC, `exec` plugins) from a standard kubeconfig (`--kubeconfig` / `KUBECONFIG`), mapping each context name to `__cluster` (with pre-compiled `clusterInclude` / `clusterExclude` regex filters).
-* Watches the kubeconfig's **parent directory** via `fsnotify` (catching atomic `rename` and Kubernetes `..data` symlink swaps), backed by a 30s SHA-256 content poll and `SIGHUP`. Malformed files are rejected while retaining the last known-good config; a single unresolvable context is logged and keeps its last known-good entry without affecting other clusters.
+* Watches the kubeconfig's **parent directory** via `fsnotify` (catching atomic `rename` and Kubernetes `..data` symlink swaps), backed by a 30s SHA-256 content poll and `SIGHUP`. Relative file paths resolve against the kubeconfig's directory. Malformed files are rejected while retaining the last known-good config; a single unresolvable context is logged and keeps its last known-good entry without affecting other clusters, and is retried on every poll until it resolves.
 * **Reconciliation**:
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
@@ -252,12 +259,12 @@ icekube/
 ### 7.2 Sharding & Optimistic Fencing
 * Spreads clusters across worker pods via **SHA-256 Rendezvous Hashing** (moving only `~1/N` clusters on scale):
   * **`shard.mode: statefulset`** (default): Deterministic shard ownership from pod ordinal and `shard.count` with zero coordination.
-  * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover).
-* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` (`owner`, `rv`) under OCC retry; if another pod advanced the cluster during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against.
+  * **`shard.mode: lease`**: Heartbeat Kubernetes `Lease` peer discovery for `Deployment` HA (deletes its `Lease` on graceful shutdown for immediate failover). Leases left by killed pods are deleted an hour after their last renewal. Deployments sharing a namespace are kept apart by `shard.leaseGroup` (set to the release's full name by the chart), and a starting pod waits up to 30s for the first peer list before claiming clusters.
+* **Optimistic Fencing**: Every commit checks `icekube.checkpoint.<cluster>` (`owner`, `rv`) under OCC retry; if another pod changed the checkpoint during a rebalance overlap, the stale writer receives `ErrFenced` and aborts cleanly. The check is repeated on every internal conflict replay, and commits assert the branch snapshot they were validated against.
 
 ### 7.3 `staleTTL` & Backoff Hardening
 * Probe and stream retries use ±20% jittered exponential backoff (backing off to `2m–5m` on `401`/`403`/`timeout`, resetting to `1s` after healthy runs).
-* When `staleTTL` is configured (e.g., `24h`), persistent probe or stream failures check `icekube.checkpoint.<cluster>.UpdatedAt` statelessly and synthesize `DELETED` tombstones (or drop the upsert partition) once the cluster/resource exceeds `staleTTL`.
+* When `staleTTL` is configured (e.g., `24h`), persistent probe or stream failures check `icekube.checkpoint.<cluster>.UpdatedAt` statelessly and synthesize `DELETED` tombstones (or drop the upsert partition) once the cluster/resource exceeds `staleTTL` and requests have failed for at least 10 minutes without a success, so that one failed request after a long `icekube` outage does not delete a healthy cluster. Resources a cluster has stopped serving (e.g. a removed CRD) go stale the same way. A quiet stream renews its checkpoint every `staleTTL / 3` so that it never looks stale.
 
 ---
 
@@ -270,13 +277,15 @@ icekube compact --config config.yaml \
   --retention 168h \
   --archive-suffix _archive \
   --expire-snapshots 24h \
-  --retain-last 1
+  --retain-last 1 \
+  --expire-metadata 72h
 ```
 
-* **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows by `(__uid, __rv)` (or `(__cluster, __ts)` for metadata tables) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers.
+* **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows by `(__uid, __rv)` (or `(__cluster, __ts)` for metadata tables) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers. Only partitions with at least `--min-files` files, delete files, or rows to prune are rewritten.
 * **Safe historical row pruning (`--retention`)**: Prunes superseded rows and `DELETED` tombstones older than `now - retention` while **always preserving** the latest row of every live object (and the latest cluster probe per `__cluster` in `icekube_clusters`). With `--archive-suffix`, the cutoff is aligned down to midnight UTC and the row describing each object alive at the cutoff is also kept, since the next archived day needs it for its baseline.
 * **Self-contained daily archival (`--archive-suffix`)**: Before pruning closed UTC days older than `--retention` from `append`-mode tables, writes each unarchived day `D` into `<namespace>.<table><suffix>` partitioned by `(day(__ts), identity(__cluster))`—starting with a `__synthetic = true` baseline snapshot of all objects alive at `D 00:00:00Z` followed by all events from day `D`. Days without any events still get a baseline-only partition. Previously archived days are never overwritten on re-runs.
-* **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints.
+* **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints. This includes the archive tables when `--archive-suffix` is set.
+* **Metadata file cleanup (`--expire-metadata`)**: Every commit, including checkpoint-only ones, leaves the previous `*.metadata.json` file behind. This deletes those older than the given age that are neither current nor in the table's metadata log (the last 100 by default). A file is only deleted if it carries the table's own UUID, so tables sharing a location are safe. Tables with `gc.enabled=false`, compressed metadata files, and metadata stored outside the table's location are left alone. The storage credentials need permission to list and delete.
 
 ---
 
@@ -296,7 +305,7 @@ Served on `metricsAddr` (default `:9090`) at `/metrics` and `/healthz` using a d
 
 **Custom `icekube_*` Metrics**:
 * `icekube_watch_events_total{gvk, type}`
-* `icekube_resync_total{gvk, reason}` (`cold_start`, `410_gone`)
+* `icekube_resync_total{gvk, reason}` (`cold_start`, `410_gone`, `rv_regressed`, `cluster_replaced`)
 * `icekube_batch_flush_duration_seconds{gvk}` & `icekube_batch_flush_rows_total{gvk}`
 * `icekube_iceberg_commit_errors_total{gvk, reason}` (`fenced`, `commit_error`)
 * `icekube_stream_errors_total{phase, reason}` (`probe`, `discovery`, `stream`, `resync`)

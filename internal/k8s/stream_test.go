@@ -99,17 +99,21 @@ func TestReadProtoWatchListForwardsChangesBeforeBookmark(t *testing.T) {
 func TestWatchListIdleTimeout(t *testing.T) {
 	const event = `{"type":"ADDED","object":{"metadata":{"uid":"a","resourceVersion":"90"}}}` + "\n"
 	for name, tc := range map[string]struct {
-		body    string
-		wantErr bool
+		body      string
+		noHeaders bool
+		wantErr   bool
 	}{
-		"nothing sent falls back to List": {body: "", wantErr: false},
-		"stalls midway":                   {body: event, wantErr: true},
+		"headers withheld falls back to List": {noHeaders: true},
+		"nothing sent falls back to List":     {body: "", wantErr: false},
+		"stalls midway":                       {body: event, wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(tc.body))
-				w.(http.Flusher).Flush()
+				if !tc.noHeaders {
+					_, _ = w.Write([]byte(tc.body))
+					w.(http.Flusher).Flush()
+				}
 				<-r.Context().Done()
 			}))
 			defer srv.Close()

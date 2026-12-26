@@ -44,3 +44,17 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "icekube.image" -}}
 {{- printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) -}}
 {{- end -}}
+
+{{- /* Port icekube serves /metrics and /healthz on, taken from config.metricsAddr. */ -}}
+{{- define "icekube.metricsPort" -}}
+{{- regexFind "[0-9]+$" (default ":9090" .Values.config.metricsAddr) | required "config.metricsAddr must end in a port, e.g. \":9090\"" -}}
+{{- end -}}
+
+{{- /* podAnnotations, with prometheus.io/port following the metrics port unless set. */ -}}
+{{- define "icekube.podAnnotations" -}}
+{{- $annotations := deepCopy (default dict .Values.podAnnotations) -}}
+{{- if and (hasKey $annotations "prometheus.io/scrape") (not (hasKey $annotations "prometheus.io/port")) -}}
+{{- $_ := set $annotations "prometheus.io/port" (include "icekube.metricsPort" .) -}}
+{{- end -}}
+{{- with $annotations }}{{ toYaml . }}{{ end -}}
+{{- end -}}

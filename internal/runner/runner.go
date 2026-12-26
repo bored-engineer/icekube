@@ -12,9 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/iceberg-go/catalog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/discovery"
 
@@ -45,6 +47,13 @@ type Runner struct {
 
 	// reprobeInterval is how often clusters with skipped resources are re-probed.
 	reprobeInterval time.Duration
+	// staleGrace is how long requests must keep failing, on top of the checkpoint
+	// being older than staleTTL, before objects are tombstoned. Without it a single
+	// failed request after a long icekube outage would delete a healthy cluster.
+	staleGrace time.Duration
+	// peerWait is how long to wait for the first peer list in lease mode before
+	// assuming that this is the only worker.
+	peerWait time.Duration
 
 	mu       sync.Mutex // guards clusters; held for the whole of a reconcile
 	clusters map[string]*activeCluster
@@ -58,6 +67,7 @@ type Runner struct {
 
 	errMu         sync.Mutex
 	lastErrors    map[string]reportedError
+	failingSince  map[string]time.Time // first failure since the last success
 	errorCooldown time.Duration
 }
 
@@ -78,10 +88,13 @@ func New(cfg *config.Config, store *icebergstore.Store, logger *slog.Logger) *Ru
 		store:           store,
 		logger:          logger,
 		reprobeInterval: 10 * time.Minute,
+		staleGrace:      10 * time.Minute,
+		peerWait:        30 * time.Second,
 		clusters:        make(map[string]*activeCluster),
 		activePeers:     shard.StatefulSetPeers(cfg.Shard.Count),
 		reconcileCh:     make(chan struct{}, 1),
 		lastErrors:      make(map[string]reportedError),
+		failingSince:    make(map[string]time.Time),
 		errorCooldown:   15 * time.Minute,
 	}
 }
@@ -97,13 +110,20 @@ func (r *Runner) SetLeaseDiscoverer(d *shard.LeasePeerDiscoverer) {
 	defer r.stateMu.Unlock()
 	r.leaseDiscoverer = d
 	if d != nil && d.Self != "" {
-		r.activePeers = []string{d.Self}
+		// Unknown until the first discovery. Assuming to be alone would make every
+		// starting pod briefly take over the clusters of all others.
+		r.activePeers = nil
 	}
 }
 
 // Run watches the kubeconfig on disk and keeps cluster workers reconciled until
 // ctx is canceled, then gracefully shuts down all active streams and peer Leases.
 func (r *Runner) Run(ctx context.Context) error {
+	// Also stops the Lease heartbeat if the kubeconfig watcher fails, so that the
+	// error is returned (and the pod restarted) instead of idling forever.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var leaseDone chan struct{}
 	if r.leaseDiscoverer != nil {
 		leaseDone = make(chan struct{})
@@ -116,6 +136,19 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.requestReconcile()
 			})
 		}()
+		alone := time.AfterFunc(r.peerWait, func() {
+			r.stateMu.Lock()
+			unknown := r.activePeers == nil
+			if unknown {
+				r.activePeers = []string{r.leaseDiscoverer.Self}
+			}
+			r.stateMu.Unlock()
+			if unknown {
+				r.logger.Warn("no peers discovered; continuing as the only worker")
+				r.requestReconcile()
+			}
+		})
+		defer alone.Stop()
 	}
 
 	reconcileCtx, stopReconcile := context.WithCancel(ctx)
@@ -143,6 +176,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	stopReconcile()
 	<-reconcileDone
 	r.stopAll()
+	cancel()
 	if leaseDone != nil {
 		<-leaseDone
 	}
@@ -184,7 +218,7 @@ func (r *Runner) reconcileLoop(ctx context.Context) {
 		r.stateMu.Lock()
 		all, peers := r.lastAll, r.activePeers
 		r.stateMu.Unlock()
-		if all == nil {
+		if all == nil || len(peers) == 0 {
 			continue
 		}
 		r.reconcileClusters(ctx, all, peers)
@@ -254,8 +288,8 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 		}
 	}
 
-	// Stop removed or modified clusters.
-	var removedClusters []string
+	// Stop removed or modified clusters, canceling all before waiting for any.
+	var removedClusters, stopping []string
 	for name, act := range r.clusters {
 		entry, stillDesired := desired[name]
 		if !stillDesired || entry.Fingerprint != act.fingerprint {
@@ -266,12 +300,15 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 				"rebalanced", stillInKubeconfig && !stillDesired,
 			)
 			act.cancel()
-			<-act.done
-			delete(r.clusters, name)
+			stopping = append(stopping, name)
 			if !stillInKubeconfig {
 				removedClusters = append(removedClusters, name)
 			}
 		}
+	}
+	for _, name := range stopping {
+		<-r.clusters[name].done
+		delete(r.clusters, name)
 	}
 
 	// For clusters actually removed from kubeconfig (not merely rebalanced to another shard),
@@ -304,6 +341,8 @@ func (r *Runner) stopAll() {
 	for name, act := range r.clusters {
 		r.logger.Info("shutting down cluster workers", "cluster", name)
 		act.cancel()
+	}
+	for name, act := range r.clusters {
 		<-act.done
 		delete(r.clusters, name)
 	}
@@ -345,7 +384,9 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 	log := r.logger.With("cluster", cluster, "reason", reason)
 	ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 	if rc.IsUpsert() {
-		if err := r.store.DeleteCluster(ctx, ident, cluster); err != nil {
+		if err := r.store.DeleteCluster(ctx, ident, cluster); errors.Is(err, catalog.ErrNoSuchTable) {
+			return
+		} else if err != nil {
 			log.Error("failed to delete cluster partition", "table", ident, "err", err)
 		} else {
 			metrics.SyntheticDeletesTotal.WithLabelValues(reason).Inc()
@@ -363,13 +404,21 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		log.Error("failed to scan live UIDs for tombstoning", "table", ident, "err", err)
 		return
 	}
-	if len(live) == 0 {
-		return
-	}
-
 	prevCP, err := icebergstore.ReadCheckpoint(tbl, cluster)
 	if err != nil {
 		log.Error("failed to read checkpoint for tombstoning", "table", ident, "err", err)
+		return
+	}
+	// An empty RV forces a full resync if the cluster comes back; resuming the watch
+	// would never re-add objects that did not change in the meantime.
+	nextCP := r.nextCheckpoint(prevCP, "")
+	if len(live) == 0 {
+		if prevCP != nil && prevCP.RV != "" {
+			// Nothing to delete, but reset the checkpoint so this is not repeated.
+			if _, err := r.store.AppendWithCheckpoint(ctx, ident, cluster, nil, prevCP, nextCP); err != nil {
+				log.Error("failed to reset checkpoint", "table", ident, "err", err)
+			}
+		}
 		return
 	}
 
@@ -399,9 +448,6 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		return
 	}
 
-	// An empty RV forces a full resync if the cluster comes back; resuming the watch
-	// would never re-add objects that did not change in the meantime.
-	nextCP := icebergstore.Checkpoint{Owner: r.cfg.Owner}
 	_, commitErr := r.store.AppendWithCheckpoint(ctx, ident, cluster, []arrow.RecordBatch{rec}, prevCP, nextCP)
 	rec.Release()
 	if commitErr != nil {
@@ -413,6 +459,16 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		"table", ident,
 		"deleted", len(events),
 	)
+}
+
+// nextCheckpoint returns a checkpoint at rv owned by this worker, carrying over
+// the cluster identity and __rv offset from prev (which may be nil).
+func (r *Runner) nextCheckpoint(prev *icebergstore.Checkpoint, rv string) icebergstore.Checkpoint {
+	next := icebergstore.Checkpoint{RV: rv, Owner: r.cfg.Owner}
+	if prev != nil {
+		next.RVOffset, next.ClusterUID = prev.RVOffset, prev.ClusterUID
+	}
+	return next
 }
 
 func jitteredBackoff(base time.Duration) time.Duration {
@@ -432,6 +488,12 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 	defer close(done)
 	log := r.logger.With("cluster", entry.Name)
 
+	// Failures from an earlier assignment of this cluster say nothing about now.
+	r.markHealthy(entry.Name, config.ResourceConfig{})
+	for _, rc := range r.cfg.Resources {
+		r.markHealthy(entry.Name, rc)
+	}
+
 	// Probe cluster /version and aggregated API discovery (retrying until cluster is reachable).
 	var probe *k8s.ClusterProbe
 	backoff := time.Second
@@ -443,6 +505,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 		probe, err = k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
 		if err == nil {
 			r.clearError(entry.Name, config.ResourceConfig{})
+			r.markHealthy(entry.Name, config.ResourceConfig{})
 			break
 		}
 		reason, httpStatus := classifyError(err)
@@ -451,7 +514,9 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 		}
 		log.Error("cluster probe failed; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
 		r.recordErrorIfNeeded(ctx, entry.Name, config.ResourceConfig{}, "probe", err)
-		r.enforceStaleTTL(ctx, entry.Name, r.cfg.Resources)
+		if r.failingPersistently(entry.Name, config.ResourceConfig{}) {
+			r.enforceStaleTTL(ctx, entry.Name, r.cfg.Resources)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -468,7 +533,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	started := make(map[int]bool, len(r.cfg.Resources))
-	r.startSupportedStreams(ctx, entry, probe, started, &wg, log)
+	r.startSupportedStreams(ctx, entry, probe, true, started, &wg, log)
 
 	// CRDs may be installed, or failed API groups recover, after the first probe.
 	for len(started) < len(r.cfg.Resources) {
@@ -482,22 +547,23 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 			log.Warn("cluster re-probe for skipped resources failed", "err", err)
 			continue
 		}
-		r.startSupportedStreams(ctx, entry, probe, started, &wg, log)
+		r.startSupportedStreams(ctx, entry, probe, false, started, &wg, log)
 	}
 }
 
 // startSupportedStreams starts a stream for every configured resource that probe
 // reports as supported (with list+watch) and that is not in started yet (keyed by
 // index into cfg.Resources), recording the probe if it started any or is the first.
+// Objects of resources the cluster no longer serves are subject to staleTTL.
 func (r *Runner) startSupportedStreams(
 	ctx context.Context,
 	entry config.ClusterEntry,
 	probe *k8s.ClusterProbe,
+	first bool,
 	started map[int]bool,
 	wg *sync.WaitGroup,
 	log *slog.Logger,
 ) {
-	first := len(started) == 0
 	if len(probe.FailedGroupVersions) > 0 {
 		log.Warn("discovery failed for some API groups", "groups", probe.FailedGroupVersions)
 	}
@@ -505,6 +571,7 @@ func (r *Runner) startSupportedStreams(
 		activeResources []config.ResourceConfig
 		supportedNames  []string
 		skippedNames    []string
+		unserved        []config.ResourceConfig
 	)
 	for i, resCfg := range r.cfg.Resources {
 		gvr := resCfg.GVR()
@@ -514,6 +581,9 @@ func (r *Runner) startSupportedStreams(
 			if !started[i] {
 				log.Info("skipping unsupported resource on cluster", "gvr", gvrStr)
 				skippedNames = append(skippedNames, gvrStr)
+				if _, inconclusive := probe.FailedGroupVersions[gvr.GroupVersion()]; !inconclusive && r.failingPersistently(entry.Name, resCfg) {
+					unserved = append(unserved, resCfg)
+				}
 				continue
 			}
 		}
@@ -527,6 +597,7 @@ func (r *Runner) startSupportedStreams(
 		}
 		activeResources = append(activeResources, resCfg)
 	}
+	r.enforceStaleTTL(ctx, entry.Name, unserved)
 	if len(activeResources) == 0 && !first {
 		return
 	}
@@ -573,6 +644,11 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		if time.Since(started) >= 30*time.Second {
 			backoff = time.Second
 		}
+		if errors.Is(err, errSchemaChanged) {
+			log.Info("cluster openapi schema changed; restarting stream")
+			backoff = time.Second
+			continue
+		}
 		if errors.Is(err, icebergstore.ErrFenced) {
 			log.Warn("fenced by another owner; backing off", "err", err)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "commit", err)
@@ -583,7 +659,9 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 			}
 			log.Error("stream loop error; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "stream", err)
-			r.enforceStaleTTL(ctx, entry.Name, []config.ResourceConfig{rc})
+			if r.failingPersistently(entry.Name, rc) {
+				r.enforceStaleTTL(ctx, entry.Name, []config.ResourceConfig{rc})
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -604,6 +682,27 @@ func (r *Runner) clearError(cluster string, rc config.ResourceConfig) {
 	r.errMu.Lock()
 	delete(r.lastErrors, r.errorKey(cluster, rc))
 	r.errMu.Unlock()
+}
+
+// markHealthy records that the cluster is serving rc (or, for a zero rc, probes).
+func (r *Runner) markHealthy(cluster string, rc config.ResourceConfig) {
+	r.errMu.Lock()
+	delete(r.failingSince, r.errorKey(cluster, rc))
+	r.errMu.Unlock()
+}
+
+// failingPersistently records a failure and reports whether failures have gone on
+// for staleGrace without a success in between.
+func (r *Runner) failingPersistently(cluster string, rc config.ResourceConfig) bool {
+	key := r.errorKey(cluster, rc)
+	r.errMu.Lock()
+	defer r.errMu.Unlock()
+	since, ok := r.failingSince[key]
+	if !ok {
+		since = time.Now()
+		r.failingSince[key] = since
+	}
+	return time.Since(since) >= min(r.staleGrace, r.cfg.StaleTTL)
 }
 
 func (r *Runner) recordErrorIfNeeded(ctx context.Context, cluster string, rc config.ResourceConfig, phase string, err error) {
@@ -694,6 +793,14 @@ func reasonFromStatus(code int) string {
 	}
 }
 
+// errSchemaChanged ends a stream so that it restarts with the new schema.
+var errSchemaChanged = errors.New("openapi schema changed")
+
+const (
+	minReconnectDelay = 100 * time.Millisecond
+	maxReconnectDelay = 30 * time.Second
+)
+
 func (r *Runner) runStreamOnce(
 	ctx context.Context,
 	entry config.ClusterEntry,
@@ -709,6 +816,11 @@ func (r *Runner) runStreamOnce(
 		return fmt.Errorf("create discovery client: %w", err)
 	}
 
+	// Read the revision first: if the schema changes in between, it is refetched.
+	schemaRev, err := schema.Revision(disc, rc.GVK())
+	if err != nil {
+		return fmt.Errorf("fetch openapi index: %w", err)
+	}
 	iceSchema, err := schema.FetchGVKSchema(ctx, disc, rc.GVK())
 	if err != nil {
 		return fmt.Errorf("fetch openapi schema: %w", err)
@@ -749,34 +861,92 @@ func (r *Runner) runStreamOnce(
 		return err
 	}
 	client.SetTimeouts(r.cfg.ListPageTimeout, r.cfg.WatchTimeout)
+	var watchOpened atomic.Bool // whether the server accepted the current watch
+	client.SetOnWatchOpen(func() {
+		watchOpened.Store(true)
+		r.markHealthy(entry.Name, rc)
+	})
 
 	cp, err := icebergstore.ReadCheckpoint(tbl, entry.Name)
 	if err != nil {
 		return err
 	}
 
-	// Cold start: run full List.
-	if cp == nil || cp.RV == "" {
-		metrics.ResyncTotal.WithLabelValues(gvkLabel, "cold_start").Inc()
-		cp, err = r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log)
+	// synced is set while cp comes from a List that was just completed.
+	synced := false
+	resync := func(reason string) error {
+		metrics.ResyncTotal.WithLabelValues(gvkLabel, reason).Inc()
+		next, err := r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log)
 		if err != nil {
 			return err
 		}
+		cp = next
+		synced = true
+		r.markHealthy(entry.Name, rc)
+		return nil
 	}
-	r.clearError(entry.Name, rc)
+
+	clusterUID := client.ClusterUID(ctx)
+	switch {
+	case cp == nil || cp.RV == "":
+		if err := resync("cold_start"); err != nil {
+			return err
+		}
+	case clusterUID != "" && cp.ClusterUID != "" && cp.ClusterUID != clusterUID:
+		log.Warn("a different cluster is served under this name; performing full resync",
+			"old_cluster_uid", cp.ClusterUID, "new_cluster_uid", clusterUID)
+		if err := resync("cluster_replaced"); err != nil {
+			return err
+		}
+	case cp.ClusterUID == "" && clusterUID != "":
+		// Checkpoint without an identity; adopt it with the next commit.
+		adopted := *cp
+		adopted.ClusterUID = clusterUID
+		cp = &adopted
+	}
+	enc.SetRVOffset(cp.RVOffset)
 
 	// Keep lastBookmarkFlush and watchRV across watch reconnects so a watchTimeout
 	// (< BookmarkFlush) does not reset the bookmark timer or lose bookmark progress,
 	// while keeping cp strictly equal to the last checkpoint committed in Iceberg
 	// for accurate optimistic fencing.
 	lastBookmarkFlush := time.Now()
+	lastCommit := cp.UpdatedAt
+	if lastCommit.IsZero() {
+		lastCommit = lastBookmarkFlush
+	}
 	watchRV := cp.RV
+	// Checkpoints must also be renewed well within staleTTL; see heartbeat below.
+	bookmarkEvery := r.cfg.BookmarkFlush
+	if r.cfg.StaleTTL > 0 {
+		bookmarkEvery = min(bookmarkEvery, max(r.cfg.StaleTTL/3, time.Millisecond))
+	}
+	var reconnectDelay time.Duration
 
 	// Watch loop.
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+
+		// A watch from a resourceVersion the server has not reached yet stays silent
+		// instead of failing, so detect a rebuilt or restored cluster up front.
+		if !synced {
+			serverRV, err := client.CurrentRV(ctx, rc.GVR())
+			if err != nil {
+				return fmt.Errorf("check resourceVersion: %w", err)
+			}
+			if rv := batch.ParseRV(serverRV); rv > 0 && rv < batch.ParseRV(watchRV) {
+				log.Warn("cluster resourceVersion went backwards; performing full resync",
+					"old_rv", watchRV, "server_rv", serverRV)
+				if err := resync("rv_regressed"); err != nil {
+					return err
+				}
+				watchRV, lastCommit = cp.RV, time.Now()
+			}
+		}
+		synced = false
+		watchOpened.Store(false)
 
 		buf := batch.NewBuffer(rc.ShouldCoalesce(), rc.MaxBatchBytes)
 		var (
@@ -793,16 +963,19 @@ func (r *Runner) runStreamOnce(
 			events := buf.Drain()
 			lastRV := buf.LastRV()
 			curCP := cp
+			if lastRV == "" {
+				lastRV = watchRV
+			}
+			// Without events or newer bookmarks, still renew UpdatedAt well within
+			// staleTTL so that a quiet stream is not mistaken for a dead one.
+			heartbeat := r.cfg.StaleTTL > 0 && watchOpened.Load() && time.Since(lastCommit) >= r.cfg.StaleTTL/3
 			bufMu.Unlock()
 
 			if len(events) == 0 {
-				if !forceBookmark || lastRV == "" || lastRV == curCP.RV {
+				if !forceBookmark || (lastRV == curCP.RV && !heartbeat) {
 					return nil
 				}
-				nextCP := icebergstore.Checkpoint{
-					RV:    lastRV,
-					Owner: r.cfg.Owner,
-				}
+				nextCP := r.nextCheckpoint(curCP, lastRV)
 				if _, err := r.store.AppendWithCheckpoint(ctx, ident, entry.Name, nil, curCP, nextCP); err != nil {
 					return err
 				}
@@ -810,6 +983,7 @@ func (r *Runner) runStreamOnce(
 				cp = &nextCP
 				watchRV = nextCP.RV
 				lastBookmarkFlush = time.Now()
+				lastCommit = lastBookmarkFlush
 				bufMu.Unlock()
 				return nil
 			}
@@ -819,10 +993,7 @@ func (r *Runner) runStreamOnce(
 			if nextRV == "" {
 				nextRV = curCP.RV
 			}
-			nextCP := icebergstore.Checkpoint{
-				RV:    nextRV,
-				Owner: r.cfg.Owner,
-			}
+			nextCP := r.nextCheckpoint(curCP, nextRV)
 
 			var commitErr error
 			if rc.IsUpsert() {
@@ -851,6 +1022,7 @@ func (r *Runner) runStreamOnce(
 			cp = &nextCP
 			watchRV = nextCP.RV
 			lastBookmarkFlush = time.Now()
+			lastCommit = lastBookmarkFlush
 			bufMu.Unlock()
 			return nil
 		}
@@ -867,11 +1039,12 @@ func (r *Runner) runStreamOnce(
 		// Background wall-clock flusher ensures buffered events and bookmarks commit
 		// on schedule even when the watch stream goes completely idle.
 		watchCtx, cancelWatch := context.WithCancel(ctx)
+		startRV := watchRV // the flusher may advance watchRV from here on
 		flusherDone := make(chan struct{})
 		go func() {
 			defer close(flusherDone)
 			flushTicker := time.NewTicker(rc.FlushInterval)
-			bookmarkTicker := time.NewTicker(r.cfg.BookmarkFlush)
+			bookmarkTicker := time.NewTicker(bookmarkEvery)
 			defer flushTicker.Stop()
 			defer bookmarkTicker.Stop()
 
@@ -886,7 +1059,7 @@ func (r *Runner) runStreamOnce(
 					}
 				case <-bookmarkTicker.C:
 					bufMu.Lock()
-					due := time.Since(lastBookmarkFlush) >= r.cfg.BookmarkFlush
+					due := time.Since(lastBookmarkFlush) >= bookmarkEvery
 					bufMu.Unlock()
 					if due {
 						if err := flush(true); err != nil {
@@ -898,10 +1071,11 @@ func (r *Runner) runStreamOnce(
 			}
 		}()
 
+		watchStarted := time.Now()
 		watchErr := client.WatchFrom(
 			watchCtx,
 			rc.GVR(),
-			watchRV,
+			startRV,
 			func(ev batch.Event) error {
 				metrics.WatchEventsTotal.WithLabelValues(gvkLabel, ev.Op).Inc()
 				bufMu.Lock()
@@ -929,42 +1103,65 @@ func (r *Runner) runStreamOnce(
 			return flushErr
 		}
 
-		// Flush any remaining buffered events or carry forward bookmark RV before reconnect.
+		// Flush any remaining buffered events or carry forward bookmark RV before
+		// reconnecting. This includes 410 Gone: a resync only diffs against the current
+		// state, so buffered events (e.g. of short-lived objects) would be lost.
 		bufMu.Lock()
 		hasPending := buf.Len() > 0
 		lastSeenRV := buf.LastRV()
-		bookmarkDue := time.Since(lastBookmarkFlush) >= r.cfg.BookmarkFlush
+		bookmarkDue := time.Since(lastBookmarkFlush) >= bookmarkEvery ||
+			(r.cfg.StaleTTL > 0 && time.Since(lastCommit) >= r.cfg.StaleTTL/3)
 		bufMu.Unlock()
-		if !errors.Is(watchErr, k8s.ErrGone) {
-			if hasPending {
-				if fErr := flush(false); fErr != nil {
+		if hasPending {
+			if fErr := flush(false); fErr != nil {
+				return fErr
+			}
+		} else {
+			if lastSeenRV != "" {
+				// Carry forward latest bookmark RV in memory for the next WatchFrom
+				// without mutating committed cp (preserving optimistic fencing accuracy).
+				watchRV = lastSeenRV
+			}
+			if bookmarkDue {
+				if fErr := flush(true); fErr != nil {
 					return fErr
 				}
-			} else if lastSeenRV != "" && lastSeenRV != cp.RV {
-				if bookmarkDue {
-					if fErr := flush(true); fErr != nil {
-						return fErr
-					}
-				} else {
-					// Carry forward latest bookmark RV in memory for the next WatchFrom
-					// without mutating committed cp (preserving optimistic fencing accuracy).
-					watchRV = lastSeenRV
-				}
+			}
+		}
+
+		if watchErr != nil && !errors.Is(watchErr, k8s.ErrGone) {
+			return watchErr
+		}
+		// Only now has the stream recovered. Clearing the error any earlier would
+		// defeat errorCooldown for failures that recur on every attempt.
+		r.clearError(entry.Name, rc)
+
+		// Back off if watches keep ending right away without an error to retry.
+		if time.Since(watchStarted) >= min(maxReconnectDelay, r.cfg.WatchTimeout/2) {
+			reconnectDelay = 0
+		} else {
+			reconnectDelay = min(max(2*reconnectDelay, minReconnectDelay), maxReconnectDelay)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(jitteredBackoff(reconnectDelay)):
 			}
 		}
 
 		if errors.Is(watchErr, k8s.ErrGone) {
 			log.Warn("watch returned 410 Gone; performing UID/RV diff resync", "old_rv", watchRV)
-			metrics.ResyncTotal.WithLabelValues(gvkLabel, "410_gone").Inc()
-			cp, err = r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log)
-			if err != nil {
+			if err := resync("410_gone"); err != nil {
 				return err
 			}
-			watchRV = cp.RV
+			watchRV, lastCommit = cp.RV, time.Now()
 			continue
 		}
-		if watchErr != nil {
-			return watchErr
+
+		// CRDs can gain fields at any time; pick them up on the next reconnect.
+		if rev, err := schema.Revision(disc, rc.GVK()); err != nil {
+			log.Warn("failed to check for openapi schema changes", "err", err)
+		} else if rev != "" && rev != schemaRev { // "" while temporarily not served
+			return errSchemaChanged
 		}
 	}
 }
@@ -1012,16 +1209,70 @@ func (r *Runner) resyncFullList(
 	prevCP *icebergstore.Checkpoint,
 	log *slog.Logger,
 ) (*icebergstore.Checkpoint, error) {
+	cp, err := r.tryResync(ctx, client, enc, ident, cluster, rc, prevCP, log)
+	if errors.Is(err, k8s.ErrListExpired) {
+		// Paging took longer than etcd keeps old revisions, and would again.
+		log.Warn("list expired before its last page; retrying without pagination")
+		client.DisablePaging()
+		cp, err = r.tryResync(ctx, client, enc, ident, cluster, rc, prevCP, log)
+	}
+	return cp, err
+}
+
+func (r *Runner) tryResync(
+	ctx context.Context,
+	client *k8s.StreamClient,
+	enc *encoder.BatchEncoder,
+	ident []string,
+	cluster string,
+	rc config.ResourceConfig,
+	prevCP *icebergstore.Checkpoint,
+	log *slog.Logger,
+) (*icebergstore.Checkpoint, error) {
 	if rc.IsUpsert() {
 		return r.resyncUpsertOverwrite(ctx, client, enc, ident, cluster, rc, prevCP, log)
 	}
 
-	// Append-only mode: scan currently-live UIDs (__uid, __rv, __op) for this cluster so we emit
+	// Append-only mode: scan the known objects (__uid, __rv, __op) of this cluster so we emit
 	// only diffs (ADDED/MODIFIED) plus synthetic DELETED tombstones for offline deletes.
-	liveInIceberg, err := r.store.ScanLiveUIDs(ctx, ident, cluster)
+	known, err := r.store.ScanClusterState(ctx, ident, cluster)
 	if err != nil {
 		return nil, fmt.Errorf("scan live UIDs before resync: %w", err)
 	}
+	nextCP := r.nextCheckpoint(prevCP, "")
+	if uid := client.ClusterUID(ctx); uid != "" {
+		nextCP.ClusterUID = uid
+	}
+	cp, err := r.resyncDiff(ctx, client, enc, ident, cluster, rc, known, prevCP, nextCP, log)
+	if errors.Is(err, errRVRegressed) {
+		// Lift all new rows above every existing one so that they supersede them.
+		nextCP.RVOffset = known.MaxRV
+		log.Warn("cluster resourceVersions went backwards; raising __rv offset", "rv_offset", nextCP.RVOffset)
+		cp, err = r.resyncDiff(ctx, client, enc, ident, cluster, rc, known, prevCP, nextCP, log)
+	}
+	return cp, err
+}
+
+// errRVRegressed reports that rows written with the current __rv offset would not
+// supersede older rows of the same objects.
+var errRVRegressed = errors.New("cluster resourceVersion went backwards")
+
+// resyncDiff lists the cluster and commits the difference to known as nextCP, with
+// its RV set to that of the List.
+func (r *Runner) resyncDiff(
+	ctx context.Context,
+	client *k8s.StreamClient,
+	enc *encoder.BatchEncoder,
+	ident []string,
+	cluster string,
+	rc config.ResourceConfig,
+	known *icebergstore.ClusterState,
+	prevCP *icebergstore.Checkpoint,
+	nextCP icebergstore.Checkpoint,
+	log *slog.Logger,
+) (*icebergstore.Checkpoint, error) {
+	enc.SetRVOffset(nextCP.RVOffset)
+	liveInIceberg := maps.Clone(known.Live)
 
 	var (
 		records   []arrow.RecordBatch
@@ -1064,6 +1315,13 @@ func (r *Runner) resyncFullList(
 
 	onItem := func(ev batch.Event) error {
 		ev.Synthetic = true
+		curRV := batch.ParseRV(ev.ResourceVersion)
+		if curRV > 0 {
+			curRV += nextCP.RVOffset
+			if curRV < max(known.Live[ev.UID], known.Deleted[ev.UID]) {
+				return errRVRegressed
+			}
+		}
 		if ev.Op == batch.OpModified || ev.Op == batch.OpDeleted {
 			// Changed while the initial WatchList sync was still streaming. Its
 			// higher __rv supersedes the row emitted for the initial state, if any.
@@ -1082,7 +1340,6 @@ func (r *Runner) resyncFullList(
 			return appendEvent(ev)
 		}
 		delete(liveInIceberg, ev.UID)
-		curRV := batch.ParseRV(ev.ResourceVersion)
 		if curRV != prevRV || curRV == 0 {
 			ev.Op = batch.OpModified
 			modified++
@@ -1102,6 +1359,10 @@ func (r *Runner) resyncFullList(
 		if err != nil {
 			return nil, fmt.Errorf("full list resync: %w", err)
 		}
+	}
+	// The tombstones below use listRV, so it must not be behind any existing row.
+	if rv := batch.ParseRV(listRV); rv > 0 && rv+nextCP.RVOffset < known.MaxRV {
+		return nil, errRVRegressed
 	}
 
 	// Synthesize DELETED tombstones for UIDs present in Iceberg but absent from the live List.
@@ -1128,10 +1389,7 @@ func (r *Runner) resyncFullList(
 		return nil, err
 	}
 
-	nextCP := icebergstore.Checkpoint{
-		RV:    listRV,
-		Owner: r.cfg.Owner,
-	}
+	nextCP.RV = listRV
 	if _, err := r.store.AppendWithCheckpoint(ctx, ident, cluster, records, prevCP, nextCP); err != nil {
 		return nil, fmt.Errorf("commit resync rv=%s: %w", listRV, err)
 	}
@@ -1220,9 +1478,9 @@ func (r *Runner) resyncUpsertOverwrite(
 		return nil, err
 	}
 
-	nextCP := icebergstore.Checkpoint{
-		RV:    listRV,
-		Owner: r.cfg.Owner,
+	nextCP := r.nextCheckpoint(prevCP, listRV)
+	if uid := client.ClusterUID(ctx); uid != "" {
+		nextCP.ClusterUID = uid
 	}
 	overwriteCP := nextCP
 	if late.Len() > 0 {

@@ -71,6 +71,10 @@ func newJSONAPIServer(t *testing.T, coreAPI func() string, pods http.HandlerFunc
 				body = coreAPI()
 			}
 		case "/api/v1/pods":
+			if r.URL.Query().Get("watch") != "true" {
+				_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"1000"},"items":[]}`))
+				return
+			}
 			pods(w, r)
 			return
 		default:

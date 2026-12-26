@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -28,6 +29,7 @@ type BatchEncoder struct {
 	protoDesc   *ProtoDescriptor
 	alloc       memory.Allocator
 	typeMeta    map[string]any // apiVersion/kind defaults, see SetGVK
+	rvOffset    int64          // see SetRVOffset
 }
 
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
@@ -53,6 +55,12 @@ func (e *BatchEncoder) SetGVK(gvk schema.GroupVersionKind) {
 	e.typeMeta = map[string]any{"apiVersion": apiVersion, "kind": kind}
 }
 
+// SetRVOffset sets the value added to every resourceVersion written to __rv. It
+// keeps __rv increasing after a cluster's own resourceVersions went backwards.
+func (e *BatchEncoder) SetRVOffset(offset int64) {
+	e.rvOffset = offset
+}
+
 // ArrowSchema returns the Arrow schema produced by this encoder.
 func (e *BatchEncoder) ArrowSchema() *arrow.Schema {
 	return e.arrowSchema
@@ -76,7 +84,11 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		// 1. Write the 6 required metadata columns.
 		rb.Field(topIdx[kschema.ColCluster]).(*array.StringBuilder).Append(cluster)
 		rb.Field(topIdx[kschema.ColUID]).(*array.StringBuilder).Append(ev.UID)
-		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(batch.ParseRV(ev.ResourceVersion))
+		rv := batch.ParseRV(ev.ResourceVersion)
+		if rv > 0 {
+			rv += e.rvOffset
+		}
+		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(rv)
 		rb.Field(topIdx[kschema.ColOp]).(*array.StringBuilder).Append(ev.Op)
 		rb.Field(topIdx[kschema.ColSynthetic]).(*array.BooleanBuilder).Append(ev.Synthetic)
 		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(syncedTS)
@@ -177,7 +189,8 @@ func appendJSONValue(b array.Builder, v any) error {
 		return nil
 
 	case *array.Int32Builder:
-		if n, ok := toInt64(v); ok {
+		// NULL rather than a wrapped around, wrong value.
+		if n, ok := toInt64(v); ok && n >= math.MinInt32 && n <= math.MaxInt32 {
 			builder.Append(int32(n))
 		} else {
 			builder.AppendNull()
@@ -310,8 +323,15 @@ func toInt64(v any) (int64, bool) {
 	case int:
 		return int64(n), true
 	case json.Number:
-		i, err := n.Int64()
-		return i, err == nil
+		if i, err := n.Int64(); err == nil {
+			return i, true
+		}
+		// Integers may also be written like 5.0 or 1e3.
+		f, err := n.Float64()
+		if err != nil || f != math.Trunc(f) || math.Abs(f) >= 1<<63 {
+			return 0, false
+		}
+		return int64(f), true
 	default:
 		return 0, false
 	}

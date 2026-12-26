@@ -14,7 +14,7 @@
 - **Horizontal sharding**: Distributes clusters across worker pods via SHA-256 Rendezvous Hashing in either `statefulset` (ordinal) or `lease` (Deployment HA) mode.
 - **Resilient recovery**: Handles `410 Gone` via UID/RV diff resyncs (marking inferred changes with `__synthetic = true`), tombstones removed or stale (`staleTTL`) clusters, and skips unsupported resources via Aggregated Discovery.
 - **Built-in metadata tables**: Tracks cluster version/discovery/kubeconfig metadata in `icekube_clusters` and classified operational errors in `icekube_errors`.
-- **Optional self-hosted compactor (`icekube compact`)**: Conflict-free bin-packing, safe historical row pruning (`--retention`), self-contained daily archival (`--archive-suffix`), and snapshot expiration.
+- **Optional self-hosted compactor (`icekube compact`)**: Conflict-free bin-packing, safe historical row pruning (`--retention`), self-contained daily archival (`--archive-suffix`), snapshot expiration, and metadata file cleanup (`--expire-metadata`).
 
 ---
 
@@ -116,7 +116,7 @@ resources:
 | Field | Default | Description |
 |---|---|---|
 | `group`, `version`, `resource`, `kind` | — | Kubernetes GVR/GVK to stream (`group: ""` for core v1). |
-| `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). |
+| `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). Required when two entries would share a table, e.g. two versions of one resource. |
 | `mode` | `append` | `append` (CDC log + auto-created `_current` view) or `upsert` (V2 Equality Deletes). |
 | `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `(day(__ts), identity(__cluster))` vs `identity(__cluster)` only. |
 | `coalesce` | `true` | Coalesce rapid updates for the same UID within a micro-batch. |
@@ -132,7 +132,7 @@ Every resource table injects six `__`-prefixed metadata columns alongside the fu
 |---|---|---|
 | `__cluster` | `string` | Kubeconfig context name (partition key). |
 | `__uid` | `string` | Kubernetes `metadata.uid`. |
-| `__rv` | `int64` | Parsed numeric `metadata.resourceVersion` (fallback `-1`). |
+| `__rv` | `int64` | Numeric `metadata.resourceVersion` (`0` if not numeric). Offset to keep increasing if the cluster is rebuilt or restored from a backup. |
 | `__op` | `string` | `LIST`, `ADDED`, `MODIFIED`, or `DELETED`. |
 | `__synthetic` | `boolean` | `true` when inferred during `410 Gone` resync, cluster removal, `staleTTL`, or archive baseline. |
 | `__ts` | `timestamptz` | UTC ingestion timestamp. |
@@ -191,8 +191,11 @@ icekube compact \
   --retention 168h \
   --archive-suffix _archive \
   --expire-snapshots 24h \
-  --retain-last 1
+  --retain-last 1 \
+  --expire-metadata 72h
 ```
+
+`--expire-metadata` deletes old `*.metadata.json` files that the table no longer references; every commit leaves one behind. Skip it if your catalog already cleans them up.
 
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`.
 

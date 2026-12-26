@@ -73,9 +73,9 @@ service:
   port: 9090
   annotations: {}
 
+# prometheus.io/port defaults to the port of config.metricsAddr.
 podAnnotations:
   prometheus.io/scrape: "true"
-  prometheus.io/port: "9090"
   prometheus.io/path: "/metrics"
 
 podLabels: {}
@@ -118,6 +118,7 @@ compactor:
   archiveSuffix: ""      # e.g., "_archive" for self-contained daily archive tables
   minFiles: 2
   expireSnapshots: 24h
+  expireMetadata: 72h    # delete unreferenced *.metadata.json files (0 disables)
   retainLast: 1
   resources:
     requests:

@@ -43,8 +43,8 @@ type Options struct {
 	// followed by all events from that day.
 	ArchiveSuffix string
 
-	// MinFilesToCompact skips rewriting a cluster if it has fewer than this many
-	// data files and Retention <= 0. Defaults to 2.
+	// MinFilesToCompact is the number of data files a partition needs before it is
+	// rewritten, unless it has delete files or rows to prune. Defaults to 2.
 	MinFilesToCompact int
 
 	// ExpireSnapshotsOlderThan expires Iceberg snapshots older than this duration.
@@ -54,6 +54,13 @@ type Options struct {
 	// RetainLastSnapshots is the minimum number of snapshots to keep during expiration.
 	// Defaults to 1.
 	RetainLastSnapshots int
+
+	// ExpireMetadataOlderThan deletes table metadata files older than this duration
+	// that the table no longer references. When <= 0, none are deleted.
+	ExpireMetadataOlderThan time.Duration
+
+	// ExpireOnly skips compaction and pruning and only expires snapshots and metadata.
+	ExpireOnly bool
 
 	// Clusters optionally restricts compaction to specific cluster names.
 	// When empty, all clusters found in icekube.checkpoint.* table properties are compacted.
@@ -77,6 +84,7 @@ type TableStats struct {
 	DaysArchived     int
 	RowsArchived     int64
 	SnapshotsExpired bool
+	MetadataDeleted  int
 }
 
 // CompactTable compacts small Parquet files, sorts rows by (__uid, __rv),
@@ -125,6 +133,9 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 		// Fall back to whole-table compaction if no checkpoint properties exist.
 		clusters = []string{""}
 	}
+	if opts.ExpireOnly {
+		clusters = nil
+	}
 
 	c := &clusterCompactor{
 		cat:      cat,
@@ -170,6 +181,13 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 		)
 	}
 
+	if opts.ExpireMetadataOlderThan > 0 {
+		stats.MetadataDeleted, err = expireMetadata(ctx, cat, ident, nowFn().Add(-opts.ExpireMetadataOlderThan))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("expire metadata files of %v: %w", ident, err))
+		}
+	}
+
 	return stats, errors.Join(errs...)
 }
 
@@ -189,7 +207,8 @@ type clusterCompactor struct {
 // rewrite is a compacted replacement for one cluster's files, written to storage
 // but not yet committed.
 type rewrite struct {
-	inputs     map[string]struct{} // paths of the data and delete files it replaces
+	inputs     map[string]struct{} // paths of the cluster's data and delete files it is based on
+	oldFiles   []iceberg.DataFile  // the data files it replaces
 	newFiles   []iceberg.DataFile
 	rowsBefore int64
 	rowsAfter  int64
@@ -244,7 +263,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 
 		inputs := filePaths(oldFiles, oldDeleteFiles)
 		if pending == nil || !maps.Equal(pending.inputs, inputs) {
-			pending, err = c.rewrite(ctx, tbl, scan, cluster, oldFiles, oldDeleteFiles, stats)
+			pending, err = c.rewrite(ctx, tbl, scanOpts, cluster, oldFiles, oldDeleteFiles, stats)
 			if err != nil {
 				return err
 			}
@@ -254,10 +273,10 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 			pending.inputs = inputs
 		}
 
-		if err = c.commit(ctx, tbl, cluster, oldFiles, oldDeleteFiles, pending.newFiles); err == nil {
+		if err = c.commit(ctx, tbl, cluster, pending.oldFiles, oldDeleteFiles, pending.newFiles); err == nil {
 			pruned := pending.rowsBefore - pending.rowsAfter
 			stats.ClustersScanned++
-			stats.FilesReplaced += len(oldFiles)
+			stats.FilesReplaced += len(pending.oldFiles)
 			stats.FilesWritten += len(pending.newFiles)
 			stats.RowsBefore += pending.rowsBefore
 			stats.RowsAfter += pending.rowsAfter
@@ -265,7 +284,7 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 			c.logger.Info("compacted cluster partition",
 				"table", stats.Table,
 				"cluster", cluster,
-				"files_replaced", len(oldFiles),
+				"files_replaced", len(pending.oldFiles),
 				"files_written", len(pending.newFiles),
 				"rows_before", pending.rowsBefore,
 				"rows_after", pending.rowsAfter,
@@ -300,12 +319,81 @@ func (c *clusterCompactor) commit(ctx context.Context, tbl *table.Table, cluster
 	return nil
 }
 
+// partitionKey identifies a partition of a table written by icekube.
+type partitionKey struct {
+	cluster string
+	day     int64 // days since the epoch; 0 if the table is not partitioned by day
+}
+
+// groupByPartition returns the partition of each file, or false if the table has a
+// layout other than icekube's own, in which case its files must be treated as one.
+func groupByPartition(spec iceberg.PartitionSpec, files []iceberg.DataFile) (keys []partitionKey, byDay, ok bool) {
+	var clusterField, dayField int
+	for _, f := range spec.Fields() {
+		if len(f.SourceIDs) != 1 {
+			return nil, false, false
+		}
+		switch f.Transform.(type) {
+		case iceberg.IdentityTransform:
+			if f.SourceIDs[0] != schema.FieldIDCluster {
+				return nil, false, false
+			}
+			clusterField = f.FieldID
+		case iceberg.DayTransform:
+			if f.SourceIDs[0] != schema.FieldIDTS {
+				return nil, false, false
+			}
+			dayField = f.FieldID
+		default:
+			return nil, false, false
+		}
+	}
+	if clusterField == 0 {
+		return nil, false, false
+	}
+	for _, f := range files {
+		if int(f.SpecID()) != spec.ID() {
+			return nil, false, false
+		}
+		var key partitionKey
+		if key.cluster, ok = f.Partition()[clusterField].(string); !ok {
+			return nil, false, false
+		}
+		if dayField != 0 {
+			day, ok := f.Partition()[dayField].(iceberg.Date)
+			if !ok {
+				return nil, false, false
+			}
+			key.day = int64(day)
+		}
+		keys = append(keys, key)
+	}
+	return keys, dayField != 0, true
+}
+
+// rowPartitions returns the partition of each row, matching groupByPartition.
+func rowPartitions(arrowTbl arrow.Table, byDay bool) []partitionKey {
+	n := int(arrowTbl.NumRows())
+	sc := arrowTbl.Schema()
+	keys := make([]partitionKey, n)
+	for i, cluster := range extractStringCol(arrowTbl.Column(sc.FieldIndices(schema.ColCluster)[0]), n) {
+		keys[i].cluster = cluster
+	}
+	if byDay {
+		for i, ts := range extractTimestampCol(arrowTbl.Column(sc.FieldIndices(schema.ColTS)[0]), n) {
+			keys[i].day = floorDiv(ts, int64(24*time.Hour/time.Microsecond))
+		}
+	}
+	return keys
+}
+
 // rewrite archives closed days (if enabled) and writes the compacted files for one
-// cluster. It returns nil if the cluster needs no compaction.
+// cluster. Only partitions that have enough files, delete files, or rows to prune
+// are rewritten. It returns nil if there are none.
 func (c *clusterCompactor) rewrite(
 	ctx context.Context,
 	tbl *table.Table,
-	scan *table.Scan,
+	scanOpts []table.ScanOption,
 	cluster string,
 	oldFiles, oldDeleteFiles []iceberg.DataFile,
 	stats *TableStats,
@@ -313,18 +401,45 @@ func (c *clusterCompactor) rewrite(
 	if len(oldFiles) == 0 {
 		return nil, nil
 	}
-	if len(oldFiles) < c.minFiles && len(oldDeleteFiles) == 0 && c.opts.Retention <= 0 {
+	fileKeys, byDay, perPartition := groupByPartition(tbl.Spec(), oldFiles)
+	if !perPartition {
+		fileKeys, byDay = make([]partitionKey, len(oldFiles)), false
+	}
+	filesIn := make(map[partitionKey]int)
+	for _, key := range fileKeys {
+		filesIn[key]++
+	}
+	dirty := make(map[partitionKey]bool)
+	for key, files := range filesIn {
+		// Delete files may span partitions, so they force rewriting all of them.
+		if files >= c.minFiles || len(oldDeleteFiles) > 0 {
+			dirty[key] = true
+		}
+	}
+	if len(dirty) == 0 && c.opts.Retention <= 0 {
 		return nil, nil
 	}
 
-	arrowTbl, err := scan.ToArrowTable(ctx)
+	if c.opts.Retention <= 0 && cluster != "" && byDay && len(dirty) < len(filesIn) {
+		// Without pruning only the days to be rewritten need to be read.
+		var days iceberg.BooleanExpression = iceberg.AlwaysFalse{}
+		for key := range dirty {
+			start := time.Unix(key.day*24*60*60, 0)
+			days = iceberg.NewOr(days, iceberg.NewAnd(
+				iceberg.GreaterThanEqual(iceberg.Reference(schema.ColTS), start.UnixMicro()),
+				iceberg.LessThan(iceberg.Reference(schema.ColTS), start.Add(24*time.Hour).UnixMicro()),
+			))
+		}
+		scanOpts = append(slices.Clone(scanOpts), table.WithRowFilter(iceberg.NewAnd(
+			iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster), days)))
+	}
+	arrowTbl, err := tbl.Scan(scanOpts...).ToArrowTable(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("scan table %v cluster=%q: %w", c.ident, cluster, err)
 	}
 	defer arrowTbl.Release()
 
-	rowsBefore := arrowTbl.NumRows()
-	if rowsBefore == 0 {
+	if arrowTbl.NumRows() == 0 && len(oldDeleteFiles) == 0 {
 		return nil, nil
 	}
 
@@ -354,18 +469,47 @@ func (c *clusterCompactor) rewrite(
 	if err != nil {
 		return nil, fmt.Errorf("select rows for %v cluster=%q: %w", c.ident, cluster, err)
 	}
-	rowsAfter := int64(len(keepIndices))
 
-	// If nothing was pruned, no delete files exist, and file count is already < minFiles, skip rewrite.
-	if rowsAfter == rowsBefore && len(oldDeleteFiles) == 0 && len(oldFiles) < c.minFiles {
+	rowKeys := make([]partitionKey, arrowTbl.NumRows())
+	if perPartition {
+		rowKeys = rowPartitions(arrowTbl, byDay)
+	}
+	kept := make([]bool, len(rowKeys))
+	for _, i := range keepIndices {
+		kept[i] = true
+	}
+	for i, key := range rowKeys {
+		if !kept[i] {
+			dirty[key] = true
+		}
+	}
+	if len(dirty) == 0 {
 		stats.ClustersScanned++
-		stats.RowsBefore += rowsBefore
-		stats.RowsAfter += rowsBefore
+		stats.RowsBefore += arrowTbl.NumRows()
+		stats.RowsAfter += arrowTbl.NumRows()
 		return nil, nil
 	}
 
-	out := &rewrite{rowsBefore: rowsBefore, rowsAfter: rowsAfter}
-	if rowsAfter == 0 {
+	out := &rewrite{rowsBefore: arrowTbl.NumRows(), rowsAfter: int64(len(keepIndices))}
+	var recorded, read int64
+	for i, f := range oldFiles {
+		if dirty[fileKeys[i]] {
+			out.oldFiles = append(out.oldFiles, f)
+			recorded += f.Count()
+		}
+	}
+	for _, key := range rowKeys {
+		if dirty[key] {
+			read++
+		}
+	}
+	// The files and rows of a partition are selected independently; never replace
+	// files unless exactly their rows were read.
+	if len(oldDeleteFiles) == 0 && recorded != read {
+		return nil, fmt.Errorf("compaction of %v cluster=%q read %d rows from files containing %d", c.ident, cluster, read, recorded)
+	}
+	keepIndices = slices.DeleteFunc(keepIndices, func(i int64) bool { return !dirty[rowKeys[i]] })
+	if len(keepIndices) == 0 {
 		return out, nil
 	}
 	compactedRec, err := takeRecordBatch(ctx, arrowTbl, keepIndices)
