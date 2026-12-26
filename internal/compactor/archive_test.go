@@ -55,11 +55,11 @@ func TestCompactTableWithDailyArchive(t *testing.T) {
 		t.Fatalf("NewBatchEncoder: %v", err)
 	}
 
-	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
-	day1 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC) // 40d ago
-	day2 := time.Date(2026, 11, 16, 14, 0, 0, 0, time.UTC) // 39d ago
+	now := time.Date(2026, 12, 17, 18, 0, 0, 0, time.UTC) // retention cutoff: Nov 17
+	day1 := time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 11, 16, 14, 0, 0, 0, time.UTC)
 	day2Start := time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC)
-	today := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	today := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 
 	appendEvents := func(ts time.Time, rv string, prev *icebergstore.Checkpoint, evs []batch.Event) *icebergstore.Checkpoint {
 		rec, err := enc.Encode("cluster-a", ts, evs)
@@ -170,7 +170,7 @@ func TestCompactTableWithDailyArchive(t *testing.T) {
 	stats2, err := CompactTable(ctx, cat, ident, Options{
 		Retention:     30 * 24 * time.Hour,
 		ArchiveSuffix: "_archive",
-		Now:           func() time.Time { return now },
+		Now:           func() time.Time { return now.Add(24 * time.Hour) },
 	})
 	if err != nil {
 		t.Fatalf("second CompactTable with archive: %v", err)

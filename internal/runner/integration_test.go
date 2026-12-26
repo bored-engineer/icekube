@@ -235,21 +235,21 @@ func TestEndToEndProtobufListWatchAnd410Rollover(t *testing.T) {
 			w.Header().Set("Content-Type", batch.ContentTypeProtobuf)
 			if call == 1 {
 				// Cold start (epoch 1): pod-a + pod-b at listRV=100.
-				list := &metav1.List{
+				list := &corev1.PodList{
 					ListMeta: metav1.ListMeta{ResourceVersion: "100"},
-					Items: []runtime.RawExtension{
-						{Raw: wrapK8sProto(t, podA)},
-						{Raw: wrapK8sProto(t, podB)},
+					Items: []corev1.Pod{
+						*podA,
+						*podB,
 					},
 				}
 				_, _ = w.Write(wrapK8sProto(t, list))
 			} else {
 				// 410 Gone resync: pod-a deleted offline, pod-b unchanged (rv=105), pod-c added offline (rv=180).
-				list := &metav1.List{
+				list := &corev1.PodList{
 					ListMeta: metav1.ListMeta{ResourceVersion: "200"},
-					Items: []runtime.RawExtension{
-						{Raw: wrapK8sProto(t, podBModified)},
-						{Raw: wrapK8sProto(t, podC)},
+					Items: []corev1.Pod{
+						*podBModified,
+						*podC,
 					},
 				}
 				_, _ = w.Write(wrapK8sProto(t, list))
@@ -422,8 +422,8 @@ current-context: test-cluster
 		t.Fatalf("LoadTable after removal: %v", err)
 	}
 	cpAfterRemoval, err := icebergstore.ReadCheckpoint(tblAfterRemoval, "test-cluster")
-	if err != nil || cpAfterRemoval == nil || cpAfterRemoval.RV != "201" {
-		t.Fatalf("expected checkpoint rv=201 after cluster removal tombstones, got %+v err=%v", cpAfterRemoval, err)
+	if err != nil || cpAfterRemoval == nil || cpAfterRemoval.RV != "" {
+		t.Fatalf("expected an empty checkpoint rv (forcing a resync) after cluster removal, got %+v err=%v", cpAfterRemoval, err)
 	}
 
 	// Verify k8s.icekube_clusters metadata table recorded version + discovery + skippedResources.

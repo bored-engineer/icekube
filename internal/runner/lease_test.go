@@ -1,0 +1,87 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	coordinationv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	icebergstore "github.com/bored-engineer/icekube/internal/iceberg"
+	"github.com/bored-engineer/icekube/internal/shard"
+)
+
+const unreachableKubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- name: c1
+  cluster:
+    server: http://127.0.0.1:1
+contexts:
+- name: c1
+  context:
+    cluster: c1
+`
+
+// A reconcile can block for a long time on shutdowns and tombstone scans. The peer
+// Lease must keep being renewed meanwhile, or other pods take over this one's shard.
+func TestLeaseIsRenewedDuringSlowReconcile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r := newTestRunner(t, icebergstore.NewStore(newTestCatalog(t)), "append")
+	r.cfg.Kubeconfig = filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(r.cfg.Kubeconfig, []byte(unreachableKubeconfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := fake.NewClientset()
+	leases := client.CoordinationV1().Leases("icekube")
+	r.SetLeaseDiscoverer(&shard.LeasePeerDiscoverer{
+		Client: client, Namespace: "icekube", Self: "pod-a", LeaseDuration: 30 * time.Second, RenewInterval: 20 * time.Millisecond,
+	})
+
+	r.mu.Lock() // Stands in for a reconcile that is stuck.
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+
+	renewedAfter := func(after time.Time) time.Time {
+		t.Helper()
+		for ctx.Err() == nil {
+			if l, err := leases.Get(ctx, "icekube-peer-pod-a", metav1.GetOptions{}); err == nil && l.Spec.RenewTime.After(after) {
+				return l.Spec.RenewTime.Time
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("Lease was not renewed while a reconcile was in progress")
+		return time.Time{}
+	}
+	renewedAfter(time.Time{})
+
+	// A peer joining triggers another reconcile request.
+	peer, dur, now := "pod-b", int32(30), metav1.NewMicroTime(time.Now())
+	if _, err := leases.Create(ctx, &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "icekube-peer-pod-b", Labels: map[string]string{"app.kubernetes.io/component": "icekube-peer"}},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &peer, LeaseDurationSeconds: &dur, RenewTime: &now},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for sawPeer := false; !sawPeer; {
+		if ctx.Err() != nil {
+			t.Fatal("peer change was not observed while a reconcile was in progress")
+		}
+		r.stateMu.Lock()
+		sawPeer = len(r.activePeers) == 2
+		r.stateMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	renewedAfter(time.Now())
+
+	r.mu.Unlock()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+}

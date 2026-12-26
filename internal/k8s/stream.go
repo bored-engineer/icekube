@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
@@ -233,38 +234,58 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 	return nil, "", lastErr
 }
 
+// decodeProtoListPage walks a typed <Kind>List protobuf message (e.g. PodList).
+// Every Kubernetes list type encodes ListMeta as field 1 and each item as a
+// complete object message in repeated field 2. This is NOT the wire format of
+// metav1.List, whose items are RawExtension wrappers, so the generic type
+// cannot be used to decode real API server responses.
 func decodeProtoListPage(body []byte, onItem func(batch.Event) error) (rv, cont string, err error) {
 	inner, _, err := encoder.UnwrapKubernetesProtoEnvelope(body)
 	if err != nil {
 		return "", "", err
 	}
-	var list metav1.List
-	if err := list.Unmarshal(inner); err != nil {
-		return "", "", fmt.Errorf("unmarshal metav1.List protobuf: %w", err)
-	}
-	for _, item := range list.Items {
-		itemRaw, itemCT, err := encoder.UnwrapKubernetesProtoEnvelope(item.Raw)
-		if err != nil {
-			return "", "", err
+	var meta metav1.ListMeta
+	for b := inner; len(b) > 0; {
+		num, wtype, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return "", "", fmt.Errorf("decode protobuf list: %w", protowire.ParseError(n))
 		}
-		if itemCT == "" {
-			itemCT = batch.ContentTypeProtobuf
+		b = b[n:]
+		if wtype != protowire.BytesType || (num != 1 && num != 2) {
+			m := protowire.ConsumeFieldValue(num, wtype, b)
+			if m < 0 {
+				return "", "", fmt.Errorf("decode protobuf list: %w", protowire.ParseError(m))
+			}
+			b = b[m:]
+			continue
 		}
-		uid, itemRV, err := encoder.ExtractObjectMetaFromProto(itemRaw)
+		val, m := protowire.ConsumeBytes(b)
+		if m < 0 {
+			return "", "", fmt.Errorf("decode protobuf list: %w", protowire.ParseError(m))
+		}
+		b = b[m:]
+
+		if num == 1 {
+			if err := meta.Unmarshal(val); err != nil {
+				return "", "", fmt.Errorf("unmarshal protobuf ListMeta: %w", err)
+			}
+			continue
+		}
+		uid, itemRV, err := encoder.ExtractObjectMetaFromProto(val)
 		if err != nil {
-			return "", "", err
+			return "", "", fmt.Errorf("decode protobuf list item metadata: %w", err)
 		}
 		if err := onItem(batch.Event{
 			UID:             uid,
 			ResourceVersion: itemRV,
 			Op:              batch.OpList,
-			ContentType:     itemCT,
-			Raw:             itemRaw,
+			ContentType:     batch.ContentTypeProtobuf,
+			Raw:             val,
 		}); err != nil {
 			return "", "", err
 		}
 	}
-	return list.ResourceVersion, list.Continue, nil
+	return meta.ResourceVersion, meta.Continue, nil
 }
 
 func decodeJSONListPage(body []byte, onItem func(batch.Event) error) (rv, cont string, err error) {
@@ -293,6 +314,14 @@ func decodeJSONListPage(body []byte, onItem func(batch.Event) error) (rv, cont s
 // returning (listRV, true, nil) once the k8s.io/initial-events-end="true" bookmark
 // arrives. If the server rejects WatchList (HTTP 400/405/422/501), it returns
 // ("", false, nil) so callers can fall back to paginated ListAll.
+//
+// Initial objects are delivered with Op LIST. Changes that race with the initial
+// sync are delivered before the end bookmark as MODIFIED or DELETED events with
+// their original Op, and callers must apply them: the returned listRV is past
+// them, so a subsequent watch will not replay them.
+//
+// The stream is aborted if the server sends nothing for listPageTimeout, so a
+// half-open connection cannot block the caller forever.
 func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, bool, error) {
 	q := url.Values{}
 	q.Set("watch", "true")
@@ -300,8 +329,17 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	q.Set("resourceVersionMatch", "NotOlderThan")
 	q.Set("allowWatchBookmarks", "true")
 
+	idleCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(c.listPageTimeout, func() { cancel(errWatchListIdle) })
+	defer idle.Stop()
+	timedOut := func() bool {
+		return ctx.Err() == nil && errors.Is(context.Cause(idleCtx), errWatchListIdle)
+	}
+	idleErr := fmt.Errorf("watchlist %s: no data received for %s: %w", gvr.Resource, c.listPageTimeout, context.DeadlineExceeded)
+
 	reqURL := c.baseURL + resourceURLPath(gvr) + "?" + q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	req, err := http.NewRequestWithContext(idleCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return "", false, err
 	}
@@ -310,6 +348,9 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		metrics.RecordK8sRequest("WATCH", http.MethodGet, 0, 0)
+		if timedOut() {
+			return "", false, idleErr
+		}
 		return "", false, fmt.Errorf("watchlist %s: %w", gvr.Resource, err)
 	}
 	metrics.RecordK8sRequest("WATCH", http.MethodGet, resp.StatusCode, 0)
@@ -327,12 +368,51 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 	}
 
 	ct := resp.Header.Get("Content-Type")
-	if strings.HasPrefix(ct, batch.ContentTypeProtobuf) {
-		rv, err := readProtoWatchList(resp.Body, onItem)
-		return rv, true, err
+	delivered := false
+	deliver := func(ev batch.Event) error {
+		delivered = true
+		return onItem(ev)
 	}
-	rv, err := readJSONWatchList(resp.Body, onItem)
+	body := &idleTimeoutReader{r: resp.Body, timer: idle, timeout: c.listPageTimeout}
+	var rv string
+	if strings.HasPrefix(ct, batch.ContentTypeProtobuf) {
+		rv, err = readProtoWatchList(body, deliver)
+	} else {
+		rv, err = readJSONWatchList(body, deliver)
+	}
+	if err != nil && timedOut() {
+		if !delivered {
+			// The server accepted the request but never started the initial
+			// sync (e.g. it ignores sendInitialEvents); use a plain List.
+			return "", false, nil
+		}
+		return "", true, idleErr
+	}
 	return rv, true, err
+}
+
+var errWatchListIdle = errors.New("watchlist stream idle")
+
+// idleTimeoutReader arms timer only while blocked in Read, so time the caller
+// spends processing events does not count as the server being idle.
+type idleTimeoutReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (t *idleTimeoutReader) Read(p []byte) (int, error) {
+	t.timer.Reset(t.timeout)
+	defer t.timer.Stop()
+	return t.r.Read(p)
+}
+
+// watchListOp maps a pre-bookmark WatchList event type to a batch Op.
+func watchListOp(eventType string) string {
+	if eventType == batch.OpAdded {
+		return batch.OpList
+	}
+	return eventType
 }
 
 func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, error) {
@@ -372,7 +452,7 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 					return partial.ResourceVersion, nil
 				}
 			}
-		case batch.OpAdded:
+		case batch.OpAdded, batch.OpModified, batch.OpDeleted:
 			uid, rv, err := encoder.ExtractObjectMetaFromProto(inner)
 			if err != nil {
 				return "", err
@@ -380,7 +460,7 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			if err := onItem(batch.Event{
 				UID:             uid,
 				ResourceVersion: rv,
-				Op:              batch.OpList,
+				Op:              watchListOp(we.Type),
 				ContentType:     itemCT,
 				Raw:             inner,
 			}); err != nil {
@@ -410,13 +490,13 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 			if hdr.Metadata.Annotations[metav1.InitialEventsAnnotationKey] == "true" {
 				return hdr.Metadata.ResourceVersion, nil
 			}
-		case batch.OpAdded:
+		case batch.OpAdded, batch.OpModified, batch.OpDeleted:
 			var hdr jsonMetaHeader
 			_ = json.Unmarshal(we.Object, &hdr)
 			if err := onItem(batch.Event{
 				UID:             hdr.Metadata.UID,
 				ResourceVersion: hdr.Metadata.ResourceVersion,
-				Op:              batch.OpList,
+				Op:              watchListOp(we.Type),
 				ContentType:     batch.ContentTypeJSON,
 				Raw:             we.Object,
 			}); err != nil {

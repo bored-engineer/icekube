@@ -17,7 +17,6 @@ import (
 	"github.com/apache/iceberg-go/table"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	_ "modernc.org/sqlite"
 
@@ -99,11 +98,11 @@ func TestUpsertModeEndToEnd(t *testing.T) {
 
 			listCalls.Add(1)
 			w.Header().Set("Content-Type", batch.ContentTypeProtobuf)
-			list := &metav1.List{
+			list := &corev1.PodList{
 				ListMeta: metav1.ListMeta{ResourceVersion: "100"},
-				Items: []runtime.RawExtension{
-					{Raw: wrapK8sProto(t, podA)},
-					{Raw: wrapK8sProto(t, podB)},
+				Items: []corev1.Pod{
+					*podA,
+					*podB,
 				},
 			}
 			_, _ = w.Write(wrapK8sProto(t, list))

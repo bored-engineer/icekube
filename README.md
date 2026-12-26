@@ -165,12 +165,12 @@ FROM k8s.apps_deployments;
 **Cluster inventory & operational errors:**
 ```sql
 -- Latest probe per cluster (Kubernetes version, discovered APIs, kubeconfig NamedCluster)
-SELECT __cluster, git_version, platform, probed_at
+SELECT __cluster, version.gitVersion, version.platform, __ts
 FROM k8s.icekube_clusters
 QUALIFY row_number() OVER (PARTITION BY __cluster ORDER BY __ts DESC) = 1;
 
 -- Recent probe/stream errors (timeouts, 403 RBAC, 429 rate limits, etc.)
-SELECT __ts, __cluster, resource, phase, reason, http_status, message
+SELECT __ts, __cluster, resource, phase, reason, httpStatus, message
 FROM k8s.icekube_errors
 ORDER BY __ts DESC
 LIMIT 50;

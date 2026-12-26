@@ -1,6 +1,7 @@
 package encoder
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -123,18 +125,18 @@ const (
 	KindTime
 	KindIntOrString
 	KindQuantity
-	KindRawExtension
+	KindRawExtension // RawExtension / FieldsV1: a message whose field 1 holds raw JSON
 )
 
 // ProtoField describes a single protobuf-tagged field in a K8s Go struct.
 type ProtoField struct {
-	Num            protowire.Number
-	JSONName       string
-	Inline         bool             // true when json:",inline" flattens a nested protobuf submessage into its parent
-	Kind           ProtoFieldKind
-	Sub            *ProtoDescriptor // non-nil for KindStruct, KindSlice of structs, KindMap of structs
-	ElemKind       ProtoFieldKind   // element kind for KindSlice / KindMap values
-	ElemScalarKind reflect.Kind     // Go reflect.Kind for packed scalar slice unpacking (Int32/Int64/Bool/Float32/Float64)
+	Num        protowire.Number
+	JSONName   string
+	Inline     bool // true when json:",inline" flattens a nested protobuf submessage into its parent
+	Kind       ProtoFieldKind
+	Sub        *ProtoDescriptor // non-nil for KindStruct, KindSlice of structs, KindMap of structs
+	ElemKind   ProtoFieldKind   // element kind for KindSlice / KindMap values
+	ScalarKind reflect.Kind     // Go reflect.Kind of the scalar (or scalar slice element / map value)
 }
 
 var (
@@ -143,6 +145,7 @@ var (
 	intOrStringType  = reflect.TypeOf(intstr.IntOrString{})
 	quantityType     = reflect.TypeOf(resource.Quantity{})
 	rawExtensionType = reflect.TypeOf(runtime.RawExtension{})
+	fieldsV1Type     = reflect.TypeOf(metav1.FieldsV1{})
 
 	descCacheMu sync.RWMutex
 	descCache   = make(map[reflect.Type]*ProtoDescriptor)
@@ -250,7 +253,7 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 			pf.Kind = KindIntOrString
 		case ft == quantityType:
 			pf.Kind = KindQuantity
-		case ft == rawExtensionType:
+		case ft == rawExtensionType || ft == fieldsV1Type:
 			pf.Kind = KindRawExtension
 		case ft.Kind() == reflect.Map:
 			pf.Kind = KindMap
@@ -259,6 +262,7 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 				vt = vt.Elem()
 			}
 			pf.ElemKind, pf.Sub = classifyElemTypeLocked(vt)
+			pf.ScalarKind = vt.Kind()
 		case ft.Kind() == reflect.Slice && ft.Elem().Kind() != reflect.Uint8:
 			pf.Kind = KindSlice
 			et := ft.Elem()
@@ -266,14 +270,13 @@ func buildProtoDescriptorLocked(t reflect.Type) *ProtoDescriptor {
 				et = et.Elem()
 			}
 			pf.ElemKind, pf.Sub = classifyElemTypeLocked(et)
-			if pf.ElemKind == KindScalar {
-				pf.ElemScalarKind = et.Kind()
-			}
+			pf.ScalarKind = et.Kind()
 		case ft.Kind() == reflect.Struct:
 			pf.Kind = KindStruct
 			pf.Sub = buildProtoDescriptorLocked(ft)
 		default:
 			pf.Kind = KindScalar
+			pf.ScalarKind = ft.Kind()
 		}
 
 		d.Fields[num] = pf
@@ -290,7 +293,7 @@ func classifyElemTypeLocked(t reflect.Type) (ProtoFieldKind, *ProtoDescriptor) {
 		return KindIntOrString, nil
 	case t == quantityType:
 		return KindQuantity, nil
-	case t == rawExtensionType:
+	case t == rawExtensionType || t == fieldsV1Type:
 		return KindRawExtension, nil
 	case t.Kind() == reflect.Struct:
 		return KindStruct, buildProtoDescriptorLocked(t)
@@ -336,7 +339,7 @@ func isInlineStructField(sf reflect.StructField, jsonTag string) bool {
 
 // decodeProtoTopLevel decodes a raw Kubernetes protobuf message directly into
 // the top-level Arrow RecordBuilder columns (skipping the 6 metadata columns).
-func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema, rb *array.RecordBuilder) error {
+func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema, rb *array.RecordBuilder, typeMeta map[string]any) error {
 	values, err := parseProtoMessage(raw, desc)
 	if err != nil {
 		return err
@@ -348,6 +351,9 @@ func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema
 		}
 		v, ok := values[name]
 		if !ok || v == nil {
+			v = typeMeta[name]
+		}
+		if v == nil {
 			rb.Field(i).AppendNull()
 			continue
 		}
@@ -395,7 +401,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 				return nil, protowire.ParseError(m)
 			}
 			b = b[m:]
-			k, v, err := parseProtoMapEntry(entryBytes, pf.ElemKind, pf.Sub)
+			k, v, err := parseProtoMapEntry(entryBytes, pf.ElemKind, pf.ScalarKind, pf.Sub)
 			if err != nil {
 				return nil, err
 			}
@@ -407,13 +413,13 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 			mp[k] = v
 
 		case KindSlice:
-			if pf.ElemKind == KindScalar && wtype == protowire.BytesType && isPackableScalarKind(pf.ElemScalarKind) {
+			if pf.ElemKind == KindScalar && wtype == protowire.BytesType && isPackableScalarKind(pf.ScalarKind) {
 				packed, m := protowire.ConsumeBytes(b)
 				if m < 0 {
 					return nil, protowire.ParseError(m)
 				}
 				b = b[m:]
-				vals, err := unpackScalarSlice(packed, pf.ElemScalarKind)
+				vals, err := unpackScalarSlice(packed, pf.ScalarKind)
 				if err != nil {
 					return nil, err
 				}
@@ -421,7 +427,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 				out[pf.JSONName] = append(sl, vals...)
 				continue
 			}
-			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.ElemKind, pf.Sub)
+			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.ElemKind, pf.ScalarKind, pf.Sub)
 			if err != nil {
 				return nil, err
 			}
@@ -430,7 +436,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 			out[pf.JSONName] = append(sl, val)
 
 		default:
-			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.Kind, pf.Sub)
+			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.Kind, pf.ScalarKind, pf.Sub)
 			if err != nil {
 				return nil, err
 			}
@@ -449,7 +455,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 	return out, nil
 }
 
-func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valSub *ProtoDescriptor) (string, any, error) {
+func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.Kind, valSub *ProtoDescriptor) (string, any, error) {
 	var key string
 	var val any
 	b := entry
@@ -471,7 +477,7 @@ func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valSub *ProtoDescr
 				continue
 			}
 		case 2:
-			v, m, err := consumeProtoSingleValue(b, wtype, valKind, valSub)
+			v, m, err := consumeProtoSingleValue(b, wtype, valKind, valScalar, valSub)
 			if err != nil {
 				return "", nil, err
 			}
@@ -488,12 +494,15 @@ func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valSub *ProtoDescr
 	return key, val, nil
 }
 
-func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind, sub *ProtoDescriptor) (any, int, error) {
+func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind, scalar reflect.Kind, sub *ProtoDescriptor) (any, int, error) {
 	switch wtype {
 	case protowire.VarintType:
 		v, m := protowire.ConsumeVarint(b)
 		if m < 0 {
 			return nil, 0, protowire.ParseError(m)
+		}
+		if scalar == reflect.Bool {
+			return v != 0, m, nil
 		}
 		return int64(v), m, nil
 
@@ -518,16 +527,21 @@ func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind
 		}
 		switch kind {
 		case KindTime:
+			if len(raw) == 0 {
+				// Kubernetes encodes a zero metav1.Time as an empty message (JSON null).
+				return nil, m, nil
+			}
 			ts, err := decodeProtoTime(raw)
 			return ts, m, err
 		case KindIntOrString:
-			s, err := decodeProtoIntOrString(raw)
-			return s, m, err
+			v, err := decodeProtoIntOrString(raw)
+			return v, m, err
 		case KindQuantity:
 			s, err := decodeProtoQuantity(raw)
 			return s, m, err
 		case KindRawExtension:
-			return string(raw), m, nil
+			s, err := decodeProtoRawJSON(raw)
+			return s, m, err
 		case KindStruct:
 			if sub == nil {
 				return string(raw), m, nil
@@ -535,6 +549,9 @@ func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind
 			nested, err := parseProtoMessage(raw, sub)
 			return nested, m, err
 		default:
+			if scalar == reflect.String {
+				return string(raw), m, nil
+			}
 			return raw, m, nil
 		}
 
@@ -578,7 +595,8 @@ func decodeProtoTime(raw []byte) (arrow.Timestamp, error) {
 	return arrow.Timestamp(sec*1_000_000 + nanos/1_000), nil
 }
 
-func decodeProtoIntOrString(raw []byte) (string, error) {
+// decodeProtoIntOrString returns an int64 or string, matching the JSON encoding.
+func decodeProtoIntOrString(raw []byte) (any, error) {
 	var typ, intVal int64
 	var strVal string
 	b := raw
@@ -621,9 +639,20 @@ func decodeProtoIntOrString(raw []byte) (string, error) {
 	if typ == int64(intstr.String) {
 		return strVal, nil
 	}
-	return strconv.FormatInt(intVal, 10), nil
+	return intVal, nil
 }
 
+// decodeProtoRawJSON extracts the raw JSON payload (field 1) of a RawExtension
+// or FieldsV1 message.
+func decodeProtoRawJSON(raw []byte) (any, error) {
+	s, err := decodeProtoQuantity(raw)
+	if err != nil || s == "" {
+		return nil, err
+	}
+	return json.RawMessage(s), nil
+}
+
+// decodeProtoQuantity returns string field 1 of a message.
 func decodeProtoQuantity(raw []byte) (string, error) {
 	b := raw
 	for len(b) > 0 {
@@ -663,8 +692,10 @@ func appendProtoValue(b array.Builder, v any) error {
 			builder.Append(string(val))
 		case int64:
 			builder.Append(strconv.FormatInt(val, 10))
+		case json.RawMessage:
+			builder.Append(string(val))
 		default:
-			return appendJSONValue(b, v)
+			return appendJSONValue(b, protoToJSON(v))
 		}
 		return nil
 
@@ -761,6 +792,30 @@ func appendProtoValue(b array.Builder, v any) error {
 
 	default:
 		return appendJSONValue(b, v)
+	}
+}
+
+// protoToJSON converts a decoded protobuf subtree to values that json.Marshal
+// renders the way the Kubernetes JSON API would. It is used for subtrees stored
+// as raw JSON strings (schema cycles and nesting beyond MaxNestingDepth).
+func protoToJSON(v any) any {
+	switch val := v.(type) {
+	case arrow.Timestamp:
+		return time.UnixMicro(int64(val)).UTC().Format(time.RFC3339Nano)
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = protoToJSON(elem)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = protoToJSON(elem)
+		}
+		return out
+	default:
+		return v
 	}
 }
 

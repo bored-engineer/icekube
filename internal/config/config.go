@@ -190,6 +190,13 @@ func (c *Config) ApplyDefaults() error {
 			c.Kubeconfig = filepath.Join(home, ".kube", "config")
 		}
 	}
+	if rest, ok := strings.CutPrefix(c.Kubeconfig, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("expand kubeconfig path %q: %w", c.Kubeconfig, err)
+		}
+		c.Kubeconfig = filepath.Join(home, rest)
+	}
 	if c.Owner == "" {
 		if pod := os.Getenv("POD_NAME"); pod != "" {
 			c.Owner = pod

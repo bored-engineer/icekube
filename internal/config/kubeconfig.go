@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -30,16 +31,19 @@ type ClusterEntry struct {
 
 // LoadClustersFromKubeconfig parses a kubeconfig file and returns a map of
 // context name -> ClusterEntry for all contexts matching the filter function.
-func LoadClustersFromKubeconfig(path string, match func(string) bool) (map[string]ClusterEntry, error) {
+// Contexts that cannot be resolved (e.g. an unreadable certificate file) are returned
+// in invalid rather than failing the clusters that are usable.
+func LoadClustersFromKubeconfig(path string, match func(string) bool) (clusters map[string]ClusterEntry, invalid map[string]error, err error) {
 	rawCfg, err := clientcmd.LoadFromFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("load kubeconfig %s: %w", path, err)
+		return nil, nil, fmt.Errorf("load kubeconfig %s: %w", path, err)
 	}
 	if len(rawCfg.Contexts) == 0 {
-		return nil, fmt.Errorf("kubeconfig %s contains no contexts", path)
+		return nil, nil, fmt.Errorf("kubeconfig %s contains no contexts", path)
 	}
 
 	out := make(map[string]ClusterEntry, len(rawCfg.Contexts))
+	invalid = make(map[string]error)
 	for ctxName, ctxObj := range rawCfg.Contexts {
 		if match != nil && !match(ctxName) {
 			continue
@@ -48,7 +52,8 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (map[strin
 		clientCfg := clientcmd.NewDefaultClientConfig(*rawCfg, overrides)
 		restCfg, err := clientCfg.ClientConfig()
 		if err != nil {
-			return nil, fmt.Errorf("build rest.Config for context %q: %w", ctxName, err)
+			invalid[ctxName] = fmt.Errorf("build rest.Config for context %q: %w", ctxName, err)
+			continue
 		}
 		var rawCluster *clientcmdapi.Cluster
 		var clusterName string
@@ -58,7 +63,11 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (map[strin
 				rawCluster = c.DeepCopy()
 			}
 		}
-		fp := fingerprintRestConfig(restCfg)
+		var proxyURL string
+		if rawCluster != nil {
+			proxyURL = rawCluster.ProxyURL
+		}
+		fp := fingerprintRestConfig(restCfg, proxyURL)
 		out[ctxName] = ClusterEntry{
 			Name:        ctxName,
 			ClusterName: clusterName,
@@ -67,10 +76,10 @@ func LoadClustersFromKubeconfig(path string, match func(string) bool) (map[strin
 			Fingerprint: fp,
 		}
 	}
-	return out, nil
+	return out, invalid, nil
 }
 
-func fingerprintRestConfig(rc *rest.Config) string {
+func fingerprintRestConfig(rc *rest.Config, proxyURL string) string {
 	// Hash the connection & auth fields that matter for client lifecycle.
 	payload := struct {
 		Host            string
@@ -88,6 +97,7 @@ func fingerprintRestConfig(rc *rest.Config) string {
 		CAData          []byte
 		ServerName      string
 		Insecure        bool
+		ProxyURL        string // rest.Config only exposes it as an opaque func
 		ExecProvider    *clientcmdapi.ExecConfig
 		AuthProvider    *clientcmdapi.AuthProviderConfig
 	}{
@@ -106,6 +116,7 @@ func fingerprintRestConfig(rc *rest.Config) string {
 		CAData:          rc.CAData,
 		ServerName:      rc.ServerName,
 		Insecure:        rc.Insecure,
+		ProxyURL:        proxyURL,
 		ExecProvider:    rc.ExecProvider,
 		AuthProvider:    rc.AuthProvider,
 	}
@@ -146,7 +157,31 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 	if err != nil {
 		return fmt.Errorf("hash initial kubeconfig %s: %w", w.Path, err)
 	}
-	initial, err := LoadClustersFromKubeconfig(w.Path, w.Match)
+	var lastGood map[string]ClusterEntry
+	// load resolves the kubeconfig. A context that became invalid keeps its last
+	// known-good entry: dropping it would look like the cluster was removed, which
+	// tombstones all of its objects.
+	load := func() (map[string]ClusterEntry, error) {
+		clusters, invalid, err := LoadClustersFromKubeconfig(w.Path, w.Match)
+		if err != nil {
+			return nil, err
+		}
+		var errs []error
+		for name, ctxErr := range invalid {
+			errs = append(errs, ctxErr)
+			prev, known := lastGood[name]
+			if known {
+				clusters[name] = prev
+			}
+			logger.Error("invalid kubeconfig context", "path", w.Path, "context", name, "keeping_last_known_good", known, "err", ctxErr)
+		}
+		if len(clusters) == 0 && len(errs) > 0 {
+			return nil, errors.Join(errs...)
+		}
+		lastGood = clusters
+		return clusters, nil
+	}
+	initial, err := load()
 	if err != nil {
 		return err
 	}
@@ -176,7 +211,7 @@ func (w *KubeconfigWatcher) Run(ctx context.Context, onChange func(map[string]Cl
 		if h == lastHash {
 			return
 		}
-		clusters, err := LoadClustersFromKubeconfig(w.Path, w.Match)
+		clusters, err := load()
 		if err != nil {
 			metrics.KubeconfigReloadsTotal.WithLabelValues("error").Inc()
 			logger.Error("invalid kubeconfig during reload; keeping last known-good config",

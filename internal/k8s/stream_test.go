@@ -1,0 +1,135 @@
+package k8s
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+
+	"github.com/bored-engineer/icekube/internal/batch"
+	"github.com/bored-engineer/icekube/internal/encoder"
+)
+
+func protoEnvelope(t *testing.T, msg interface{ Marshal() ([]byte, error) }) []byte {
+	t.Helper()
+	raw, err := msg.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	unk := runtime.Unknown{Raw: raw, ContentType: batch.ContentTypeProtobuf}
+	env, err := unk.Marshal()
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return append(bytes.Clone(encoder.ProtoMagicPrefix), env...)
+}
+
+func testPod(uid, rv string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: uid, UID: types.UID(uid), ResourceVersion: rv}}
+}
+
+type seenEvent struct{ uid, rv, op string }
+
+func collect(out *[]seenEvent) func(batch.Event) error {
+	return func(ev batch.Event) error {
+		*out = append(*out, seenEvent{ev.UID, ev.ResourceVersion, ev.Op})
+		return nil
+	}
+}
+
+func TestDecodeProtoListPageTypedList(t *testing.T) {
+	remaining := int64(7)
+	list := &corev1.PodList{
+		ListMeta: metav1.ListMeta{ResourceVersion: "100", Continue: "next", RemainingItemCount: &remaining},
+		Items:    []corev1.Pod{*testPod("a", "90"), *testPod("b", "95")},
+	}
+	var got []seenEvent
+	rv, cont, err := decodeProtoListPage(protoEnvelope(t, list), collect(&got))
+	if err != nil {
+		t.Fatalf("decodeProtoListPage: %v", err)
+	}
+	if rv != "100" || cont != "next" {
+		t.Fatalf("got rv=%q continue=%q", rv, cont)
+	}
+	if want := []seenEvent{{"a", "90", batch.OpList}, {"b", "95", batch.OpList}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got items %v, want %v", got, want)
+	}
+}
+
+func TestReadProtoWatchListForwardsChangesBeforeBookmark(t *testing.T) {
+	var stream bytes.Buffer
+	send := func(eventType string, pod *corev1.Pod) {
+		frame, err := (&metav1.WatchEvent{Type: eventType, Object: runtime.RawExtension{Raw: protoEnvelope(t, pod)}}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal WatchEvent: %v", err)
+		}
+		_ = binary.Write(&stream, binary.BigEndian, uint32(len(frame)))
+		stream.Write(frame)
+	}
+	send("ADDED", testPod("a", "90"))
+	send("MODIFIED", testPod("a", "95"))
+	send("DELETED", testPod("a", "99"))
+	bookmark := testPod("", "100")
+	bookmark.Annotations = map[string]string{metav1.InitialEventsAnnotationKey: "true"}
+	send("BOOKMARK", bookmark)
+
+	var got []seenEvent
+	rv, err := readProtoWatchList(&stream, collect(&got))
+	if err != nil || rv != "100" {
+		t.Fatalf("rv=%q err=%v", rv, err)
+	}
+	want := []seenEvent{{"a", "90", batch.OpList}, {"a", "95", batch.OpModified}, {"a", "99", batch.OpDeleted}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestWatchListIdleTimeout(t *testing.T) {
+	const event = `{"type":"ADDED","object":{"metadata":{"uid":"a","resourceVersion":"90"}}}` + "\n"
+	for name, tc := range map[string]struct {
+		body    string
+		wantErr bool
+	}{
+		"nothing sent falls back to List": {body: "", wantErr: false},
+		"stalls midway":                   {body: event, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+
+			c, err := NewStreamClient(&rest.Config{Host: srv.URL}, true)
+			if err != nil {
+				t.Fatalf("NewStreamClient: %v", err)
+			}
+			c.listPageTimeout = 100 * time.Millisecond
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var got []seenEvent
+			_, ok, err := c.WatchList(ctx, schema.GroupVersionResource{Version: "v1", Resource: "pods"}, collect(&got))
+			if ctx.Err() != nil {
+				t.Fatal("WatchList did not time out on its own")
+			}
+			if tc.wantErr != errors.Is(err, context.DeadlineExceeded) || ok != tc.wantErr {
+				t.Fatalf("ok=%v err=%v", ok, err)
+			}
+		})
+	}
+}

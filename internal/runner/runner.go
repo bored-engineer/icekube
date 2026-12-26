@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,10 +43,18 @@ type Runner struct {
 	reloadCh        <-chan struct{}
 	leaseDiscoverer *shard.LeasePeerDiscoverer
 
-	mu          sync.Mutex
-	clusters    map[string]*activeCluster
+	// reprobeInterval is how often clusters with skipped resources are re-probed.
+	reprobeInterval time.Duration
+
+	mu       sync.Mutex // guards clusters; held for the whole of a reconcile
+	clusters map[string]*activeCluster
+
+	// stateMu guards the desired-state inputs. It is only ever held briefly so
+	// Lease renewal never waits for a reconcile.
+	stateMu     sync.Mutex
 	lastAll     map[string]config.ClusterEntry
 	activePeers []string
+	reconcileCh chan struct{} // capacity 1: a pending request covers later changes
 
 	errMu         sync.Mutex
 	lastErrors    map[string]reportedError
@@ -64,13 +74,15 @@ func New(cfg *config.Config, store *icebergstore.Store, logger *slog.Logger) *Ru
 		logger = slog.Default()
 	}
 	return &Runner{
-		cfg:           cfg,
-		store:         store,
-		logger:        logger,
-		clusters:      make(map[string]*activeCluster),
-		activePeers:   shard.StatefulSetPeers(cfg.Shard.Count),
-		lastErrors:    make(map[string]reportedError),
-		errorCooldown: 15 * time.Minute,
+		cfg:             cfg,
+		store:           store,
+		logger:          logger,
+		reprobeInterval: 10 * time.Minute,
+		clusters:        make(map[string]*activeCluster),
+		activePeers:     shard.StatefulSetPeers(cfg.Shard.Count),
+		reconcileCh:     make(chan struct{}, 1),
+		lastErrors:      make(map[string]reportedError),
+		errorCooldown:   15 * time.Minute,
 	}
 }
 
@@ -81,8 +93,8 @@ func (r *Runner) SetReloadCh(ch <-chan struct{}) {
 
 // SetLeaseDiscoverer configures optional Lease-based dynamic peer discovery for Deployment HA mode.
 func (r *Runner) SetLeaseDiscoverer(d *shard.LeasePeerDiscoverer) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
 	r.leaseDiscoverer = d
 	if d != nil && d.Self != "" {
 		r.activePeers = []string{d.Self}
@@ -98,16 +110,21 @@ func (r *Runner) Run(ctx context.Context) error {
 		go func() {
 			defer close(leaseDone)
 			_ = r.leaseDiscoverer.Run(ctx, func(peers []string) {
-				r.mu.Lock()
+				r.stateMu.Lock()
 				r.activePeers = peers
-				all := r.lastAll
-				r.mu.Unlock()
-				if all != nil {
-					r.reconcileClusters(ctx, all)
-				}
+				r.stateMu.Unlock()
+				r.requestReconcile()
 			})
 		}()
 	}
+
+	reconcileCtx, stopReconcile := context.WithCancel(ctx)
+	defer stopReconcile()
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		r.reconcileLoop(reconcileCtx)
+	}()
 
 	watcher := &config.KubeconfigWatcher{
 		Path:     r.cfg.Kubeconfig,
@@ -117,12 +134,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	err := watcher.Run(ctx, func(allClusters map[string]config.ClusterEntry) {
-		r.mu.Lock()
+		r.stateMu.Lock()
 		r.lastAll = allClusters
-		r.mu.Unlock()
-		r.reconcileClusters(ctx, allClusters)
+		r.stateMu.Unlock()
+		r.requestReconcile()
 	})
 
+	stopReconcile()
+	<-reconcileDone
 	r.stopAll()
 	if leaseDone != nil {
 		<-leaseDone
@@ -133,15 +152,100 @@ func (r *Runner) Run(ctx context.Context) error {
 	return err
 }
 
-func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]config.ClusterEntry) {
+// orphanSweepInterval is how often checkpoints are scanned for clusters that are
+// no longer configured anywhere.
+const orphanSweepInterval = time.Hour
+
+// requestReconcile schedules a reconcile without blocking.
+func (r *Runner) requestReconcile() {
+	select {
+	case r.reconcileCh <- struct{}{}:
+	default:
+	}
+}
+
+// reconcileLoop is the only goroutine that reconciles, always against the latest
+// kubeconfig and peer set. Running it separately from the Lease heartbeat keeps
+// slow shutdowns and tombstone scans from expiring this pod's Lease.
+func (r *Runner) reconcileLoop(ctx context.Context) {
+	ticker := time.NewTicker(orphanSweepInterval)
+	defer ticker.Stop()
+	swept := false
+	for {
+		sweep := false
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweep = true
+		case <-r.reconcileCh:
+		}
+
+		r.stateMu.Lock()
+		all, peers := r.lastAll, r.activePeers
+		r.stateMu.Unlock()
+		if all == nil {
+			continue
+		}
+		r.reconcileClusters(ctx, all, peers)
+		if sweep || !swept {
+			swept = true
+			r.sweepOrphanedClusters(ctx, all, peers)
+		}
+	}
+}
+
+func (r *Runner) selfPeer() string {
+	if r.leaseDiscoverer != nil {
+		return r.leaseDiscoverer.Self
+	}
+	return strconv.Itoa(r.cfg.Shard.Ordinal)
+}
+
+// sweepOrphanedClusters tombstones clusters that have a checkpoint but are absent
+// from the kubeconfig, i.e. that were removed while no worker was running. Another
+// icekube deployment may share these tables, so a cluster only counts as orphaned
+// once its checkpoint is older than staleTTL.
+func (r *Runner) sweepOrphanedClusters(ctx context.Context, all map[string]config.ClusterEntry, peers []string) {
+	if r.cfg.StaleTTL <= 0 {
+		return
+	}
+	self := r.selfPeer()
+	for _, rc := range r.cfg.Resources {
+		if ctx.Err() != nil {
+			return
+		}
+		tbl, err := r.store.Catalog().LoadTable(ctx, rc.EffectiveTableIdent(r.cfg.Catalog.Namespace))
+		if err != nil {
+			continue // Not created yet, or the catalog is unavailable; retried next sweep.
+		}
+		for key := range tbl.Properties() {
+			cluster, ok := strings.CutPrefix(key, icebergstore.CheckpointPrefix)
+			if !ok {
+				continue
+			}
+			if _, configured := all[cluster]; configured || shard.Owner(cluster, peers) != self {
+				continue
+			}
+			if cp, err := icebergstore.ReadCheckpoint(tbl, cluster); err == nil && r.isStale(cp) {
+				r.tombstoneResource(ctx, cluster, rc, "cluster_removed")
+			}
+		}
+	}
+}
+
+// isStale reports whether cp is older than staleTTL and has not already been
+// reset by tombstoning.
+func (r *Runner) isStale(cp *icebergstore.Checkpoint) bool {
+	return r.cfg.StaleTTL > 0 && cp != nil && cp.RV != "" && !cp.UpdatedAt.IsZero() &&
+		time.Since(cp.UpdatedAt) >= r.cfg.StaleTTL
+}
+
+func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]config.ClusterEntry, peers []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	peers := r.activePeers
-	self := fmt.Sprintf("%d", r.cfg.Shard.Ordinal)
-	if r.leaseDiscoverer != nil {
-		self = r.leaseDiscoverer.Self
-	}
+	self := r.selfPeer()
 
 	desired := make(map[string]config.ClusterEntry)
 	for name, entry := range all {
@@ -223,7 +327,6 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 	if r.cfg.StaleTTL <= 0 || ctx.Err() != nil {
 		return
 	}
-	now := time.Now().UTC()
 	for _, rc := range resources {
 		ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 		tbl, err := r.store.Catalog().LoadTable(ctx, ident)
@@ -231,10 +334,7 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 			continue
 		}
 		cp, err := icebergstore.ReadCheckpoint(tbl, cluster)
-		if err != nil || cp == nil || cp.UpdatedAt.IsZero() {
-			continue
-		}
-		if now.Sub(cp.UpdatedAt) < r.cfg.StaleTTL {
+		if err != nil || !r.isStale(cp) {
 			continue
 		}
 		r.tombstoneResource(ctx, cluster, rc, "stale_ttl")
@@ -273,26 +373,16 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		return
 	}
 
-	// Choose a synthetic __rv strictly greater than any existing RV for this cluster.
-	var maxRV int64
-	if prevCP != nil {
-		maxRV = batch.ParseRV(prevCP.RV)
-	}
-	uids := make([]string, 0, len(live))
-	for uid, rv := range live {
-		uids = append(uids, uid)
-		if rv > maxRV {
-			maxRV = rv
-		}
-	}
-	slices.Sort(uids)
-	nextRVStr := strconv.FormatInt(maxRV+1, 10)
+	// Each tombstone reuses the __rv of the row it supersedes (winning by its later
+	// __ts). These objects may still exist: if the cluster comes back, the resync
+	// re-adds them at that same or a higher __rv, which must supersede the tombstone.
+	uids := slices.Sorted(maps.Keys(live))
 
 	events := make([]batch.Event, 0, len(uids))
 	for _, uid := range uids {
 		events = append(events, batch.Event{
 			UID:             uid,
-			ResourceVersion: nextRVStr,
+			ResourceVersion: strconv.FormatInt(live[uid], 10),
 			Op:              batch.OpDeleted,
 			Synthetic:       true,
 		})
@@ -309,10 +399,9 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 		return
 	}
 
-	nextCP := icebergstore.Checkpoint{
-		RV:    nextRVStr,
-		Owner: r.cfg.Owner,
-	}
+	// An empty RV forces a full resync if the cluster comes back; resuming the watch
+	// would never re-add objects that did not change in the meantime.
+	nextCP := icebergstore.Checkpoint{Owner: r.cfg.Owner}
 	_, commitErr := r.store.AppendWithCheckpoint(ctx, ident, cluster, []arrow.RecordBatch{rec}, prevCP, nextCP)
 	rec.Release()
 	if commitErr != nil {
@@ -323,7 +412,6 @@ func (r *Runner) tombstoneResource(ctx context.Context, cluster string, rc confi
 	log.Info("synthesized DELETED tombstones",
 		"table", ident,
 		"deleted", len(events),
-		"rv", nextRVStr,
 	)
 }
 
@@ -377,26 +465,70 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 		}
 	}
 
-	// Filter configured resources to those actually supported (with list+watch) on this cluster.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	started := make(map[int]bool, len(r.cfg.Resources))
+	r.startSupportedStreams(ctx, entry, probe, started, &wg, log)
+
+	// CRDs may be installed, or failed API groups recover, after the first probe.
+	for len(started) < len(r.cfg.Resources) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(jitteredBackoff(r.reprobeInterval)):
+		}
+		probe, err := k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
+		if err != nil {
+			log.Warn("cluster re-probe for skipped resources failed", "err", err)
+			continue
+		}
+		r.startSupportedStreams(ctx, entry, probe, started, &wg, log)
+	}
+}
+
+// startSupportedStreams starts a stream for every configured resource that probe
+// reports as supported (with list+watch) and that is not in started yet (keyed by
+// index into cfg.Resources), recording the probe if it started any or is the first.
+func (r *Runner) startSupportedStreams(
+	ctx context.Context,
+	entry config.ClusterEntry,
+	probe *k8s.ClusterProbe,
+	started map[int]bool,
+	wg *sync.WaitGroup,
+	log *slog.Logger,
+) {
+	first := len(started) == 0
+	if len(probe.FailedGroupVersions) > 0 {
+		log.Warn("discovery failed for some API groups", "groups", probe.FailedGroupVersions)
+	}
 	var (
 		activeResources []config.ResourceConfig
 		supportedNames  []string
 		skippedNames    []string
 	)
-	for _, resCfg := range r.cfg.Resources {
+	for i, resCfg := range r.cfg.Resources {
 		gvr := resCfg.GVR()
 		gvrStr := fmt.Sprintf("%s/%s/%s", gvr.Group, gvr.Version, gvr.Resource)
 		discRes, ok := probe.SupportsListWatch(gvr)
 		if !ok {
-			log.Info("skipping unsupported resource on cluster", "gvr", gvrStr)
-			skippedNames = append(skippedNames, gvrStr)
+			if !started[i] {
+				log.Info("skipping unsupported resource on cluster", "gvr", gvrStr)
+				skippedNames = append(skippedNames, gvrStr)
+				continue
+			}
+		}
+		supportedNames = append(supportedNames, gvrStr)
+		if started[i] {
 			continue
 		}
+		started[i] = true
 		if resCfg.Kind == "" && discRes.Kind != "" {
 			resCfg.Kind = discRes.Kind
 		}
 		activeResources = append(activeResources, resCfg)
-		supportedNames = append(supportedNames, gvrStr)
+	}
+	if len(activeResources) == 0 && !first {
+		return
 	}
 
 	if err := r.store.RecordClusterProbe(ctx, r.cfg.Catalog.Namespace, r.cfg.Owner, probe, supportedNames, skippedNames); err != nil {
@@ -414,7 +546,6 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 		)
 	}
 
-	var wg sync.WaitGroup
 	for _, resCfg := range activeResources {
 		wg.Add(1)
 		go func(rc config.ResourceConfig) {
@@ -422,7 +553,6 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, done
 			r.runStreamLoop(ctx, entry, rc)
 		}(resCfg)
 	}
-	wg.Wait()
 }
 
 func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, rc config.ResourceConfig) {
@@ -612,6 +742,8 @@ func (r *Runner) runStreamOnce(
 		return err
 	}
 
+	enc.SetGVK(rc.GVK())
+
 	client, err := k8s.NewStreamClient(entry.RestConfig, preferJSON)
 	if err != nil {
 		return err
@@ -650,12 +782,13 @@ func (r *Runner) runStreamOnce(
 		var (
 			bufMu   sync.Mutex
 			flushMu sync.Mutex
+			// flushErr (guarded by flushMu) is the first flush failure. A failed flush
+			// has already drained its events, so any later commit would advance the
+			// checkpoint past them; the stream must restart from the committed one.
+			flushErr error
 		)
 
-		flush := func(forceBookmark bool) error {
-			flushMu.Lock()
-			defer flushMu.Unlock()
-
+		flushLocked := func(forceBookmark bool) error {
 			bufMu.Lock()
 			events := buf.Drain()
 			lastRV := buf.LastRV()
@@ -693,26 +826,7 @@ func (r *Runner) runStreamOnce(
 
 			var commitErr error
 			if rc.IsUpsert() {
-				var dataEvents []batch.Event
-				deleteUIDs := make([]string, 0, len(events))
-				for _, ev := range events {
-					if ev.UID != "" {
-						deleteUIDs = append(deleteUIDs, ev.UID)
-					}
-					if ev.Op != batch.OpDeleted {
-						dataEvents = append(dataEvents, ev)
-					}
-				}
-				var dataRecs []arrow.RecordBatch
-				if len(dataEvents) > 0 {
-					rec, err := enc.Encode(entry.Name, time.Now().UTC(), dataEvents)
-					if err != nil {
-						return err
-					}
-					defer rec.Release()
-					dataRecs = []arrow.RecordBatch{rec}
-				}
-				_, commitErr = r.store.UpsertWithCheckpoint(ctx, ident, entry.Name, dataRecs, deleteUIDs, curCP, nextCP)
+				commitErr = r.upsertEvents(ctx, enc, ident, entry.Name, events, curCP, nextCP)
 			} else {
 				rec, err := enc.Encode(entry.Name, time.Now().UTC(), events)
 				if err != nil {
@@ -741,11 +855,18 @@ func (r *Runner) runStreamOnce(
 			return nil
 		}
 
+		flush := func(forceBookmark bool) error {
+			flushMu.Lock()
+			defer flushMu.Unlock()
+			if flushErr == nil {
+				flushErr = flushLocked(forceBookmark)
+			}
+			return flushErr
+		}
+
 		// Background wall-clock flusher ensures buffered events and bookmarks commit
 		// on schedule even when the watch stream goes completely idle.
 		watchCtx, cancelWatch := context.WithCancel(ctx)
-		var flushErrMu sync.Mutex
-		var asyncFlushErr error
 		flusherDone := make(chan struct{})
 		go func() {
 			defer close(flusherDone)
@@ -760,9 +881,6 @@ func (r *Runner) runStreamOnce(
 					return
 				case <-flushTicker.C:
 					if err := flush(false); err != nil {
-						flushErrMu.Lock()
-						asyncFlushErr = err
-						flushErrMu.Unlock()
 						cancelWatch()
 						return
 					}
@@ -772,9 +890,6 @@ func (r *Runner) runStreamOnce(
 					bufMu.Unlock()
 					if due {
 						if err := flush(true); err != nil {
-							flushErrMu.Lock()
-							asyncFlushErr = err
-							flushErrMu.Unlock()
 							cancelWatch()
 							return
 						}
@@ -810,11 +925,8 @@ func (r *Runner) runStreamOnce(
 		cancelWatch()
 		<-flusherDone
 
-		flushErrMu.Lock()
-		fErr := asyncFlushErr
-		flushErrMu.Unlock()
-		if fErr != nil {
-			return fErr
+		if flushErr != nil {
+			return flushErr
 		}
 
 		// Flush any remaining buffered events or carry forward bookmark RV before reconnect.
@@ -855,6 +967,39 @@ func (r *Runner) runStreamOnce(
 			return watchErr
 		}
 	}
+}
+
+// upsertEvents commits coalesced events (at most one per UID) to a mode=upsert table.
+func (r *Runner) upsertEvents(
+	ctx context.Context,
+	enc *encoder.BatchEncoder,
+	ident []string,
+	cluster string,
+	events []batch.Event,
+	prevCP *icebergstore.Checkpoint,
+	nextCP icebergstore.Checkpoint,
+) error {
+	var dataEvents []batch.Event
+	deleteUIDs := make([]string, 0, len(events))
+	for _, ev := range events {
+		if ev.UID != "" {
+			deleteUIDs = append(deleteUIDs, ev.UID)
+		}
+		if ev.Op != batch.OpDeleted {
+			dataEvents = append(dataEvents, ev)
+		}
+	}
+	var dataRecs []arrow.RecordBatch
+	if len(dataEvents) > 0 {
+		rec, err := enc.Encode(cluster, time.Now().UTC(), dataEvents)
+		if err != nil {
+			return err
+		}
+		defer rec.Release()
+		dataRecs = []arrow.RecordBatch{rec}
+	}
+	_, err := r.store.UpsertWithCheckpoint(ctx, ident, cluster, dataRecs, deleteUIDs, prevCP, nextCP)
+	return err
 }
 
 func (r *Runner) resyncFullList(
@@ -919,6 +1064,17 @@ func (r *Runner) resyncFullList(
 
 	onItem := func(ev batch.Event) error {
 		ev.Synthetic = true
+		if ev.Op == batch.OpModified || ev.Op == batch.OpDeleted {
+			// Changed while the initial WatchList sync was still streaming. Its
+			// higher __rv supersedes the row emitted for the initial state, if any.
+			delete(liveInIceberg, ev.UID)
+			if ev.Op == batch.OpDeleted {
+				deleted++
+			} else {
+				modified++
+			}
+			return appendEvent(ev)
+		}
 		prevRV, existed := liveInIceberg[ev.UID]
 		if !existed {
 			ev.Op = batch.OpAdded
@@ -1008,6 +1164,10 @@ func (r *Runner) resyncUpsertOverwrite(
 		chunk   []batch.Event
 		chunkSz int64
 		count   int
+		// late collects objects changed while the initial WatchList sync was still
+		// streaming. Their initial rows may already be encoded, so they are applied
+		// on top of the overwrite as a regular upsert.
+		late = batch.NewBuffer(true, 0)
 	)
 	defer func() {
 		for _, rec := range records {
@@ -1031,8 +1191,12 @@ func (r *Runner) resyncUpsertOverwrite(
 	}
 
 	onItem := func(ev batch.Event) error {
-		ev.Op = batch.OpAdded
 		ev.Synthetic = true
+		if ev.Op == batch.OpModified || ev.Op == batch.OpDeleted {
+			late.Add(ev)
+			return nil
+		}
+		ev.Op = batch.OpAdded
 		count++
 		chunk = append(chunk, ev)
 		chunkSz += int64(len(ev.Raw))
@@ -1060,8 +1224,18 @@ func (r *Runner) resyncUpsertOverwrite(
 		RV:    listRV,
 		Owner: r.cfg.Owner,
 	}
-	if _, err := r.store.OverwriteClusterWithCheckpoint(ctx, ident, cluster, records, prevCP, nextCP); err != nil {
+	overwriteCP := nextCP
+	if late.Len() > 0 {
+		// An empty RV makes a crash before the second commit redo the whole resync.
+		overwriteCP.RV = ""
+	}
+	if _, err := r.store.OverwriteClusterWithCheckpoint(ctx, ident, cluster, records, prevCP, overwriteCP); err != nil {
 		return nil, fmt.Errorf("commit upsert partition overwrite rv=%s: %w", listRV, err)
+	}
+	if late.Len() > 0 {
+		if err := r.upsertEvents(ctx, enc, ident, cluster, late.Drain(), &overwriteCP, nextCP); err != nil {
+			return nil, fmt.Errorf("commit changes during upsert resync rv=%s: %w", listRV, err)
+		}
 	}
 
 	log.Info("completed upsert partition overwrite resync", "rv", listRV, "objects", count)

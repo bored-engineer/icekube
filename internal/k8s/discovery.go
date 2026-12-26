@@ -50,6 +50,9 @@ type ClusterProbe struct {
 	Version      *version.Info
 	APIGroups    []DiscoveredGroupVersion
 	Resources    map[schema.GroupVersionResource]DiscoveredResource
+	// FailedGroupVersions lists group/versions whose discovery failed (e.g. an
+	// unavailable aggregated API), so absence from Resources is inconclusive.
+	FailedGroupVersions map[schema.GroupVersion]error
 }
 
 // SupportsListWatch reports whether gvr is present on the probed cluster and
@@ -120,7 +123,7 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 	probe.Version = ver
 
 	// Prefer Aggregated Discovery (v2) — fetches all groups & resources in 1-2 requests.
-	_, resourcesByGV, _, err := disc.GroupsAndMaybeResources()
+	_, resourcesByGV, failedGVs, err := disc.GroupsAndMaybeResources()
 	if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
 		if isTimeoutErr(err) {
 			return nil, fmt.Errorf("aggregated discovery timed out after %s: %w", probeTimeout, err)
@@ -130,10 +133,14 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 
 	if resourcesByGV != nil {
 		populateFromResourceMap(probe, resourcesByGV)
+		probe.FailedGroupVersions = failedGVs
 	} else {
 		// Fallback for older clusters that do not serve aggregated discovery.
 		_, lists, err := disc.ServerGroupsAndResources()
-		if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
+		var groupErr *discovery.ErrGroupDiscoveryFailed
+		if errors.As(err, &groupErr) {
+			probe.FailedGroupVersions = groupErr.Groups
+		} else if err != nil {
 			return nil, fmt.Errorf("legacy discovery: %w", err)
 		}
 		fallbackMap := make(map[schema.GroupVersion]*metav1.APIResourceList, len(lists))

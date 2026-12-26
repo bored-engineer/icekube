@@ -31,6 +31,7 @@ func ArchiveTableIdent(sourceIdent table.Identifier, suffix string) table.Identi
 }
 
 // archiveClosedDays writes self-contained daily partitions for every UTC day
+// (including days without any events, as long as objects were alive)
 // strictly before cutoffDayStart into <namespace>.<table><suffix>.
 //
 // Each archived day D contains:
@@ -80,11 +81,12 @@ func archiveClosedDays(
 		return 0, 0, nil
 	}
 
-	days := make([]int64, 0, len(rowsByDay))
+	// Cover every day up to the cutoff, including days without events: they still
+	// need a baseline of the objects alive that day.
+	firstDay := cutoffDayMicros
 	for d := range rowsByDay {
-		days = append(days, d)
+		firstDay = min(firstDay, d)
 	}
-	slices.Sort(days)
 
 	archiveIdent := ArchiveTableIdent(sourceIdent, suffix)
 	archiveTbl, err := ensureArchiveTable(ctx, cat, archiveIdent, sourceSchema)
@@ -106,17 +108,18 @@ func archiveClosedDays(
 	}
 	liveAtStart := make(map[string]liveEntry)
 
-	for _, dayStartMicros := range days {
+	for dayStartMicros := firstDay; dayStartMicros < cutoffDayMicros; dayStartMicros += dayMicros {
 		dayStart := time.UnixMicro(dayStartMicros).UTC()
 		dayEnd := dayStart.Add(24 * time.Hour)
 		dayRows := rowsByDay[dayStartMicros]
 
-		// Sort intra-day rows by __rv so liveAtStart advances in exact order.
+		// Sort intra-day rows by (__rv, __ts) so liveAtStart advances in exact order.
 		slices.SortFunc(dayRows, func(a, b int64) int {
-			if c := cmp.Compare(rvs[a], rvs[b]); c != 0 {
-				return c
-			}
-			return cmp.Compare(a, b)
+			return cmp.Or(
+				cmp.Compare(rvs[a], rvs[b]),
+				cmp.Compare(tss[a], tss[b]),
+				cmp.Compare(a, b),
+			)
 		})
 
 		// If this day was already archived in a prior run, do NOT overwrite it
@@ -135,6 +138,10 @@ func archiveClosedDays(
 			continue
 		}
 
+		if len(liveAtStart) == 0 && len(dayRows) == 0 {
+			continue
+		}
+
 		// Build baseline record batch (objects alive at 00:00:00Z of this day).
 		var recs []arrow.RecordBatch
 		if len(liveAtStart) > 0 {
@@ -142,12 +149,7 @@ func archiveClosedDays(
 			for uid, ent := range liveAtStart {
 				baseKeys = append(baseKeys, rowKey{idx: ent.rowIdx, uid: uid, rv: ent.rv})
 			}
-			slices.SortFunc(baseKeys, func(a, b rowKey) int {
-				if c := cmp.Compare(a.uid, b.uid); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.rv, b.rv)
-			})
+			slices.SortFunc(baseKeys, compareRowKeys)
 			baseIndices := make([]int64, len(baseKeys))
 			for i, k := range baseKeys {
 				baseIndices[i] = k.idx
@@ -163,28 +165,25 @@ func archiveClosedDays(
 		}
 
 		// Build intra-day event record batch (sorted by __uid, __rv).
-		dayKeys := make([]rowKey, len(dayRows))
-		for i, idx := range dayRows {
-			dayKeys[i] = rowKey{idx: idx, uid: uids[idx], rv: rvs[idx]}
-		}
-		slices.SortFunc(dayKeys, func(a, b rowKey) int {
-			if c := cmp.Compare(a.uid, b.uid); c != 0 {
-				return c
+		if len(dayRows) > 0 {
+			dayKeys := make([]rowKey, len(dayRows))
+			for i, idx := range dayRows {
+				dayKeys[i] = rowKey{idx: idx, uid: uids[idx], rv: rvs[idx], ts: tss[idx]}
 			}
-			return cmp.Compare(a.rv, b.rv)
-		})
-		dayIndices := make([]int64, len(dayKeys))
-		for i, k := range dayKeys {
-			dayIndices[i] = k.idx
-		}
-		dayRec, err := takeRecordBatch(ctx, arrowTbl, dayIndices)
-		if err != nil {
-			for _, r := range recs {
-				r.Release()
+			slices.SortFunc(dayKeys, compareRowKeys)
+			dayIndices := make([]int64, len(dayKeys))
+			for i, k := range dayKeys {
+				dayIndices[i] = k.idx
 			}
-			return daysArchived, rowsArchived, fmt.Errorf("build day batch for %s: %w", dayStart.Format("2006-01-02"), err)
+			dayRec, err := takeRecordBatch(ctx, arrowTbl, dayIndices)
+			if err != nil {
+				for _, r := range recs {
+					r.Release()
+				}
+				return daysArchived, rowsArchived, fmt.Errorf("build day batch for %s: %w", dayStart.Format("2006-01-02"), err)
+			}
+			recs = append(recs, dayRec)
 		}
-		recs = append(recs, dayRec)
 
 		var totalDayRows int64
 		for _, r := range recs {

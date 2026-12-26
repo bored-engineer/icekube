@@ -14,6 +14,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/bored-engineer/icekube/internal/batch"
 	kschema "github.com/bored-engineer/icekube/internal/schema"
@@ -26,6 +27,7 @@ type BatchEncoder struct {
 	arrowSchema *arrow.Schema
 	protoDesc   *ProtoDescriptor
 	alloc       memory.Allocator
+	typeMeta    map[string]any // apiVersion/kind defaults, see SetGVK
 }
 
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
@@ -41,6 +43,14 @@ func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*Ba
 		protoDesc:   protoDesc,
 		alloc:       memory.DefaultAllocator,
 	}, nil
+}
+
+// SetGVK sets the apiVersion and kind written for objects whose payload omits
+// them. Protobuf messages never carry TypeMeta, and items of typed JSON lists
+// (e.g. PodList) leave it out.
+func (e *BatchEncoder) SetGVK(gvk schema.GroupVersionKind) {
+	apiVersion, kind := gvk.ToAPIVersionAndKind()
+	e.typeMeta = map[string]any{"apiVersion": apiVersion, "kind": kind}
 }
 
 // ArrowSchema returns the Arrow schema produced by this encoder.
@@ -81,7 +91,7 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 				rb.Field(i).AppendNull()
 			}
 		case ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil:
-			if err := decodeProtoTopLevel(ev.Raw, e.protoDesc, e.arrowSchema, rb); err != nil {
+			if err := decodeProtoTopLevel(ev.Raw, e.protoDesc, e.arrowSchema, rb, e.typeMeta); err != nil {
 				return nil, fmt.Errorf("encode protobuf event uid=%s: %w", ev.UID, err)
 			}
 		default:
@@ -100,6 +110,9 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 				}
 				val, ok := obj[name]
 				if !ok || val == nil {
+					val = e.typeMeta[name]
+				}
+				if val == nil {
 					rb.Field(i).AppendNull()
 					continue
 				}

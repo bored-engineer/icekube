@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -163,7 +164,127 @@ func ReadCheckpoint(tbl *table.Table, cluster string) (*Checkpoint, error) {
 	return &cp, nil
 }
 
-// AppendWithCheckpoint atomically appends an Arrow RecordBatch (or nil for a
+// fencedCatalog is the catalog handle bound to a table for a checkpointed
+// commit. iceberg-go resolves OCC conflicts inside Transaction.Commit by
+// reloading the table through this handle and replaying the staged updates,
+// which would silently overwrite a checkpoint advanced by another owner in the
+// meantime. Re-validating the checkpoint on every reload closes that gap.
+type fencedCatalog struct {
+	table.CatalogIO
+	check func(*table.Table) error
+	head  *int64 // main snapshot ID of the last validated table metadata
+}
+
+func (c *fencedCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	tbl, err := c.CatalogIO.LoadTable(ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.check(tbl); err != nil {
+		return nil, err
+	}
+	c.head = snapshotID(tbl)
+	return tbl, nil
+}
+
+// CommitTable additionally pins the main branch to the validated snapshot.
+// Data commits already assert this, but property-only (bookmark) commits do not.
+func (c *fencedCatalog) CommitTable(ctx context.Context, ident table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
+	pin := table.AssertRefSnapshotID(table.MainBranch, c.head)
+	if !slices.ContainsFunc(reqs, func(r table.Requirement) bool { return r.GetType() == pin.GetType() }) {
+		reqs = append(slices.Clone(reqs), pin)
+	}
+	return c.CatalogIO.CommitTable(ctx, ident, reqs, updates)
+}
+
+func snapshotID(tbl *table.Table) *int64 {
+	snap := tbl.CurrentSnapshot()
+	if snap == nil {
+		return nil
+	}
+	return &snap.SnapshotID
+}
+
+// commitWithCheckpoint runs stage in a transaction that also advances
+// icekube.checkpoint.<cluster>, retrying failures with backoff. Every attempt,
+// including iceberg-go's internal conflict replays, is fenced: it returns
+// ErrFenced once another owner has advanced the checkpoint past expectedPrev.
+func (s *Store) commitWithCheckpoint(
+	ctx context.Context,
+	ident table.Identifier,
+	cluster string,
+	expectedPrev *Checkpoint,
+	next Checkpoint,
+	stage func(*table.Table, *table.Transaction) error,
+) (*table.Table, error) {
+	if next.UpdatedAt.IsZero() {
+		next.UpdatedAt = time.Now().UTC()
+	}
+	cpBytes, err := json.Marshal(next)
+	if err != nil {
+		return nil, fmt.Errorf("marshal checkpoint: %w", err)
+	}
+	key := CheckpointKey(cluster)
+	props := iceberg.Properties{key: string(cpBytes)}
+
+	check := func(tbl *table.Table) error {
+		cur, err := ReadCheckpoint(tbl, cluster)
+		if err != nil {
+			return err
+		}
+		if isFenced(cur, expectedPrev, next.Owner) {
+			return fmt.Errorf("%w: cluster=%s current_owner=%s current_rv=%s", ErrFenced, cluster, cur.Owner, cur.RV)
+		}
+		return nil
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxCommitRetries; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(100*(1<<(attempt-1))) * time.Millisecond
+			jitter := time.Duration(rand.IntN(100)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff + jitter):
+			}
+		}
+
+		loaded, err := s.cat.LoadTable(ctx, ident)
+		if err != nil {
+			return nil, fmt.Errorf("load table %v: %w", ident, err)
+		}
+		if attempt > 0 && loaded.Properties()[key] == string(cpBytes) {
+			// The previous attempt landed although it reported an error (e.g. the
+			// response was lost); committing again would duplicate rows.
+			return loaded, nil
+		}
+		if err := check(loaded); err != nil {
+			return nil, err
+		}
+		tbl := table.New(ident, loaded.Metadata(), loaded.MetadataLocation(), loaded.FS,
+			&fencedCatalog{CatalogIO: s.cat, check: check, head: snapshotID(loaded)})
+
+		txn := tbl.NewTransaction()
+		if err := stage(tbl, txn); err != nil {
+			return nil, err
+		}
+		if err := txn.SetProperties(props); err != nil {
+			return nil, fmt.Errorf("stage checkpoint property: %w", err)
+		}
+		committed, err := txn.Commit(ctx)
+		if err == nil {
+			return committed, nil
+		}
+		if errors.Is(err, ErrFenced) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("commit failed after %d attempts: %w", maxCommitRetries, lastErr)
+}
+
+// AppendWithCheckpoint atomically appends Arrow RecordBatches (or none for a
 // metadata-only bookmark update) and updates icekube.checkpoint.<cluster> in
 // the same Iceberg transaction, retrying OCC conflicts with backoff and fencing.
 func (s *Store) AppendWithCheckpoint(
@@ -174,70 +295,23 @@ func (s *Store) AppendWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	if next.UpdatedAt.IsZero() {
-		next.UpdatedAt = time.Now().UTC()
-	}
-	cpBytes, err := json.Marshal(next)
-	if err != nil {
-		return nil, fmt.Errorf("marshal checkpoint: %w", err)
-	}
-	props := iceberg.Properties{
-		CheckpointKey(cluster): string(cpBytes),
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
-		tbl, err := s.cat.LoadTable(ctx, ident)
+	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, func(_ *table.Table, txn *table.Transaction) error {
+		if len(records) == 0 {
+			return nil
+		}
+		rdr, err := array.NewRecordReader(records[0].Schema(), records)
 		if err != nil {
-			return nil, fmt.Errorf("load table %v: %w", ident, err)
+			return fmt.Errorf("create record reader: %w", err)
 		}
-
-		curCP, err := ReadCheckpoint(tbl, cluster)
-		if err != nil {
-			return nil, err
+		defer rdr.Release()
+		if err := txn.Append(ctx, rdr, iceberg.Properties{
+			"icekube.cluster": cluster,
+			"icekube.rv":      next.RV,
+		}); err != nil {
+			return fmt.Errorf("stage append for %v: %w", ident, err)
 		}
-		if isFenced(curCP, expectedPrev, next.Owner) {
-			return nil, fmt.Errorf("%w: cluster=%s current_owner=%s current_rv=%s",
-				ErrFenced, cluster, curCP.Owner, curCP.RV)
-		}
-
-		txn := tbl.NewTransaction()
-		if len(records) > 0 {
-			rdr, err := array.NewRecordReader(records[0].Schema(), records)
-			if err != nil {
-				return nil, fmt.Errorf("create record reader: %w", err)
-			}
-			snapProps := iceberg.Properties{
-				"icekube.cluster": cluster,
-				"icekube.rv":      next.RV,
-			}
-			appendErr := txn.Append(ctx, rdr, snapProps)
-			rdr.Release()
-			if appendErr != nil {
-				return nil, fmt.Errorf("stage append for %v: %w", ident, appendErr)
-			}
-		}
-
-		if err := txn.SetProperties(props); err != nil {
-			return nil, fmt.Errorf("stage checkpoint property: %w", err)
-		}
-
-		committed, err := txn.Commit(ctx)
-		if err == nil {
-			return committed, nil
-		}
-		lastErr = err
-
-		// Backoff with jitter before retrying OCC conflict.
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
-	}
-	return nil, fmt.Errorf("commit failed after %d attempts: %w", maxCommitRetries, lastErr)
+		return nil
+	})
 }
 
 func isFenced(cur, expected *Checkpoint, selfOwner string) bool {
@@ -255,7 +329,22 @@ func isFenced(cur, expected *Checkpoint, selfOwner string) bool {
 	return cur.RV != expected.RV
 }
 
-// ScanLiveUIDs projects only (__uid, __rv, __op) for the given cluster from
+// Supersedes reports whether row a is a later state of the same object than row
+// b. Rows are ordered by (__rv, __ts), matching the <table>_current view: a
+// stale-TTL or cluster-removal tombstone reuses the __rv of the object's last
+// known row, so if the object turns out to still exist at that same __rv, the
+// row re-adding it wins by its later __ts. DELETED wins a complete tie.
+func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
+	if aRV != bRV {
+		return aRV > bRV
+	}
+	if aTS != bTS {
+		return aTS > bTS
+	}
+	return aOp == batch.OpDeleted && bOp != batch.OpDeleted
+}
+
+// ScanLiveUIDs projects only (__uid, __rv, __op, __ts) for the given cluster from
 // the Iceberg table and returns a map of currently-live UID -> latest __rv
 // (excluding UIDs whose latest event is DELETED). Used during 410 Gone resync
 // to compute minimal diffs and synthesize DELETED tombstones for offline deletes.
@@ -270,7 +359,7 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 
 	scan := tbl.Scan(
 		table.WithRowFilter(iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)),
-		table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColOp),
+		table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColOp, schema.ColTS),
 	)
 	arrowTbl, err := scan.ToArrowTable(ctx)
 	if err != nil {
@@ -280,6 +369,7 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 
 	type state struct {
 		rv int64
+		ts int64
 		op string
 	}
 	latest := make(map[string]state)
@@ -291,18 +381,21 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 	uidChunks := arrowTbl.Column(uidIdx).Data().Chunks()
 	rvChunks := arrowTbl.Column(rvIdx).Data().Chunks()
 	opChunks := arrowTbl.Column(opIdx).Data().Chunks()
+	tsChunks := arrowTbl.Column(arrowTbl.Schema().FieldIndices(schema.ColTS)[0]).Data().Chunks()
 
 	for c := range uidChunks {
 		uidArr := uidChunks[c].(*array.String)
 		rvArr := rvChunks[c].(*array.Int64)
 		opArr := opChunks[c].(*array.String)
+		tsArr := tsChunks[c].(*array.Timestamp)
 		for row := 0; row < uidArr.Len(); row++ {
 			uid := uidArr.Value(row)
 			rv := rvArr.Value(row)
 			op := opArr.Value(row)
+			ts := int64(tsArr.Value(row))
 			prev, exists := latest[uid]
-			if !exists || rv > prev.rv || (rv == prev.rv && op == batch.OpDeleted) {
-				latest[uid] = state{rv: rv, op: op}
+			if !exists || Supersedes(rv, ts, op, prev.rv, prev.ts, prev.op) {
+				latest[uid] = state{rv: rv, ts: ts, op: op}
 			}
 		}
 	}
@@ -329,45 +422,13 @@ func (s *Store) UpsertWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	if next.UpdatedAt.IsZero() {
-		next.UpdatedAt = time.Now().UTC()
-	}
-	cpBytes, err := json.Marshal(next)
-	if err != nil {
-		return nil, fmt.Errorf("marshal checkpoint: %w", err)
-	}
-	props := iceberg.Properties{
-		CheckpointKey(cluster): string(cpBytes),
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
-		tbl, err := s.cat.LoadTable(ctx, ident)
-		if err != nil {
-			return nil, fmt.Errorf("load table %v: %w", ident, err)
-		}
-		curCP, err := ReadCheckpoint(tbl, cluster)
-		if err != nil {
-			return nil, err
-		}
-		if isFenced(curCP, expectedPrev, next.Owner) {
-			return nil, fmt.Errorf("%w: cluster=%s current_owner=%s current_rv=%s",
-				ErrFenced, cluster, curCP.Owner, curCP.RV)
-		}
-
-		txn := tbl.NewTransaction()
-		snapProps := iceberg.Properties{
-			"icekube.cluster": cluster,
-			"icekube.rv":      next.RV,
-			"icekube.mode":    "upsert",
-		}
-
+	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, func(tbl *table.Table, txn *table.Transaction) error {
 		var dataFiles []iceberg.DataFile
 		if len(dataRecords) > 0 {
 			seq := retainRecordsSeq(dataRecords)
-			for df, writeErr := range table.WriteRecords(ctx, tbl, dataRecords[0].Schema(), seq) {
-				if writeErr != nil {
-					return nil, fmt.Errorf("write upsert data files for %v: %w", ident, writeErr)
+			for df, err := range table.WriteRecords(ctx, tbl, dataRecords[0].Schema(), seq) {
+				if err != nil {
+					return fmt.Errorf("write upsert data files for %v: %w", ident, err)
 				}
 				dataFiles = append(dataFiles, df)
 			}
@@ -379,44 +440,36 @@ func (s *Store) UpsertWithCheckpoint(
 			eqSeq := func(yield func(arrow.RecordBatch, error) bool) {
 				yield(eqRec, nil)
 			}
+			var err error
 			eqDeleteFiles, err = txn.WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster, schema.FieldIDUID}, eqSeq)
 			if err != nil {
-				return nil, fmt.Errorf("write equality deletes for %v: %w", ident, err)
+				return fmt.Errorf("write equality deletes for %v: %w", ident, err)
 			}
 		}
 
-		if len(dataFiles) > 0 || len(eqDeleteFiles) > 0 {
-			rd := txn.NewRowDelta(snapProps)
-			if len(dataFiles) > 0 {
-				rd.AddRows(dataFiles...)
-			}
-			if len(eqDeleteFiles) > 0 {
-				rd.AddDeletes(eqDeleteFiles...)
-			}
-			if err := rd.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("stage RowDelta for %v: %w", ident, err)
-			}
+		if len(dataFiles) == 0 && len(eqDeleteFiles) == 0 {
+			return nil
 		}
+		rd := txn.NewRowDelta(upsertSnapshotProps(cluster, next.RV))
+		if len(dataFiles) > 0 {
+			rd.AddRows(dataFiles...)
+		}
+		if len(eqDeleteFiles) > 0 {
+			rd.AddDeletes(eqDeleteFiles...)
+		}
+		if err := rd.Commit(ctx); err != nil {
+			return fmt.Errorf("stage RowDelta for %v: %w", ident, err)
+		}
+		return nil
+	})
+}
 
-		if err := txn.SetProperties(props); err != nil {
-			return nil, fmt.Errorf("stage checkpoint property: %w", err)
-		}
-
-		committed, err := txn.Commit(ctx)
-		if err == nil {
-			return committed, nil
-		}
-		lastErr = err
-
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
+func upsertSnapshotProps(cluster, rv string) iceberg.Properties {
+	return iceberg.Properties{
+		"icekube.cluster": cluster,
+		"icekube.rv":      rv,
+		"icekube.mode":    "upsert",
 	}
-	return nil, fmt.Errorf("upsert commit failed after %d attempts: %w", maxCommitRetries, lastErr)
 }
 
 // OverwriteClusterWithCheckpoint atomically replaces all data and delete files
@@ -429,76 +482,27 @@ func (s *Store) OverwriteClusterWithCheckpoint(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	if next.UpdatedAt.IsZero() {
-		next.UpdatedAt = time.Now().UTC()
-	}
-	cpBytes, err := json.Marshal(next)
-	if err != nil {
-		return nil, fmt.Errorf("marshal checkpoint: %w", err)
-	}
-	props := iceberg.Properties{
-		CheckpointKey(cluster): string(cpBytes),
-	}
-
 	filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
-
-	var lastErr error
-	for attempt := 0; attempt < maxCommitRetries; attempt++ {
-		tbl, err := s.cat.LoadTable(ctx, ident)
+	return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, func(tbl *table.Table, txn *table.Transaction) error {
+		if len(records) == 0 {
+			if tbl.CurrentSnapshot() == nil {
+				return nil
+			}
+			if err := txn.Delete(ctx, filter, upsertSnapshotProps(cluster, next.RV)); err != nil {
+				return fmt.Errorf("stage cluster delete for %v: %w", ident, err)
+			}
+			return nil
+		}
+		rdr, err := array.NewRecordReader(records[0].Schema(), records)
 		if err != nil {
-			return nil, fmt.Errorf("load table %v: %w", ident, err)
+			return fmt.Errorf("create overwrite record reader: %w", err)
 		}
-		curCP, err := ReadCheckpoint(tbl, cluster)
-		if err != nil {
-			return nil, err
+		defer rdr.Release()
+		if err := txn.Overwrite(ctx, rdr, upsertSnapshotProps(cluster, next.RV), table.WithOverwriteFilter(filter)); err != nil {
+			return fmt.Errorf("stage cluster overwrite for %v: %w", ident, err)
 		}
-		if isFenced(curCP, expectedPrev, next.Owner) {
-			return nil, fmt.Errorf("%w: cluster=%s current_owner=%s current_rv=%s",
-				ErrFenced, cluster, curCP.Owner, curCP.RV)
-		}
-
-		txn := tbl.NewTransaction()
-		snapProps := iceberg.Properties{
-			"icekube.cluster": cluster,
-			"icekube.rv":      next.RV,
-			"icekube.mode":    "upsert",
-		}
-
-		if len(records) > 0 {
-			rdr, err := array.NewRecordReader(records[0].Schema(), records)
-			if err != nil {
-				return nil, fmt.Errorf("create overwrite record reader: %w", err)
-			}
-			owErr := txn.Overwrite(ctx, rdr, snapProps, table.WithOverwriteFilter(filter))
-			rdr.Release()
-			if owErr != nil {
-				return nil, fmt.Errorf("stage cluster overwrite for %v: %w", ident, owErr)
-			}
-		} else if tbl.CurrentSnapshot() != nil {
-			if err := txn.Delete(ctx, filter, snapProps); err != nil {
-				return nil, fmt.Errorf("stage cluster delete for %v: %w", ident, err)
-			}
-		}
-
-		if err := txn.SetProperties(props); err != nil {
-			return nil, fmt.Errorf("stage checkpoint property: %w", err)
-		}
-
-		committed, err := txn.Commit(ctx)
-		if err == nil {
-			return committed, nil
-		}
-		lastErr = err
-
-		backoff := time.Duration(100*(1<<attempt)) * time.Millisecond
-		jitter := time.Duration(rand.IntN(100)) * time.Millisecond
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(backoff + jitter):
-		}
-	}
-	return nil, fmt.Errorf("overwrite commit failed after %d attempts: %w", maxCommitRetries, lastErr)
+		return nil
+	})
 }
 
 // DeleteCluster atomically deletes all rows for __cluster == cluster from a
