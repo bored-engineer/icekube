@@ -38,7 +38,7 @@ func newFixtureAt(t *testing.T, appendMode bool, warehouse string, extra iceberg
 	t.Helper()
 	props := iceberg.Properties{
 		"type":        "sql",
-		"uri":         filepath.Join(t.TempDir(), "catalog.db"),
+		"uri":         filepath.Join(t.TempDir(), "catalog.db") + "?_busy_timeout=5000",
 		"sql.dialect": "sqlite",
 		"sql.driver":  "sqlite",
 		"warehouse":   warehouse,

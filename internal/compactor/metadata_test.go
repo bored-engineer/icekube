@@ -23,7 +23,7 @@ func TestMetadataTablesCompactionAndRetention(t *testing.T) {
 
 	cat, err := catalog.Load(ctx, "meta_compact", iceberg.Properties{
 		"type":        "sql",
-		"uri":         filepath.Join(dir, "catalog.db"),
+		"uri":         filepath.Join(dir, "catalog.db") + "?_busy_timeout=5000",
 		"sql.dialect": "sqlite",
 		"sql.driver":  "sqlite",
 		"warehouse":   "file://" + filepath.Join(dir, "warehouse"),
