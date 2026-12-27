@@ -185,7 +185,7 @@ func TestAWSTokenAssumesRoles(t *testing.T) {
 func TestEKSTokenExpiresWithCredentials(t *testing.T) {
 	for _, base := range []string{"", "pod"} {
 		cleanEnv(t)
-		lifetime := 15 * time.Minute // what STS uses unless asked for something else
+		lifetime := 12 * time.Minute // less than EKS accepts tokens for
 		calls := fakeSTSFor(t, lifetime)
 		var cfg Config
 		cfg.TokenDir, cfg.AWS.RoleARN = tokens(t, "aws"), base
@@ -202,12 +202,30 @@ func TestEKSTokenExpiresWithCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// New credentials are requested early, so that tokens never last just seconds.
-		if left := time.Until(token.Expiry); left < 5*time.Minute || left > lifetime-credentialsWindow {
+		if left := time.Until(token.Expiry); left < credentialsWindow || left > lifetime {
 			t.Errorf("base %q: token expires in %v, credentials in %v", base, left, lifetime)
 		}
 		if _, err := source.Token(); err != nil || len(*calls) != 1 {
 			t.Errorf("base %q: calls %q, err %v", base, *calls, err)
+		}
+	}
+}
+
+// New credentials are requested early, so that tokens never last just seconds.
+func TestEKSCredentialsAreReplacedEarly(t *testing.T) {
+	cleanEnv(t)
+	calls := fakeSTSFor(t, credentialsWindow-time.Minute)
+	var cfg Config
+	cfg.TokenDir = tokens(t, "aws")
+	setup(t, cfg)
+	source, err := New([]string{"eks", "--cluster", "c", "--region", "us-east-1", "--role-arn", "org"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		before := len(*calls)
+		if _, err := source.Token(); err != nil || len(*calls) == before {
+			t.Fatalf("%d calls before and %d after, err %v", before, len(*calls), err)
 		}
 	}
 }
