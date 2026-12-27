@@ -28,17 +28,39 @@ import (
 var ProtoMagicPrefix = []byte{0x6b, 0x38, 0x73, 0x00}
 
 // UnwrapKubernetesProtoEnvelope strips the 4-byte "k8s\x00" magic prefix and
-// unwraps the runtime.Unknown envelope, returning the inner protobuf message bytes
-// and content type.
+// unwraps the runtime.Unknown envelope, returning the inner protobuf message bytes,
+// which are a part of wire, and content type.
 func UnwrapKubernetesProtoEnvelope(wire []byte) (inner []byte, contentType string, err error) {
 	if len(wire) < 4 || string(wire[:4]) != string(ProtoMagicPrefix) {
 		return wire, "", nil
 	}
-	var unk runtime.Unknown
-	if err := unk.Unmarshal(wire[4:]); err != nil {
+	fields, err := BytesFields(wire[4:])
+	if err != nil {
 		return nil, "", fmt.Errorf("unmarshal runtime.Unknown envelope: %w", err)
 	}
-	return unk.Raw, unk.ContentType, nil
+	return fields[2], string(fields[4]), nil
+}
+
+// BytesFields returns the length-delimited fields 1 to 4 of a protobuf message without copying
+// them. It is meant for the messages around objects, whose Unmarshal methods copy all content.
+func BytesFields(raw []byte) (fields [5][]byte, err error) {
+	for b := raw; len(b) > 0; {
+		num, wtype, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return fields, protowire.ParseError(n)
+		}
+		size := protowire.ConsumeFieldValue(num, wtype, b[n:])
+		if size < 0 {
+			return fields, protowire.ParseError(size)
+		}
+		if int(num) < len(fields) {
+			if fields[num], err = bytesValue(b[n:n+size], wtype); err != nil {
+				return fields, err
+			}
+		}
+		b = b[n+size:]
+	}
+	return fields, nil
 }
 
 // ExtractObjectMetaFromProto performs a lightweight protowire scan of field 1
@@ -353,36 +375,11 @@ func isInlineStructField(sf reflect.StructField, jsonTag string) bool {
 	return sf.Anonymous && name == ""
 }
 
-// decodeProtoTopLevel decodes a raw Kubernetes protobuf message directly into
-// the top-level Arrow RecordBuilder columns (skipping the 6 metadata columns).
-func decodeProtoTopLevel(raw []byte, desc *ProtoDescriptor, schema *arrow.Schema, rb *array.RecordBuilder, typeMeta map[string]any) error {
-	values, err := parseProtoMessage(raw, desc)
-	if err != nil {
-		return err
-	}
-	for i := 0; i < schema.NumFields(); i++ {
-		name := schema.Field(i).Name
-		if isMetadataCol(name) {
-			continue
-		}
-		v, ok := values[name]
-		if !ok || v == nil {
-			v = typeMeta[name]
-		}
-		if v == nil {
-			rb.Field(i).AppendNull()
-			continue
-		}
-		if err := appendProtoValue(rb.Field(i), schema.Field(i).Type, v); err != nil {
-			return fmt.Errorf("field %q: %w", name, err)
-		}
-	}
-	return nil
-}
-
 // parseProtoMessage walks a protobuf wire message using desc and collects field
 // values keyed by JSONName. Repeated fields accumulate into []any; maps into map[string]any.
-func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error) {
+// With strict, unknown fields are an error, see ErrNeedsJSON. It is only used for what
+// messagePlan does not cover, as it needs many allocations.
+func parseProtoMessage(raw []byte, desc *ProtoDescriptor, strict bool) (map[string]any, error) {
 	out := make(map[string]any)
 	for k, v := range desc.TypeMeta {
 		out[k] = v
@@ -397,6 +394,9 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 
 		pf, known := desc.Fields[num]
 		if !known {
+			if strict {
+				return nil, fmt.Errorf("%w: unknown field %d", ErrNeedsJSON, num)
+			}
 			m := protowire.ConsumeFieldValue(num, wtype, b)
 			if m < 0 {
 				return nil, protowire.ParseError(m)
@@ -420,7 +420,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 				return nil, protowire.ParseError(m)
 			}
 			b = b[m:]
-			k, v, err := parseProtoMapEntry(entryBytes, pf.ElemKind, pf.ScalarKind, pf.Sub)
+			k, v, err := parseProtoMapEntry(entryBytes, pf.ElemKind, pf.ScalarKind, pf.Sub, strict)
 			if err != nil {
 				return nil, err
 			}
@@ -446,7 +446,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 				out[pf.JSONName] = append(sl, vals...)
 				continue
 			}
-			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.ElemKind, pf.ScalarKind, pf.Sub)
+			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.ElemKind, pf.ScalarKind, pf.Sub, strict)
 			if err != nil {
 				return nil, err
 			}
@@ -455,7 +455,7 @@ func parseProtoMessage(raw []byte, desc *ProtoDescriptor) (map[string]any, error
 			out[pf.JSONName] = append(sl, val)
 
 		default:
-			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.Kind, pf.ScalarKind, pf.Sub)
+			val, consumed, err := consumeProtoSingleValue(b, wtype, pf.Kind, pf.ScalarKind, pf.Sub, strict)
 			if err != nil {
 				return nil, err
 			}
@@ -497,7 +497,7 @@ func isZeroScalar(v any) bool {
 	}
 }
 
-func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.Kind, valSub *ProtoDescriptor) (string, any, error) {
+func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.Kind, valSub *ProtoDescriptor, strict bool) (string, any, error) {
 	var key string
 	var val any
 	b := entry
@@ -519,7 +519,7 @@ func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.
 				continue
 			}
 		case 2:
-			v, m, err := consumeProtoSingleValue(b, wtype, valKind, valScalar, valSub)
+			v, m, err := consumeProtoSingleValue(b, wtype, valKind, valScalar, valSub, strict)
 			if err != nil {
 				return "", nil, err
 			}
@@ -536,7 +536,7 @@ func parseProtoMapEntry(entry []byte, valKind ProtoFieldKind, valScalar reflect.
 	return key, val, nil
 }
 
-func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind, scalar reflect.Kind, sub *ProtoDescriptor) (any, int, error) {
+func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind, scalar reflect.Kind, sub *ProtoDescriptor, strict bool) (any, int, error) {
 	switch wtype {
 	case protowire.VarintType:
 		v, m := protowire.ConsumeVarint(b)
@@ -588,7 +588,7 @@ func consumeProtoSingleValue(b []byte, wtype protowire.Type, kind ProtoFieldKind
 			if sub == nil {
 				return string(raw), m, nil
 			}
-			nested, err := parseProtoMessage(raw, sub)
+			nested, err := parseProtoMessage(raw, sub, strict)
 			return nested, m, err
 		default:
 			if scalar == reflect.String {
@@ -639,49 +639,55 @@ func decodeProtoTime(raw []byte) (arrow.Timestamp, error) {
 
 // decodeProtoIntOrString returns an int64 or string, matching the JSON encoding.
 func decodeProtoIntOrString(raw []byte) (any, error) {
-	var typ, intVal int64
-	var strVal string
+	typ, number, text, err := parseProtoIntOrString(raw)
+	if err != nil {
+		return "", err
+	}
+	if typ == int64(intstr.String) {
+		return string(text), nil
+	}
+	return number, nil
+}
+
+func parseProtoIntOrString(raw []byte) (typ, intVal int64, strVal []byte, err error) {
 	b := raw
 	for len(b) > 0 {
 		num, wtype, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return "", protowire.ParseError(n)
+			return 0, 0, nil, protowire.ParseError(n)
 		}
 		b = b[n:]
 		switch {
 		case num == 1 && wtype == protowire.VarintType:
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return "", protowire.ParseError(m)
+				return 0, 0, nil, protowire.ParseError(m)
 			}
 			typ = int64(v)
 			b = b[m:]
 		case num == 2 && wtype == protowire.VarintType:
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return "", protowire.ParseError(m)
+				return 0, 0, nil, protowire.ParseError(m)
 			}
 			intVal = int64(v)
 			b = b[m:]
 		case num == 3 && wtype == protowire.BytesType:
-			s, m := protowire.ConsumeString(b)
+			s, m := protowire.ConsumeBytes(b)
 			if m < 0 {
-				return "", protowire.ParseError(m)
+				return 0, 0, nil, protowire.ParseError(m)
 			}
 			strVal = s
 			b = b[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, wtype, b)
 			if m < 0 {
-				return "", protowire.ParseError(m)
+				return 0, 0, nil, protowire.ParseError(m)
 			}
 			b = b[m:]
 		}
 	}
-	if typ == int64(intstr.String) {
-		return strVal, nil
-	}
-	return intVal, nil
+	return typ, intVal, strVal, nil
 }
 
 // decodeProtoRawJSON extracts the raw JSON payload (field 1) of a RawExtension
@@ -696,27 +702,33 @@ func decodeProtoRawJSON(raw []byte) (any, error) {
 
 // decodeProtoQuantity returns string field 1 of a message.
 func decodeProtoQuantity(raw []byte) (string, error) {
+	b, err := firstBytesField(raw)
+	return string(b), err
+}
+
+// firstBytesField returns the content of field 1 of a message.
+func firstBytesField(raw []byte) ([]byte, error) {
 	b := raw
 	for len(b) > 0 {
 		num, wtype, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return "", protowire.ParseError(n)
+			return nil, protowire.ParseError(n)
 		}
 		b = b[n:]
 		if num == 1 && wtype == protowire.BytesType {
-			s, m := protowire.ConsumeString(b)
+			v, m := protowire.ConsumeBytes(b)
 			if m < 0 {
-				return "", protowire.ParseError(m)
+				return nil, protowire.ParseError(m)
 			}
-			return s, nil
+			return v, nil
 		}
 		m := protowire.ConsumeFieldValue(num, wtype, b)
 		if m < 0 {
-			return "", protowire.ParseError(m)
+			return nil, protowire.ParseError(m)
 		}
 		b = b[m:]
 	}
-	return "", nil
+	return nil, nil
 }
 
 func appendProtoValue(b array.Builder, dt arrow.DataType, v any) error {

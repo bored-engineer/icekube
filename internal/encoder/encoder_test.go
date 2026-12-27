@@ -235,7 +235,7 @@ func TestBuildProtoDescriptorConcurrentAndPackedSlice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pod.Marshal: %v", err)
 	}
-	parsed, err := parseProtoMessage(raw, BuildProtoDescriptor(reflect.TypeOf(corev1.Pod{})))
+	parsed, err := parseProtoMessage(raw, BuildProtoDescriptor(reflect.TypeOf(corev1.Pod{})), false)
 	if err != nil {
 		t.Fatalf("parseProtoMessage: %v", err)
 	}

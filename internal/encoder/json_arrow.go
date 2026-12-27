@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/bored-engineer/icekube/internal/batch"
+	"github.com/bored-engineer/icekube/internal/bufpool"
 	kschema "github.com/bored-engineer/icekube/internal/schema"
 )
 
@@ -32,6 +33,11 @@ type BatchEncoder struct {
 	typeMeta     map[string]any // apiVersion/kind defaults, see SetGVK
 	opaqueMicros int64
 	rvOffset     int64 // see SetRVOffset
+
+	builder *array.RecordBuilder // without rows, or nil
+
+	protoPlan *messagePlan // nil without protoDesc
+	proto     protoDecoder
 }
 
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
@@ -41,13 +47,26 @@ func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*Ba
 	if err != nil {
 		return nil, fmt.Errorf("convert iceberg schema to arrow: %w", err)
 	}
-	return &BatchEncoder{
+	e := &BatchEncoder{
 		iceSchema:   iceSchema,
 		arrowSchema: arrowSchema,
 		protoDesc:   protoDesc,
-		alloc:       memory.DefaultAllocator,
-	}, nil
+		alloc:       bufpool.Default,
+	}
+	if protoDesc != nil {
+		e.protoPlan = newMessagePlan(protoDesc, func(name string) (int, arrow.DataType) {
+			if indices := arrowSchema.FieldIndices(name); len(indices) > 0 && !isMetadataCol(name) {
+				return indices[0], arrowSchema.Field(indices[0]).Type
+			}
+			return -1, nil
+		})
+	}
+	return e, nil
 }
+
+// RejectUnknownFields makes Encode return ErrNeedsJSON for protobuf objects with fields that
+// the descriptor lacks, instead of dropping those. Use it if FindMissingProtoFields has any.
+func (e *BatchEncoder) RejectUnknownFields() { e.proto.strict = true }
 
 // SetGVK sets the apiVersion and kind written for objects whose payload omits
 // them. Protobuf messages never carry TypeMeta, and items of typed JSON lists
@@ -82,12 +101,26 @@ func (e *BatchEncoder) ArrowSchema() *arrow.Schema {
 }
 
 // Encode converts a slice of Events into a single arrow.RecordBatch.
-// Callers must call rec.Release() when done.
+// Callers must call rec.Release() when done, after which its memory is used for other records.
 func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch.Event) (arrow.RecordBatch, error) {
-	rb := array.NewRecordBuilder(e.alloc, e.arrowSchema)
-	defer rb.Release()
+	// Resources have more than a thousand builders, so keep them unless there is an error.
+	rb := e.builder
+	if rb == nil {
+		rb = array.NewRecordBuilder(e.alloc, e.arrowSchema)
+	}
+	e.builder = nil
 
 	syncedTS := arrow.Timestamp(syncedAt.UTC().UnixMicro())
+
+	// Adds the values that rows decoded from protobuf left out, see proto_plan.go.
+	settleRows := func(n int) {
+		for i, column := range rb.Fields() {
+			if !isMetadataCol(e.arrowSchema.Field(i).Name) {
+				settle(column, n)
+			}
+		}
+	}
+	unsettled := false
 
 	// Map top-level field names to builder indices for O(1) lookup.
 	topIdx := make(map[string]int, e.arrowSchema.NumFields())
@@ -95,7 +128,7 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		topIdx[e.arrowSchema.Field(i).Name] = i
 	}
 
-	for _, ev := range events {
+	for row, ev := range events {
 		// 1. Write the 6 required metadata columns.
 		rb.Field(topIdx[kschema.ColCluster]).(*array.StringBuilder).Append(cluster)
 		rb.Field(topIdx[kschema.ColUID]).(*array.StringBuilder).Append(ev.UID)
@@ -118,16 +151,25 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(ts)
 
 		// 2. Write Kubernetes object payload columns (all NULL for synthetic DELETED tombstones).
+		isProto := ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil
+		if unsettled && !isProto {
+			settleRows(row)
+			unsettled = false
+		}
 		switch {
 		case len(ev.Raw) == 0:
+			if unsettled {
+				continue
+			}
 			for i := 0; i < e.arrowSchema.NumFields(); i++ {
 				if isMetadataCol(e.arrowSchema.Field(i).Name) {
 					continue
 				}
 				rb.Field(i).AppendNull()
 			}
-		case ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil:
-			if err := decodeProtoTopLevel(ev.Raw, e.protoDesc, e.arrowSchema, rb, e.typeMeta); err != nil {
+		case isProto:
+			unsettled = true
+			if err := e.proto.message(ev.Raw, e.protoPlan, rb.Field, row); err != nil {
 				return nil, fmt.Errorf("encode protobuf event uid=%s: %w", ev.UID, err)
 			}
 		default:
@@ -163,7 +205,12 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		}
 	}
 
-	return rb.NewRecordBatch(), nil
+	if unsettled {
+		settleRows(len(events))
+	}
+	rec := rb.NewRecordBatch()
+	e.builder = rb
+	return rec, nil
 }
 
 func isMetadataCol(name string) bool {
