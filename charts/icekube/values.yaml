@@ -77,7 +77,7 @@ config:
   # the README), e.g. cluster.tags["env"] == "prod"
   clusterFilter: ""
   flushInterval: 30s
-  maxConcurrentResyncs: 2
+  maxConcurrentResyncs: 4 # more are faster but need more memory, see resources
   maxBatchBytes: 33554432
   bookmarkFlush: 10m
   probeTimeout: 10s
@@ -162,9 +162,9 @@ securityContext:
 resources:
   requests:
     cpu: 100m
-    memory: 256Mi
+    memory: 512Mi
   limits:
-    memory: 1Gi
+    memory: 2Gi # for full lists of about 10,000 pods in each of 4 clusters at a time
 
 nodeSelector: {}
 tolerations: []

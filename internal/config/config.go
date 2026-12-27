@@ -24,7 +24,7 @@ import (
 
 const (
 	DefaultFlushInterval        = 30 * time.Second
-	DefaultMaxConcurrentResyncs = 2
+	DefaultMaxConcurrentResyncs = 4
 	DefaultMaxBatchBytes        = 32 * 1024 * 1024 // 32 MiB
 	DefaultBookmarkFlush        = 10 * time.Minute
 	DefaultProbeTimeout         = 10 * time.Second

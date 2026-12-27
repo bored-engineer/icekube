@@ -6,7 +6,7 @@
 
 - **Zero local state**: Per-cluster `resourceVersion` checkpoints and optimistic fencing are stored atomically in Iceberg Table Properties alongside each snapshot commit—no local database, PVC, or Informer cache required.
 - **Full Kubernetes schemas**: Translates live Kubernetes OpenAPI v3 definitions directly into nested Iceberg/Parquet structs for both core resources and CRDs.
-- **Protobuf-first wire decoding**: Decodes Kubernetes Protobuf responses straight into Apache Arrow record batches via `protowire`, automatically falling back to JSON for CRDs or schema version skew.
+- **Protobuf-first wire decoding**: Decodes Kubernetes Protobuf responses straight into Apache Arrow record batches via `protowire`, automatically falling back to JSON for CRDs and for objects with fields that this version does not know.
 - **Two table modes**:
   - **`append` (default)**: Append-only CDC stream with an automatically created multi-dialect Iceberg View (`<table>_current`) for current-state queries.
   - **`upsert`**: Direct current-state tables using Iceberg V2 Merge-on-Read Equality Deletes and atomic partition overwrites on resync.
@@ -79,7 +79,7 @@ shard:
 
 flushInterval: 30s
 maxBatchBytes: 33554432 # 32 MiB
-maxConcurrentResyncs: 2 # per process
+maxConcurrentResyncs: 4 # per process
 bookmarkFlush: 10m
 probeTimeout: 10s
 listPageTimeout: 30s
@@ -144,14 +144,14 @@ The worker checks the OpenAPI revision before publishing a list or a batch of ch
 | `staleGrace` | `10m` | How long source availability failures must persist before `staleTTL` applies. Schema, encoding, catalog, permission and throttling errors do not qualify. |
 | `orphanSweepInterval` | `1h` | How often tables are checked for clusters that are not configured anymore. |
 | `shard.leaseDuration` | `30s` | How long after its last renewal a pod counts as gone in `lease` mode. Renewed every third of it. At least `5s`. |
-| `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many pods write to the same table; clusters of the same pod take turns. |
+| `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many pods write to the same table; the commits of a pod's clusters to a table are combined. |
 | `catalog.commitTimeout` | `5m` | How long a commit may take, including retries, before the stream restarts from its checkpoint. Also limits how long to wait for an answer when loading tables, uploading files and scanning. If the catalog vends storage credentials, only requests to the catalog are limited. |
 | `discovery.timeout`, `discovery.searchTimeout` | `8m`, `2m` | Time for all of `icekube discover`, and for each single account, region, project or cluster. |
 | `discovery.maxConcurrentAccounts`, `discovery.maxConcurrentRequests` | `32`, `8` | Simultaneous searches per source in different accounts, regions or projects, and simultaneous requests that share a rate limit. |
 
 ---
 
-`maxConcurrentResyncs` limits simultaneous full lists per process. During a resync, icekube stages Parquet files in the warehouse in chunks sized by `maxBatchBytes`. UID maps and staged file descriptors still scale with the collection. Include orphan-file maintenance in your warehouse policy for crashes or ambiguous commit failures.
+`maxConcurrentResyncs` limits simultaneous full lists per process. During a resync, icekube encodes and uploads objects while it is still reading more, as Parquet files with about `maxBatchBytes` of objects each. More simultaneous lists are faster if there are many clusters, but need more memory: with 10,000 pods per cluster, 2 took about 0.8 GB at most, 4 took 1.4 GB and 8 took 2.2 GB. The memory limit of the chart is 2 GiB, for the default of 4. Unless `GOMEMLIMIT` is set, icekube collects garbage more often as it gets close to the memory limit of its container; if it is there all the time, resyncs take much more CPU. UID maps and staged file descriptors still scale with the collection. Include orphan-file maintenance in your warehouse policy for crashes or ambiguous commit failures.
 
 A configured context with a missing credential file remains protected from orphan cleanup, even at startup. On watch reconnect, icekube checks the UID of the `kube-system` namespace. Grant `get` access to that namespace to detect replacement clusters with higher resource versions.
 

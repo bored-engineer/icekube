@@ -14,7 +14,7 @@ shard:
   # leaseGroup: my-release # set if several icekube deployments share leaseNamespace
 
 flushInterval: 30s
-maxConcurrentResyncs: 2
+maxConcurrentResyncs: 4
 maxBatchBytes: 33554432 # 32 MiB
 bookmarkFlush: 10m
 probeTimeout: 10s
