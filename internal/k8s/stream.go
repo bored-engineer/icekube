@@ -1,6 +1,7 @@
 package k8s
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -30,8 +32,8 @@ const (
 	acceptJSONOnly      = "application/json"
 	defaultListPageSize = 500
 
-	acceptMetadataOnly      = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json;q=0.9"
-	acceptMetadataListOnly  = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;q=0.9"
+	acceptMetadataOnly      = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;g=meta.k8s.io;v=v1, application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1;q=0.9, application/json;q=0.8"
+	acceptMetadataListOnly  = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1, application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1;q=0.9, application/json;q=0.8"
 	maxListPageRetries      = 3
 	maxProtoWatchFrameBytes = 64 << 20 // 64 MiB guard against corrupt/non-proto frames
 )
@@ -109,9 +111,19 @@ type StreamClient struct {
 
 // NewStreamClient constructs a StreamClient from a Kubernetes rest.Config.
 func NewStreamClient(cfg *rest.Config, preferJSON bool) (*StreamClient, error) {
-	hc, err := rest.HTTPClientFor(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("build http client: %w", err)
+	return NewStreamClientWithHTTPClient(cfg, nil, preferJSON)
+}
+
+// NewStreamClientWithHTTPClient constructs a StreamClient reusing hc if non-nil,
+// allowing multiple resource streams on the same cluster to share HTTP/2 connections
+// and cached credentials.
+func NewStreamClientWithHTTPClient(cfg *rest.Config, hc *http.Client, preferJSON bool) (*StreamClient, error) {
+	if hc == nil {
+		var err error
+		hc, err = rest.HTTPClientFor(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("build http client: %w", err)
+		}
 	}
 	// Like client-go, accept a server without a scheme ("host:port").
 	base, _, err := rest.DefaultServerUrlFor(cfg)
@@ -144,29 +156,66 @@ func (c *StreamClient) DisablePaging() {
 // cluster for its whole lifetime, or "" if it cannot be read (e.g. RBAC forbids
 // it). Refresh on reconnect because an endpoint can change clusters.
 func (c *StreamClient) ClusterUID(ctx context.Context) string {
-	var hdr jsonMetaHeader
-	if err := c.getJSON(ctx, "/api/v1/namespaces/kube-system", "namespaces", acceptMetadataOnly, &hdr); err != nil {
+	var uid string
+	err := c.getMetadata(ctx, "/api/v1/namespaces/kube-system", "namespaces", acceptMetadataOnly, func(body []byte, isProto bool) error {
+		if isProto {
+			inner, _, err := encoder.UnwrapKubernetesProtoEnvelope(body)
+			if err != nil {
+				return err
+			}
+			u, _, err := encoder.ExtractObjectMetaFromProto(inner)
+			uid = u
+			return err
+		}
+		var hdr jsonMetaHeader
+		if err := json.Unmarshal(body, &hdr); err != nil {
+			return err
+		}
+		uid = hdr.Metadata.UID
+		return nil
+	})
+	if err != nil {
 		return ""
 	}
-	return hdr.Metadata.UID
+	return uid
 }
 
 // CurrentRV returns the server's current resourceVersion for gvr, using a
 // consistent single-item List. A value below one seen earlier means the cluster
 // was rebuilt or its etcd restored from a backup.
 func (c *StreamClient) CurrentRV(ctx context.Context, gvr schema.GroupVersionResource) (string, error) {
-	var list struct {
-		Metadata struct {
-			ResourceVersion string `json:"resourceVersion"`
-		} `json:"metadata"`
-	}
-	if err := c.getJSON(ctx, resourceURLPath(gvr)+"?limit=1", gvr.Resource, acceptMetadataListOnly, &list); err != nil {
+	var rv string
+	err := c.getMetadata(ctx, resourceURLPath(gvr)+"?limit=1", gvr.Resource, acceptMetadataListOnly, func(body []byte, isProto bool) error {
+		if isProto {
+			inner, _, err := encoder.UnwrapKubernetesProtoEnvelope(body)
+			if err != nil {
+				return err
+			}
+			fields, err := encoder.BytesFields(inner)
+			if err != nil {
+				return err
+			}
+			var meta metav1.ListMeta
+			if err := meta.Unmarshal(fields[1]); err != nil {
+				return err
+			}
+			rv = meta.ResourceVersion
+			return nil
+		}
+		var list jsonListResponse
+		if err := json.Unmarshal(body, &list); err != nil {
+			return err
+		}
+		rv = list.Metadata.ResourceVersion
+		return nil
+	})
+	if err != nil {
 		return "", err
 	}
-	return list.Metadata.ResourceVersion, nil
+	return rv, nil
 }
 
-func (c *StreamClient) getJSON(ctx context.Context, path, resource, accept string, out any) error {
+func (c *StreamClient) getMetadata(ctx context.Context, path, resource, accept string, decode func(body []byte, isProto bool) error) error {
 	ctx, cancel := context.WithTimeout(ctx, c.listPageTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
@@ -186,7 +235,12 @@ func (c *StreamClient) getJSON(ctx context.Context, path, resource, accept strin
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &HTTPError{Operation: "get", Resource: resource, StatusCode: resp.StatusCode, Body: string(body)}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read %s response: %w", resource, err)
+	}
+	isProto := strings.HasPrefix(resp.Header.Get("Content-Type"), batch.ContentTypeProtobuf)
+	if err := decode(body, isProto); err != nil {
 		return fmt.Errorf("decode %s response: %w", resource, err)
 	}
 	return nil
@@ -694,6 +748,10 @@ func watchListOp(eventType string) string {
 	return eventType
 }
 
+var protoBufReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 64<<10) },
+}
+
 // decodeProtoWatchEvent returns the parts of a metav1.WatchEvent, which refer to frame.
 func decodeProtoWatchEvent(frame []byte) (eventType string, object []byte, err error) {
 	event, err := encoder.BytesFields(frame)
@@ -701,21 +759,59 @@ func decodeProtoWatchEvent(frame []byte) (eventType string, object []byte, err e
 		return "", nil, err
 	}
 	extension, err := encoder.BytesFields(event[2])
-	return string(event[1]), extension[1], err
+	switch string(event[1]) {
+	case batch.OpAdded:
+		eventType = batch.OpAdded
+	case batch.OpModified:
+		eventType = batch.OpModified
+	case batch.OpDeleted:
+		eventType = batch.OpDeleted
+	case "BOOKMARK":
+		eventType = "BOOKMARK"
+	case "ERROR":
+		eventType = "ERROR"
+	default:
+		eventType = string(event[1])
+	}
+	return eventType, extension[1], err
 }
 
+const (
+	protoWatchListSlabSize  = 256 << 10
+	protoWatchListSlabLimit = 64 << 10
+)
+
 func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, error) {
-	var lenBuf [4]byte
+	br := protoBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		protoBufReaderPool.Put(br)
+	}()
+
+	var (
+		lenBuf [4]byte
+		slab   []byte
+	)
 	for {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return "", fmt.Errorf("watchlist proto stream ended before initial-events-end bookmark: %w", err)
 		}
 		frameLen := binary.BigEndian.Uint32(lenBuf[:])
 		if frameLen > maxProtoWatchFrameBytes {
 			return "", fmt.Errorf("watchlist proto frame size %d exceeds limit %d", frameLen, maxProtoWatchFrameBytes)
 		}
-		frame := make([]byte, frameLen)
-		if _, err := io.ReadFull(r, frame); err != nil {
+		var frame []byte
+		if frameLen <= protoWatchListSlabLimit {
+			if len(slab) < int(frameLen) {
+				slab = make([]byte, protoWatchListSlabSize)
+			}
+			frame = slab[:frameLen:frameLen]
+			slab = slab[frameLen:]
+		} else {
+			frame = make([]byte, frameLen)
+		}
+		if _, err := io.ReadFull(br, frame); err != nil {
 			return "", err
 		}
 		eventType, object, err := decodeProtoWatchEvent(frame)
@@ -894,9 +990,16 @@ func ignoreEOF(err error) error {
 }
 
 func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmark func(string) error) error {
+	br := protoBufReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		protoBufReaderPool.Put(br)
+	}()
+
 	var lenBuf [4]byte
 	for {
-		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return ignoreEOF(err)
 		}
 		frameLen := binary.BigEndian.Uint32(lenBuf[:])
@@ -904,7 +1007,7 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			return fmt.Errorf("watch proto frame size %d exceeds limit %d", frameLen, maxProtoWatchFrameBytes)
 		}
 		frame := make([]byte, frameLen)
-		if _, err := io.ReadFull(r, frame); err != nil {
+		if _, err := io.ReadFull(br, frame); err != nil {
 			return ignoreEOF(err)
 		}
 

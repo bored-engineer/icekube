@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,10 @@ import (
 )
 
 func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, rc config.ResourceConfig) {
+	r.runStreamLoopWithClients(ctx, entry, nil, nil, rc)
+}
+
+func (r *Runner) runStreamLoopWithClients(ctx context.Context, entry config.ClusterEntry, hc *http.Client, disc discovery.DiscoveryInterface, rc config.ResourceConfig) {
 	log := r.logger.With("cluster", entry.Name, "resource", rc.Resource, "group", rc.Group, "version", rc.Version)
 	ident := rc.EffectiveTableIdent(r.cfg.Catalog.Namespace)
 
@@ -38,7 +43,7 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 			return
 		}
 		started := time.Now()
-		err := r.runStreamOnce(ctx, entry, rc, ident, &jsonRev, log)
+		err := r.runStreamOnceWithClients(ctx, entry, hc, disc, rc, ident, &jsonRev, log)
 		if ctx.Err() != nil {
 			return
 		}
@@ -100,8 +105,10 @@ const minReconnectDelay = 100 * time.Millisecond
 // loadProjection negotiates the wire format and evolves both the table and
 // its current-state view before building the encoder. It returns whether to use JSON, which
 // forceJSON demands.
-func loadProjection(ctx context.Context, store *icebergstore.Store, disc discovery.DiscoveryInterface, rc config.ResourceConfig, ident []string, forceJSON bool, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
-	iceSchema, err := schema.FetchGVKSchema(ctx, disc, rc.GVK())
+func loadProjection(ctx context.Context, store *icebergstore.Store, disc discovery.DiscoveryInterface, discTimeout time.Duration, rc config.ResourceConfig, ident []string, forceJSON bool, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
+	schemaCtx, cancel := context.WithTimeout(ctx, discTimeout)
+	iceSchema, err := schema.FetchGVKSchema(schemaCtx, disc, rc.GVK())
+	cancel()
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("fetch openapi schema: %w", err)
 	}
@@ -146,22 +153,44 @@ func (r *Runner) runStreamOnce(
 	ident []string,
 	jsonRev *string,
 	log *slog.Logger,
+) error {
+	return r.runStreamOnceWithClients(ctx, entry, nil, nil, rc, ident, jsonRev, log)
+}
+
+func (r *Runner) runStreamOnceWithClients(
+	ctx context.Context,
+	entry config.ClusterEntry,
+	hc *http.Client,
+	disc discovery.DiscoveryInterface,
+	rc config.ResourceConfig,
+	ident []string,
+	jsonRev *string,
+	log *slog.Logger,
 ) (err error) {
 	metrics.ActiveStreams.Inc()
 	defer metrics.ActiveStreams.Dec()
 
-	discCfg := rest.CopyConfig(entry.RestConfig)
-	discCfg.Timeout = r.cfg.ProbeTimeout
-	if discCfg.Timeout <= 0 {
-		discCfg.Timeout = config.DefaultProbeTimeout
+	discTimeout := r.cfg.ProbeTimeout
+	if discTimeout <= 0 {
+		discTimeout = config.DefaultProbeTimeout
 	}
-	disc, err := discovery.NewDiscoveryClientForConfig(discCfg)
-	if err != nil {
-		return fmt.Errorf("create discovery client: %w", err)
+	if disc == nil {
+		if hc != nil {
+			disc, err = discovery.NewDiscoveryClientForConfigAndClient(entry.RestConfig, hc)
+		} else {
+			discCfg := rest.CopyConfig(entry.RestConfig)
+			discCfg.Timeout = discTimeout
+			disc, err = discovery.NewDiscoveryClientForConfig(discCfg)
+		}
+		if err != nil {
+			return fmt.Errorf("create discovery client: %w", err)
+		}
 	}
 
 	// Read the revision first: if the schema changes in between, it is refetched.
-	schemaRev, err := schema.Revision(ctx, disc, rc.GVK())
+	revCtx, cancelRev := context.WithTimeout(ctx, discTimeout)
+	schemaRev, err := schema.Revision(revCtx, disc, rc.GVK())
+	cancelRev()
 	if err != nil {
 		return fmt.Errorf("fetch openapi index: %w", err)
 	}
@@ -174,7 +203,9 @@ func (r *Runner) runStreamOnce(
 	// A watch or a long list can span a schema change. Never publish a
 	// cursor for data projected against an obsolete document.
 	checkSchema := func() error {
-		rev, err := schema.Revision(ctx, disc, rc.GVK())
+		cCtx, cancel := context.WithTimeout(ctx, discTimeout)
+		defer cancel()
+		rev, err := schema.Revision(cCtx, disc, rc.GVK())
 		if err != nil {
 			return fmt.Errorf("verify openapi revision: %w", err)
 		}
@@ -183,13 +214,13 @@ func (r *Runner) runStreamOnce(
 		}
 		return nil
 	}
-	tbl, enc, preferJSON, err := loadProjection(ctx, r.store, disc, rc, ident, *jsonRev != "" && *jsonRev == schemaRev, log)
+	tbl, enc, preferJSON, err := loadProjection(ctx, r.store, disc, discTimeout, rc, ident, *jsonRev != "" && *jsonRev == schemaRev, log)
 	if err != nil {
 		return err
 	}
 	store := r.store.Bind(tbl)
 	gvkLabel := rc.GVK().String()
-	client, err := k8s.NewStreamClient(entry.RestConfig, preferJSON)
+	client, err := k8s.NewStreamClientWithHTTPClient(entry.RestConfig, hc, preferJSON)
 	if err != nil {
 		return err
 	}
@@ -342,7 +373,7 @@ func (r *Runner) runStreamOnce(
 						return errSchemaChanged
 					}
 				}
-				_, refreshed, needJSON, err := loadProjection(ctx, store, disc, rc, ident, false, log)
+				_, refreshed, needJSON, err := loadProjection(ctx, store, disc, discTimeout, rc, ident, false, log)
 				if err != nil {
 					return err
 				}

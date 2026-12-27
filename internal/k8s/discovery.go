@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -81,13 +82,29 @@ func (p *ClusterProbe) SupportsListWatch(gvr schema.GroupVersionResource) (Disco
 // probeTimeout bounds TCP dial and HTTP response time so clusters with
 // firewall/IP-allowlist drops fail fast with an actionable timeout error.
 func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, clusterName string, rawCluster *clientcmdapi.Cluster, probeTimeout time.Duration) (*ClusterProbe, error) {
+	return ProbeClusterWithClient(ctx, restCfg, nil, contextName, clusterName, rawCluster, probeTimeout)
+}
+
+// ProbeClusterWithClient is like ProbeCluster, reusing hc if non-nil so probes
+// share the cluster's HTTP/2 connection pool and token cache with streams.
+func ProbeClusterWithClient(ctx context.Context, restCfg *rest.Config, hc *http.Client, contextName, clusterName string, rawCluster *clientcmdapi.Cluster, probeTimeout time.Duration) (*ClusterProbe, error) {
 	if probeTimeout <= 0 {
 		probeTimeout = 10 * time.Second
 	}
-	probeCfg := rest.CopyConfig(restCfg)
-	probeCfg.Timeout = probeTimeout
-
-	client, err := discovery.NewDiscoveryClientForConfig(probeCfg)
+	var (
+		client *discovery.DiscoveryClient
+		err    error
+	)
+	if hc != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		client, err = discovery.NewDiscoveryClientForConfigAndClient(restCfg, hc)
+	} else {
+		probeCfg := rest.CopyConfig(restCfg)
+		probeCfg.Timeout = probeTimeout
+		client, err = discovery.NewDiscoveryClientForConfig(probeCfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create discovery client: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"reflect"
 	"slices"
 	"strconv"
@@ -21,6 +22,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go/table"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 
 	"github.com/bored-engineer/icekube/internal/batch"
 	"github.com/bored-engineer/icekube/internal/config"
@@ -629,8 +632,8 @@ func jitteredBackoff(base time.Duration) time.Duration {
 
 // Cluster reachability has its own grace period. A stream retry can fail
 // before it reaches the watch endpoint, for example while loading OpenAPI.
-func (r *Runner) probeCluster(ctx context.Context, entry config.ClusterEntry) (*k8s.ClusterProbe, error) {
-	probe, err := k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
+func (r *Runner) probeCluster(ctx context.Context, entry config.ClusterEntry, hc *http.Client) (*k8s.ClusterProbe, error) {
+	probe, err := k8s.ProbeClusterWithClient(ctx, entry.RestConfig, hc, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
 	key := config.ResourceConfig{}
 	if err == nil {
 		r.clearError(entry.Name, key)
@@ -656,6 +659,27 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 		r.markHealthy(entry.Name, rc)
 	}
 
+	// Share one HTTP client and discovery client per cluster across probes, OpenAPI
+	// discovery, and all resource streams so they multiplex over one HTTP/2 connection,
+	// share cached tokens, and coalesce concurrent OpenAPI index fetches.
+	var (
+		hc   *http.Client
+		disc discovery.DiscoveryInterface
+	)
+	if entry.RestConfig != nil {
+		var err error
+		hc, err = rest.HTTPClientFor(entry.RestConfig)
+		if err != nil {
+			log.Error("failed to build cluster HTTP client", "err", err)
+			return
+		}
+		disc, err = discovery.NewDiscoveryClientForConfigAndClient(entry.RestConfig, hc)
+		if err != nil {
+			log.Error("failed to build cluster discovery client", "err", err)
+			return
+		}
+	}
+
 	// Probe cluster /version and aggregated API discovery (retrying until cluster is reachable).
 	var probe *k8s.ClusterProbe
 	backoff := time.Second
@@ -665,7 +689,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			return
 		}
 		var err error
-		probe, err = r.probeCluster(ctx, entry)
+		probe, err = r.probeCluster(ctx, entry, hc)
 		if err == nil {
 			break
 		}
@@ -688,7 +712,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 	defer wg.Wait()
 	started := make(map[int]streamWorker, len(r.cfg.Resources))
 	// Retry recording the probe on reprobeInterval if writing to icekube_clusters failed.
-	updated := !r.startSupportedStreams(ctx, entry, probe, true, started, &wg, log)
+	updated := !r.startSupportedStreamsWithClients(ctx, entry, hc, disc, probe, true, started, &wg, log)
 
 	// CRDs may be installed, or failed API groups recover, after the first probe.
 	for {
@@ -700,14 +724,14 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			updated = true
 		case <-retry:
 		}
-		next, err := r.probeCluster(ctx, entry)
+		next, err := r.probeCluster(ctx, entry, hc)
 		if err != nil {
 			log.Warn("cluster re-probe failed; retrying", "err", err)
 			continue
 		}
 		changed := !reflect.DeepEqual(probe.Version, next.Version) || !reflect.DeepEqual(probe.APIGroups, next.APIGroups)
 		probe = next
-		updated = !r.startSupportedStreams(ctx, entry, probe, updated || changed, started, &wg, log)
+		updated = !r.startSupportedStreamsWithClients(ctx, entry, hc, disc, probe, updated || changed, started, &wg, log)
 	}
 }
 
@@ -725,6 +749,20 @@ type streamWorker struct {
 func (r *Runner) startSupportedStreams(
 	ctx context.Context,
 	entry config.ClusterEntry,
+	probe *k8s.ClusterProbe,
+	record bool,
+	started map[int]streamWorker,
+	wg *sync.WaitGroup,
+	log *slog.Logger,
+) bool {
+	return r.startSupportedStreamsWithClients(ctx, entry, nil, nil, probe, record, started, wg, log)
+}
+
+func (r *Runner) startSupportedStreamsWithClients(
+	ctx context.Context,
+	entry config.ClusterEntry,
+	hc *http.Client,
+	disc discovery.DiscoveryInterface,
 	probe *k8s.ClusterProbe,
 	record bool,
 	started map[int]streamWorker,
@@ -807,7 +845,7 @@ func (r *Runner) startSupportedStreams(
 		wg.Go(func() {
 			defer close(done)
 			defer cancel()
-			r.runStreamLoop(streamCtx, entry, rc)
+			r.runStreamLoopWithClients(streamCtx, entry, hc, disc, rc)
 		})
 	}
 

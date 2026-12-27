@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go/table"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -354,6 +355,7 @@ func runStream(args []string, logger *slog.Logger) {
 			logger.Error("lease shard mode requires in-cluster Kubernetes config", "err", err)
 			os.Exit(1)
 		}
+		inClusterCfg.ContentType = runtime.ContentTypeProtobuf
 		kubeClient, err := kubernetes.NewForConfig(inClusterCfg)
 		if err != nil {
 			logger.Error("failed to create in-cluster client for lease sharding", "err", err)

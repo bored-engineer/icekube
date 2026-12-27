@@ -13,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -80,6 +81,7 @@ func NewConfigMap(d config.DiscoveryConfig, logger *slog.Logger) (Store, error) 
 	if err != nil {
 		return nil, fmt.Errorf("writing a ConfigMap (use --output for a file): %w", err)
 	}
+	restCfg.ContentType = runtime.ContentTypeProtobuf
 	client, err := kubernetes.NewForConfig(restCfg)
 	if err != nil {
 		return nil, err
