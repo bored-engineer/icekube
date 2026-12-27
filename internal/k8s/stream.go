@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,6 +42,27 @@ var ErrGone = errors.New("kubernetes watch resourceVersion expired (410 Gone)")
 // ErrListExpired is returned by ListAll when the snapshot being paged through was
 // compacted before the last page. Items already delivered must be discarded.
 var ErrListExpired = errors.New("kubernetes list continue token expired (410 Gone)")
+
+// ErrUnavailable marks transport failures at Kubernetes request boundaries.
+// Catalog and schema requests may return identical network errors and must
+// never independently authorize stale cleanup.
+var ErrUnavailable = errors.New("Kubernetes source unavailable")
+
+func transportFailure(err error) error {
+	var op *net.OpError
+	if isTimeoutErr(err) || errors.As(err, &op) {
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return err
+}
+
+// IsUnavailable counts only failed source requests or an absent resource.
+// Authorization, throttling and protocol errors do not establish absence.
+func IsUnavailable(err error) bool {
+	var status *HTTPError
+	return errors.Is(err, ErrUnavailable) || (errors.As(err, &status) &&
+		(status.StatusCode == http.StatusNotFound || status.StatusCode >= 500))
+}
 
 // HTTPError represents a non-200 HTTP response from a Kubernetes API server.
 type HTTPError struct {
@@ -140,7 +162,7 @@ func (c *StreamClient) getJSON(ctx context.Context, path, resource, accept strin
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		metrics.RecordK8sRequest("GET", http.MethodGet, 0, time.Since(start))
-		return fmt.Errorf("get %s: %w", resource, err)
+		return fmt.Errorf("get %s: %w", resource, transportFailure(err))
 	}
 	defer resp.Body.Close()
 	metrics.RecordK8sRequest("GET", http.MethodGet, resp.StatusCode, time.Since(start))
@@ -223,10 +245,25 @@ func checkedItems(deliver func(batch.Event) error) func(batch.Event) error {
 	}
 }
 
+// checkedList keeps one UID set for the whole snapshot, across all page
+// and staging boundaries. WatchList changes may revisit an initial object.
+func checkedList(deliver func(batch.Event) error) func(batch.Event) error {
+	seen := make(map[string]struct{})
+	return checkedItems(func(ev batch.Event) error {
+		if ev.Op == batch.OpList {
+			if _, exists := seen[ev.UID]; exists {
+				return fmt.Errorf("duplicate initial object UID %q", ev.UID)
+			}
+			seen[ev.UID] = struct{}{}
+		}
+		return deliver(ev)
+	})
+}
+
 // ListAll performs a paginated List of gvr, streaming each live object to onItem
 // and returning the consistent snapshot resourceVersion from ListMeta.
 func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, error) {
-	onItem = checkedItems(onItem)
+	onItem = checkedList(onItem)
 	seen := make(map[string]bool)
 	var (
 		continueToken string
@@ -311,7 +348,7 @@ func (c *StreamClient) fetchListPageWithRetry(ctx context.Context, gvr schema.Gr
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
-			lastErr = fmt.Errorf("list %s: %w", gvr.Resource, err)
+			lastErr = fmt.Errorf("list %s: %w", gvr.Resource, transportFailure(err))
 			if attempt+1 < maxListPageRetries {
 				metrics.RecordK8sRetry(http.MethodGet, 0)
 			}
@@ -504,7 +541,7 @@ var ErrWatchListIncomplete = errors.New("initial watch did not complete")
 // The stream is aborted if the server sends nothing for listPageTimeout, so a
 // half-open connection cannot block the caller forever.
 func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, bool, error) {
-	onItem = checkedItems(onItem)
+	onItem = checkedList(onItem)
 	if c.skipWatchList {
 		return "", false, nil
 	}
@@ -542,7 +579,7 @@ func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionRes
 			// instead, the List will fail as well.
 			return "", false, nil
 		}
-		return "", false, fmt.Errorf("watchlist %s: %w", gvr.Resource, err)
+		return "", false, fmt.Errorf("watchlist %s: %w", gvr.Resource, transportFailure(err))
 	}
 	metrics.RecordK8sRequest("WATCH", http.MethodGet, resp.StatusCode, 0)
 	defer resp.Body.Close()
@@ -658,7 +695,7 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			if err := st.Unmarshal(inner); err == nil && (st.Code == http.StatusGone || st.Reason == metav1.StatusReasonExpired) {
 				return "", ErrGone
 			}
-			return "", fmt.Errorf("watchlist error: %s", st.Message)
+			return "", &HTTPError{Operation: "watchlist", Resource: "event", StatusCode: int(st.Code), Body: st.Message}
 		case "BOOKMARK":
 			var partial metav1.PartialObjectMetadata
 			if err := partial.Unmarshal(inner); err == nil {
@@ -683,6 +720,8 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			}); err != nil {
 				return "", err
 			}
+		default:
+			return "", fmt.Errorf("unexpected watch event type %q", we.Type)
 		}
 	}
 }
@@ -700,7 +739,7 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 			if err := json.Unmarshal(we.Object, &st); err == nil && (st.Code == http.StatusGone || st.Reason == "Expired") {
 				return "", ErrGone
 			}
-			return "", fmt.Errorf("watchlist error: %s", string(we.Object))
+			return "", &HTTPError{Operation: "watchlist", Resource: "event", StatusCode: int(st.Code), Body: string(we.Object)}
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
 			if err := json.Unmarshal(we.Object, &hdr); err != nil {
@@ -726,6 +765,8 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 			}); err != nil {
 				return "", err
 			}
+		default:
+			return "", fmt.Errorf("unexpected watch event type %q", we.Type)
 		}
 	}
 }
@@ -768,7 +809,7 @@ func (c *StreamClient) WatchFrom(
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		metrics.RecordK8sRequest("WATCH", http.MethodGet, 0, 0)
-		return fmt.Errorf("watch %s: %w", gvr.Resource, err)
+		return fmt.Errorf("watch %s: %w", gvr.Resource, transportFailure(err))
 	}
 	metrics.RecordK8sRequest("WATCH", http.MethodGet, resp.StatusCode, 0)
 	defer resp.Body.Close()
@@ -853,7 +894,7 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			if err := st.Unmarshal(inner); err == nil && (st.Code == http.StatusGone || st.Reason == metav1.StatusReasonExpired) {
 				return ErrGone
 			}
-			return fmt.Errorf("watch error event: %s", st.Message)
+			return &HTTPError{Operation: "watch", Resource: "event", StatusCode: int(st.Code), Body: st.Message}
 
 		case "BOOKMARK":
 			_, rv, err := encoder.ExtractObjectMetaFromProto(inner)
@@ -880,6 +921,8 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			}); err != nil {
 				return err
 			}
+		default:
+			return fmt.Errorf("unexpected watch event type %q", we.Type)
 		}
 	}
 }
@@ -898,7 +941,7 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 			if err := json.Unmarshal(we.Object, &st); err == nil && (st.Code == http.StatusGone || st.Reason == "Expired") {
 				return ErrGone
 			}
-			return fmt.Errorf("watch error event: %s", string(we.Object))
+			return &HTTPError{Operation: "watch", Resource: "event", StatusCode: int(st.Code), Body: string(we.Object)}
 
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
@@ -925,6 +968,8 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 			}); err != nil {
 				return err
 			}
+		default:
+			return fmt.Errorf("unexpected watch event type %q", we.Type)
 		}
 	}
 }

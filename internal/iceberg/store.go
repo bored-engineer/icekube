@@ -119,7 +119,7 @@ func (s *Store) Catalog() catalog.Catalog {
 // EnsureTable creates the Iceberg table if missing, or evolves its schema
 // additively via UnionByNameWith if candidateSchema introduces new fields.
 func (s *Store) EnsureTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool) (*table.Table, error) {
-	return s.EnsureResourceTable(ctx, ident, candidateSchema, partitionByDay, "")
+	return s.EnsureResourceTable(ctx, ident, candidateSchema, partitionByDay, "", "")
 }
 
 // IsNotFound reports whether err indicates that the target Iceberg table or its
@@ -130,27 +130,30 @@ func IsNotFound(err error) bool {
 
 // EnsureResourceTable also checks the write mode before evolving a resource.
 // Internal metadata tables use an empty mode.
-func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (tbl *table.Table, err error) {
+func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (tbl *table.Table, err error) {
+	if (mode == "") != (resourceID == "") {
+		return nil, fmt.Errorf("resource tables require both a mode and a group/version/resource identity")
+	}
 	// Usually there is nothing to change. Do not make all clusters queue up for that.
 	if tbl, err = s.LoadTable(ctx, ident); err == nil {
-		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode); err != nil || !changed {
+		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID); err != nil || !changed {
 			return tbl, err
 		}
 	} else if !IsNotFound(err) {
 		return nil, fmt.Errorf("load table %v: %w", ident, err)
 	}
 	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
-		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode)
+		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode, resourceID)
 		return err
 	})
 	return tbl, err
 }
 
 // stageEvolution stages the columns and properties that tbl lacks, if any.
-func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (txn *table.Transaction, changed bool, err error) {
+func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (txn *table.Transaction, changed bool, err error) {
 	ident := tbl.Identifier()
 	if mode != "" {
-		if err := ValidateTableMode(tbl, mode, partitionByDay); err != nil {
+		if err := ValidateResourceTable(tbl, mode, partitionByDay, resourceID); err != nil {
 			return nil, false, err
 		}
 	}
@@ -169,10 +172,11 @@ func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema
 	return txn, true, s.stageProperties(tbl, txn)
 }
 
-func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode string) (*table.Table, error) {
+func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (*table.Table, error) {
 	props := iceberg.Properties{}
 	if mode != "" {
 		props["icekube.mode"] = mode
+		props["icekube.gvr"] = resourceID
 	}
 	set, _ := s.propertyChanges(ident, nil)
 	maps.Copy(props, set)
@@ -216,7 +220,7 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 				return nil, fmt.Errorf("reload table %v for schema evolution: %w", ident, err)
 			}
 		}
-		txn, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode)
+		txn, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID)
 		if err != nil || !changed {
 			return tbl, err
 		}
@@ -227,6 +231,14 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 		lastErr = err
 	}
 	return nil, fmt.Errorf("commit schema evolution for %v after %d attempts: %w", ident, s.maxCommitAttempts, lastErr)
+}
+
+// ValidateResourceTable guards cursors and data against reuse across API resources.
+func ValidateResourceTable(tbl *table.Table, mode string, day bool, resourceID string) error {
+	if stored := tbl.Properties()["icekube.gvr"]; resourceID == "" || stored != resourceID {
+		return fmt.Errorf("table %v has icekube.gvr=%q, expected %q; choose a new tableName", tbl.Identifier(), stored, resourceID)
+	}
+	return ValidateTableMode(tbl, mode, day)
 }
 
 // ValidateTableMode prevents accidental reuse of history as current state.

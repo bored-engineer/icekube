@@ -35,7 +35,7 @@ metricsAddr: ":9090"
 # errorInterval: 15m          # how often an unchanged error is recorded in icekube_errors
 # maxStreamBackoff: 30s       # longest wait between attempts to stream a resource
 # maxClusterBackoff: 5m       # same, if a cluster times out or rejects the credentials
-# staleGrace: 10m             # how long requests must have kept failing for staleTTL to apply
+# staleGrace: 10m             # how long the source must remain unavailable for staleTTL to apply
 # orphanSweepInterval: 1h     # how often to look for clusters that are not configured anymore
 
 # Iceberg properties of all tables, also used by "icekube compact"; these are the defaults.

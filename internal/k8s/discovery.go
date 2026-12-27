@@ -124,9 +124,9 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 	ver, err := disc.ServerVersionWithContext(ctx)
 	if err != nil {
 		if isTimeoutErr(err) {
-			return nil, fmt.Errorf("probe server version timed out after %s (check network connectivity or cluster IP allowlist): %w", probeTimeout, err)
+			return nil, fmt.Errorf("probe server version timed out after %s (check network connectivity or cluster IP allowlist): %w", probeTimeout, transportFailure(err))
 		}
-		return nil, fmt.Errorf("probe server version: %w", err)
+		return nil, fmt.Errorf("probe server version: %w", transportFailure(err))
 	}
 	probe.Version = ver
 

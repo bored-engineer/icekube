@@ -12,7 +12,7 @@
 * **Multi-cluster & multi-resource**: Ingest arbitrary core Kubernetes resources (`Pod`, `Deployment`, `DaemonSet`, etc.) and CRDs from N clusters into unified per-resource Iceberg tables with an injected `__cluster` column.
 * **Full native schemas**: Preserve the complete structured Kubernetes object schema in Parquet/Iceberg (discovered via OpenAPI v3) for full columnar pruning, predicate pushdown, and compression.
 * **Exact recovery from `410 Gone`**: Recover cleanly from expired watch histories and cold starts without leaving behind stale ("ghost") deleted resources.
-* **Resync memory**. Each worker stages one chunk of Parquet data at a time. Append resyncs also retain UID state, and both modes retain file descriptors until commit. The default limit is two concurrent resyncs per process.
+* **Resync memory**. Each worker stages one chunk of Parquet data at a time. Both modes retain a set of initial UIDs to reject duplicate objects across pages and chunks, plus file descriptors until commit. Append resyncs also retain prior UID state. The default limit is two concurrent resyncs per process.
 * **Built-in maintenance**: Works out of the box with managed Iceberg maintenance (e.g. Amazon S3 Tables, Polaris) and also ships a zero-JVM `icekube compact` subcommand for daily snapshots, bin-packing, sorting, retention, and Iceberg snapshot expiration.
 
 ### Non-Goals
@@ -120,6 +120,8 @@ Both metadata tables are append-only, partitioned by `(identity(__cluster), day(
 * **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `__`-prefixed `snake_case` for injected metadata.
 
 ### 3.5 Multi-Cluster Version Skew & Schema Evolution
+Resource tables bind their checkpoints to one API collection through the required `icekube.gvr` property. The runner validates that identity before schema evolution, cursor reuse and removal. The compactor checks all configured resource tables before maintenance.
+
 When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`. The worker checks the OpenAPI v3 revision at watch reconnect, before committing an event batch and after each list. On change it projects buffered JSON with the new schema, replays Protobuf from the checkpoint, or discards the staged list and starts again.
 
 ---
@@ -257,7 +259,7 @@ icekube/
 * **Reconciliation**:
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
-  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after retention has dropped the last tombstone.
+  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. The worker that observed removal continues cleanup retries after a rebalance. A returning cluster cancels its pending removal. The append checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after retention has dropped the last tombstone.
   * **Grace period**: A context only counts as removed after being absent for `removalGrace` (default `1h`), so that a generated kubeconfig that is briefly incomplete does not delete a cluster's objects. Until then it keeps its last known entry and streams undisturbed. The period is tracked in memory; after a restart, the sweep below takes over.
   * **Failed cleanup**: The owning shard retries every minute until each table is cleaned up or the cluster is configured again.
   * **Removed while no worker was running**: The sweep includes unresolved contexts in the configured name set. With `staleTTL` set, checkpoints of clusters absent from the kubeconfig are swept at startup and every `orphanSweepInterval` (hourly), and tombstoned once older than `staleTTL` (so clusters owned by another deployment sharing the tables are left alone).
@@ -275,7 +277,7 @@ icekube/
 
 ### 7.3 `staleTTL` & Backoff Hardening
 * Probe and stream retries use ±20% jittered exponential backoff (up to `maxStreamBackoff`, resetting to `1s` after healthy runs). On `401`, `403` or a timeout, probes wait `2m` to `maxClusterBackoff`, and streams `maxClusterBackoff` from the second failure in a row, as a single one may just be an expired token.
-* When `staleTTL` is configured (e.g., `24h`), persistent probe or stream failures check `icekube.checkpoint.<cluster>.UpdatedAt` statelessly and synthesize `DELETED` tombstones (or drop the upsert partition) once the cluster/resource exceeds `staleTTL` and requests have failed for at least `staleGrace` (10 minutes) without a success, so that one failed request after a long `icekube` outage does not delete a healthy cluster. Resources a cluster has stopped serving (e.g. a removed CRD) go stale the same way. A quiet stream renews its checkpoint every `staleTTL / 3` so that it never looks stale.
+* When `staleTTL` is configured (e.g., `24h`), persistent Kubernetes transport failures, resource HTTP 404 or 5xx responses, or confirmed resource absence trigger a check of `icekube.checkpoint.<cluster>.UpdatedAt` statelessly and synthesize `DELETED` tombstones (or drop the upsert partition) once the cluster/resource exceeds `staleTTL` and requests have failed for at least `staleGrace` (10 minutes) without a success, so that one failed request after a long `icekube` outage does not delete a healthy cluster. Schema, ingestion, authorization and storage errors reset the stream failure window. A quiet stream renews its checkpoint every `staleTTL / 3` so that it never looks stale.
 
 ---
 

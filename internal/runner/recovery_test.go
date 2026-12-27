@@ -162,7 +162,7 @@ func ensurePods(t *testing.T, store *icebergstore.Store, appendMode bool) *encod
 		iceberg.NestedField{ID: 4, Name: "__op", Type: str, Required: true},
 		iceberg.NestedField{ID: 5, Name: "__synthetic", Type: iceberg.PrimitiveTypes.Bool, Required: true},
 		iceberg.NestedField{ID: 6, Name: "__ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
-	), appendMode, mode)
+	), appendMode, mode, "v1/pods")
 	if err != nil {
 		t.Fatalf("EnsureTable: %v", err)
 	}

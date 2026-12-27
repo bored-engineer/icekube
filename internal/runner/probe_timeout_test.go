@@ -145,7 +145,7 @@ func TestStaleTTLSynthesizesDeletes(t *testing.T) {
 		iceberg.NestedField{ID: schema.FieldIDSynthetic, Name: schema.ColSynthetic, Type: iceberg.PrimitiveTypes.Bool, Required: true},
 		iceberg.NestedField{ID: schema.FieldIDTS, Name: schema.ColTS, Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 	)
-	tbl, err := store.EnsureResourceTable(ctx, ident, iceSchema, true, "append")
+	tbl, err := store.EnsureResourceTable(ctx, ident, iceSchema, true, "append", "v1/pods")
 	if err != nil {
 		t.Fatalf("EnsureTable: %v", err)
 	}

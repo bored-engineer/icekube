@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,7 +142,7 @@ func TestWatchListIdleTimeout(t *testing.T) {
 func TestBusyWatchListHasAbsoluteDeadline(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for {
-			if _, err := w.Write([]byte(`{"type":"ADDED","object":{"metadata":{"uid":"x","resourceVersion":"1"}}}`)); err != nil {
+			if _, err := w.Write([]byte(`{"type":"MODIFIED","object":{"metadata":{"uid":"x","resourceVersion":"1"}}}`)); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -205,6 +206,7 @@ func TestMissingResourceVersionRejected(t *testing.T) {
 
 func TestRejectInconsistentPages(t *testing.T) {
 	for name, second := range map[string]string{
+		"duplicate across pages":  `{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"uid":"first","resourceVersion":"9"}}]}`,
 		"cursor changed":          `{"metadata":{"resourceVersion":"11"},"items":[]}`,
 		"token repeated":          `{"metadata":{"resourceVersion":"10","continue":"again"},"items":[]}`,
 		"missing object revision": `{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"uid":"a"}}]}`,
@@ -212,7 +214,7 @@ func TestRejectInconsistentPages(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Get("continue") == "" {
-					_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"10","continue":"again"},"items":[]}`))
+					_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"10","continue":"again"},"items":[{"metadata":{"uid":"first","resourceVersion":"9"}}]}`))
 					return
 				}
 				_, _ = w.Write([]byte(second))
@@ -228,5 +230,42 @@ func TestRejectInconsistentPages(t *testing.T) {
 				t.Fatalf("expected validation failure, got %v", err)
 			}
 		})
+	}
+}
+
+func TestRejectUnknownWatchEventTypes(t *testing.T) {
+	for _, kind := range []string{"", "UNEXPECTED"} {
+		frame, err := (&metav1.WatchEvent{Type: kind, Object: runtime.RawExtension{Raw: protoEnvelope(t, testPod("u", "7"))}}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := binary.BigEndian.AppendUint32(nil, uint32(len(frame)))
+		data = append(data, frame...)
+		json := `{"type":"` + kind + `","object":{"metadata":{"uid":"u","resourceVersion":"7"}}}`
+		reject := func(ev batch.Event) error { t.Fatalf("unexpected delivery: %v", ev); return nil }
+		_, protoErr := readProtoWatchList(bytes.NewReader(data), reject)
+		_, jsonErr := readJSONWatchList(strings.NewReader(json), reject)
+		for name, err := range map[string]error{
+			"protobuf list": protoErr, "JSON list": jsonErr,
+			"protobuf watch": readProtoWatchStream(bytes.NewReader(data), reject, nil),
+			"JSON watch":     readJSONWatchStream(strings.NewReader(json), reject, nil),
+		} {
+			if err == nil || !strings.Contains(err.Error(), "unexpected watch event type") {
+				t.Errorf("%s kind %q: %v", name, kind, err)
+			}
+		}
+	}
+}
+
+func TestAvailabilityRequiresSourceFailure(t *testing.T) {
+	for _, err := range []error{context.DeadlineExceeded, errors.New("decode error"), &HTTPError{StatusCode: 403}, &HTTPError{StatusCode: 429}} {
+		if IsUnavailable(err) {
+			t.Errorf("unsafe stale cleanup for %v", err)
+		}
+	}
+	for _, err := range []error{transportFailure(context.DeadlineExceeded), &HTTPError{StatusCode: 404}, &HTTPError{StatusCode: 503}} {
+		if !IsUnavailable(err) {
+			t.Errorf("missed source failure: %v", err)
+		}
 	}
 }

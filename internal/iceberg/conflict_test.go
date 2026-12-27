@@ -229,7 +229,7 @@ func TestStaleUpsertAfterRemoval(t *testing.T) {
 	ctx := t.Context()
 	s := newTestSQLiteStore(t)
 	id := table.Identifier{"ns", "pods"}
-	tbl, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert")
+	tbl, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert", "v1/pods")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,12 +262,12 @@ func TestCreateRaceStillEvolvesSchema(t *testing.T) {
 	ctx := t.Context()
 	id := table.Identifier{"ns", "pods"}
 	hook := &hookCatalog{Catalog: s.Catalog(), hook: func() {
-		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append"); err != nil {
+		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append", "v1/pods"); err != nil {
 			t.Fatal(err)
 		}
 	}}
 	candidate := envelopeSchema(iceberg.NestedField{ID: 7, Name: "extra", Type: iceberg.PrimitiveTypes.String})
-	tbl, err := NewStore(hook).EnsureResourceTable(ctx, id, candidate, true, "append")
+	tbl, err := NewStore(hook).EnsureResourceTable(ctx, id, candidate, true, "append", "v1/pods")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,11 +279,11 @@ func TestModeAndPartitionChangesRejected(t *testing.T) {
 	ctx := t.Context()
 	s := newTestSQLiteStore(t)
 	id := table.Identifier{"ns", "pods"}
-	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "append"); err != nil {
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "append", "v1/pods"); err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{"upsert", "append"} {
-		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), mode == "append", mode); err == nil {
+		if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), mode == "append", mode, "v1/pods"); err == nil {
 			t.Errorf("accepted incompatible %s", mode)
 		}
 	}
@@ -293,7 +293,7 @@ func TestRenewedCheckpointVetoesStaleCleanup(t *testing.T) {
 	ctx := t.Context()
 	s := newTestSQLiteStore(t)
 	id := table.Identifier{"ns", "pods"}
-	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert"); err != nil {
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), false, "upsert", "v1/pods"); err != nil {
 		t.Fatal(err)
 	}
 	cp := Checkpoint{RV: "1", Owner: "me", Generation: "before"}
@@ -315,7 +315,7 @@ func TestHeartbeatDuringCleanupFencesDelete(t *testing.T) {
 	c := t.Context()
 	s := newTestSQLiteStore(t)
 	id := table.Identifier{"ns", "pods"}
-	tbl, e := s.EnsureResourceTable(c, id, envelopeSchema(), false, "upsert")
+	tbl, e := s.EnsureResourceTable(c, id, envelopeSchema(), false, "upsert", "v1/pods")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -350,7 +350,7 @@ func TestConcurrentBookmarkCannotRegressCheckpoint(t *testing.T) {
 	ctx := t.Context()
 	s := newTestSQLiteStore(t)
 	id := table.Identifier{"ns", "pods"}
-	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append"); err != nil {
+	if _, err := s.EnsureResourceTable(ctx, id, envelopeSchema(), true, "append", "v1/pods"); err != nil {
 		t.Fatal(err)
 	}
 	cp := Checkpoint{RV: "1", Owner: "pod", Generation: "initial"}

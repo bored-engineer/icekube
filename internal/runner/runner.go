@@ -297,6 +297,10 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]boo
 		if err != nil {
 			continue // Not created yet, or the catalog is unavailable; retried next sweep.
 		}
+		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
+			r.logger.Error("skipping stale cleanup", "err", err)
+			continue
+		}
 		for key := range tbl.Properties() {
 			cluster, ok := strings.CutPrefix(key, icebergstore.CheckpointPrefix)
 			if !ok {
@@ -364,9 +368,9 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 			delete(r.removed, name)
 			continue
 		}
-		if shard.Owner(name, peers) != self {
-			continue // Kept in case this shard becomes the owner again.
-		}
+		// The worker that observed removal owns this retry even after a
+		// rebalance. The new owner may never have seen the cluster. The
+		// checkpoint fences overlapping cleanup and returning writers.
 		if err := r.tombstoneRemovedCluster(parentCtx, name); err != nil {
 			r.logger.Error("failed to clean up removed cluster; retrying", "cluster", name, "retry_in", r.removedRetry, "err", err)
 			if r.removedRetryTimer != nil {
@@ -467,6 +471,10 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 		if err != nil {
 			continue
 		}
+		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
+			r.logger.Error("skipping stale cleanup", "err", err)
+			continue
+		}
 		cp, err := icebergstore.ReadCheckpoint(tbl, cluster)
 		if err != nil || !r.isStale(cp) {
 			continue
@@ -482,7 +490,7 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluster string, rc config.ResourceConfig, reason string) error {
 	log := r.logger.With("cluster", cluster, "reason", reason)
 	ident := tbl.Identifier()
-	if err := icebergstore.ValidateTableMode(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay()); err != nil {
+	if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
 		return fmt.Errorf("refusing cluster cleanup: %w", err)
 	}
 	if rc.IsUpsert() {
@@ -632,7 +640,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 		}
 		log.Error("cluster probe failed; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
 		r.recordErrorIfNeeded(ctx, entry.Name, config.ResourceConfig{}, "probe", err)
-		if r.failingPersistently(entry.Name, config.ResourceConfig{}) {
+		if r.sourceStale(entry.Name, config.ResourceConfig{}, err) {
 			r.enforceStaleTTL(ctx, entry.Name, r.cfg.Resources)
 		}
 		select {
@@ -790,6 +798,16 @@ func (r *Runner) markHealthy(cluster string, rc config.ResourceConfig) {
 	r.errMu.Lock()
 	delete(r.failingSince, r.errorKey(cluster, rc))
 	r.errMu.Unlock()
+}
+
+// sourceStale requires consecutive availability failures. Any unrelated
+// failure breaks the grace period, even when the checkpoint is already old.
+func (r *Runner) sourceStale(cluster string, rc config.ResourceConfig, err error) bool {
+	if !k8s.IsUnavailable(err) {
+		r.markHealthy(cluster, rc)
+		return false
+	}
+	return r.failingPersistently(cluster, rc)
 }
 
 // failingPersistently records a failure and reports whether failures have gone on

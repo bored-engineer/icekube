@@ -127,6 +127,8 @@ resources:
 | `flushInterval`, `maxBatchBytes` | global values | When to commit buffered events. |
 | `tableProperties` | — | Take precedence over the global [`tableProperties`](#file-sizes-and-table-properties). |
 
+A missing or unknown event type stops the stream before it can advance past that event. Duplicate initial UIDs abort the entire snapshot, even across pages. Each concurrent list retains one set of initial UIDs until it finishes.
+
 The worker checks the OpenAPI revision before publishing a list or a batch of changes. A changed schema triggers a fresh projection of buffered JSON or a replay from the committed cursor for Protobuf.
 
 ### Tuning
@@ -139,7 +141,7 @@ The worker checks the OpenAPI revision before publishing a list or a batch of ch
 | `reprobeInterval` | `10m` | How often every cluster is checked for Kubernetes version and API changes. Unchanged probes do not add rows. |
 | `errorInterval` | `15m` | How often an unchanged error is recorded in `icekube_errors`. |
 | `kubeconfigPollInterval` | `30s` | How often the kubeconfig and the files it refers to are checked, in addition to file system events. |
-| `staleGrace` | `10m` | How long requests must have kept failing before `staleTTL` applies. |
+| `staleGrace` | `10m` | How long source availability failures must persist before `staleTTL` applies. Schema, encoding, catalog, permission and throttling errors do not qualify. |
 | `orphanSweepInterval` | `1h` | How often tables are checked for clusters that are not configured anymore. |
 | `shard.leaseDuration` | `30s` | How long after its last renewal a pod counts as gone in `lease` mode. Renewed every third of it. At least `5s`. |
 | `catalog.maxCommitAttempts` | `5` | How often a commit is tried if others conflict with it. Raise it if many pods write to the same table; clusters of the same pod take turns. |
@@ -386,7 +388,7 @@ Other exec plugins can be copied into a shared volume by `initContainers`.
 
 ## Table ownership
 
-Start with fresh tables. Resource tables must match the configured partition layout and `icekube.mode`. Use a new table name when changing the write mode or partition layout.
+Start with fresh resource tables. Each table records its Kubernetes group, version and resource in `icekube.gvr` (for example, `v1/pods` or `apps/v1/deployments`). Ingestion, cleanup and compaction reject tables with missing or mismatched identities. Use a new table name when changing the resource, API version, write mode or partition layout.
 
 ## Table Schema & Querying
 

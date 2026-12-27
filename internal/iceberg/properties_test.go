@@ -34,7 +34,7 @@ func TestTableProperties(t *testing.T) {
 	}
 	ensure := func() {
 		t.Helper()
-		if _, err := s.EnsureResourceTable(ctx, ident, envelopeSchema(), true, "append"); err != nil {
+		if _, err := s.EnsureResourceTable(ctx, ident, envelopeSchema(), true, "append", "v1/pods"); err != nil {
 			t.Fatal(err)
 		}
 	}

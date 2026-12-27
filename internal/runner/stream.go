@@ -44,6 +44,7 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		if time.Since(started) >= 30*time.Second {
 			backoff, failures = min(time.Second, maxBackoff), 0
 		}
+		stale := r.sourceStale(entry.Name, rc, err)
 		if errors.Is(err, errSchemaChanged) {
 			log.Info("cluster openapi schema changed; restarting stream")
 			backoff, failures = min(time.Second, maxBackoff), 0
@@ -69,7 +70,7 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 			}
 			log.Error("stream loop error; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", wait)
 			r.recordErrorIfNeeded(ctx, entry.Name, rc, "stream", err)
-			if r.failingPersistently(entry.Name, rc) {
+			if stale {
 				r.enforceStaleTTL(ctx, entry.Name, []config.ResourceConfig{rc})
 			}
 		}
@@ -95,7 +96,7 @@ func (r *Runner) loadProjection(ctx context.Context, disc discovery.DiscoveryInt
 		return nil, nil, false, fmt.Errorf("fetch openapi schema: %w", err)
 	}
 
-	tbl, err := r.store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode())
+	tbl, err := r.store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode(), rc.ResourceID())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("ensure iceberg table: %w", err)
 	}

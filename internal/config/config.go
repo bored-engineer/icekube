@@ -212,6 +212,11 @@ func (r ResourceConfig) ShouldCoalesce() bool {
 	return *r.Coalesce
 }
 
+// ResourceID identifies the API collection independently of table name and kind.
+func (r ResourceConfig) ResourceID() string {
+	return r.GVR().GroupVersion().String() + "/" + r.Resource
+}
+
 // EffectiveTableIdent returns the Iceberg table identifier: <namespace>.<group>_<resource>
 // (or the explicit TableName override if configured).
 func (r ResourceConfig) EffectiveTableIdent(namespace string) table.Identifier {

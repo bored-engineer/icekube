@@ -130,7 +130,7 @@ func validateCompactTargets(ctx context.Context, store *icebergstore.Store, cfg 
 		if err != nil {
 			return err
 		}
-		if err := icebergstore.ValidateTableMode(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay()); err != nil {
+		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
 			return err
 		}
 	}
