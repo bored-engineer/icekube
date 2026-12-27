@@ -1,7 +1,6 @@
 package encoder
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -32,6 +31,7 @@ type encoderPlanKey struct {
 type cachedEncoderPlan struct {
 	arrowSchema  *arrow.Schema
 	protoPlan    *messagePlan
+	jsonPlan     *jsonPlan
 	colCluster   int
 	colUID       int
 	colRV        int
@@ -52,7 +52,7 @@ type BatchEncoder struct {
 	arrowSchema  *arrow.Schema
 	protoDesc    *ProtoDescriptor
 	alloc        memory.Allocator
-	typeMeta     map[string]any // apiVersion/kind defaults, see SetGVK
+	typeMeta     map[string]string // apiVersion/kind defaults, see SetGVK
 	opaqueMicros int64
 	rvOffset     int64 // see SetRVOffset
 
@@ -67,6 +67,9 @@ type BatchEncoder struct {
 
 	protoPlan *messagePlan // nil without protoDesc
 	proto     protoDecoder
+
+	jsonPlan *jsonPlan
+	jsonDec  jsonDecoder
 }
 
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
@@ -100,6 +103,7 @@ func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*Ba
 		cached = &cachedEncoderPlan{
 			arrowSchema:  arrowSchema,
 			protoPlan:    protoPlan,
+			jsonPlan:     newJSONPlan(arrowSchema),
 			colCluster:   idxOf(kschema.ColCluster),
 			colUID:       idxOf(kschema.ColUID),
 			colRV:        idxOf(kschema.ColRV),
@@ -127,6 +131,7 @@ func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*Ba
 		colSynthetic: cached.colSynthetic,
 		colTS:        cached.colTS,
 		protoPlan:    cached.protoPlan,
+		jsonPlan:     cached.jsonPlan,
 	}, nil
 }
 
@@ -139,7 +144,7 @@ func (e *BatchEncoder) RejectUnknownFields() { e.proto.strict = true }
 // (e.g. PodList) leave it out.
 func (e *BatchEncoder) SetGVK(gvk schema.GroupVersionKind) {
 	apiVersion, kind := gvk.ToAPIVersionAndKind()
-	e.typeMeta = map[string]any{"apiVersion": apiVersion, "kind": kind}
+	e.typeMeta = map[string]string{"apiVersion": apiVersion, "kind": kind}
 }
 
 // SetRVOffset sets the value added to every resourceVersion written to __rv. It
@@ -219,55 +224,18 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 
 		// 2. Write Kubernetes object payload columns (all NULL for synthetic DELETED tombstones).
 		isProto := ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil
-		if unsettled && !isProto {
-			settleRows(row)
-			unsettled = false
-		}
 		switch {
 		case len(ev.Raw) == 0:
-			if unsettled {
-				continue
-			}
-			for i := 0; i < e.arrowSchema.NumFields(); i++ {
-				if isMetadataCol(e.arrowSchema.Field(i).Name) {
-					continue
-				}
-				rb.Field(i).AppendNull()
-			}
+			unsettled = true
 		case isProto:
 			unsettled = true
 			if err := e.proto.message(ev.Raw, e.protoPlan, rb.Field, row); err != nil {
 				return nil, fmt.Errorf("encode protobuf event uid=%s: %w", ev.UID, err)
 			}
 		default:
-			var obj map[string]any
-			if len(ev.Raw) > 0 {
-				dec := json.NewDecoder(bytes.NewReader(ev.Raw))
-				dec.UseNumber()
-				if err := dec.Decode(&obj); err != nil {
-					return nil, fmt.Errorf("unmarshal json event uid=%s: %w", ev.UID, err)
-				}
-			}
-			for i := 0; i < e.arrowSchema.NumFields(); i++ {
-				name := e.arrowSchema.Field(i).Name
-				if isMetadataCol(name) {
-					continue
-				}
-				if name == kschema.ColRaw {
-					rb.Field(i).(*array.StringBuilder).Append(string(ev.Raw))
-					continue
-				}
-				val, ok := obj[name]
-				if !ok || val == nil {
-					val = e.typeMeta[name]
-				}
-				if val == nil {
-					rb.Field(i).AppendNull()
-					continue
-				}
-				if err := appendJSONValue(rb.Field(i), e.arrowSchema.Field(i).Type, val); err != nil {
-					return nil, fmt.Errorf("encode json field %q (uid=%s): %w", name, ev.UID, err)
-				}
+			unsettled = true
+			if err := e.jsonDec.decodeRow(ev.Raw, e.jsonPlan, e.typeMeta, rb.Field, row); err != nil {
+				return nil, fmt.Errorf("encode json event uid=%s: %w", ev.UID, err)
 			}
 		}
 	}
@@ -289,8 +257,19 @@ func isMetadataCol(name string) bool {
 	}
 }
 
-// appendJSONValue appends v to b, which must be a builder for dt. The type is passed
-// along because the Type method of nested builders constructs it anew every time.
+func parseTimestampMicro(s string) (arrow.Timestamp, error) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, s)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return arrow.Timestamp(t.UTC().UnixMicro()), nil
+}
+
+// appendJSONValue appends v to b, which must be a builder for dt. Used by
+// proto_arrow.go for embedded JSON/RawExtension subtrees.
 func appendJSONValue(b array.Builder, dt arrow.DataType, v any) error {
 	if v == nil {
 		b.AppendNull()
@@ -305,7 +284,6 @@ func appendJSONValue(b array.Builder, dt arrow.DataType, v any) error {
 		case json.Number:
 			builder.Append(val.String())
 		case float64:
-			// Handles x-kubernetes-int-or-string integer values.
 			if val == float64(int64(val)) {
 				builder.Append(strconv.FormatInt(int64(val), 10))
 			} else {
@@ -314,7 +292,6 @@ func appendJSONValue(b array.Builder, dt arrow.DataType, v any) error {
 		case bool:
 			builder.Append(strconv.FormatBool(val))
 		default:
-			// Handles RawExtension, empty objects, and cycle-broken subtrees.
 			raw, err := json.Marshal(val)
 			if err != nil {
 				return err
@@ -333,7 +310,6 @@ func appendJSONValue(b array.Builder, dt arrow.DataType, v any) error {
 		return nil
 
 	case *array.Int32Builder:
-		// NULL rather than a wrapped around, wrong value.
 		if n, ok := toInt64(v); ok && n >= math.MinInt32 && n <= math.MaxInt32 {
 			builder.Append(int32(n))
 		} else {
@@ -470,7 +446,6 @@ func toInt64(v any) (int64, bool) {
 		if i, err := n.Int64(); err == nil {
 			return i, true
 		}
-		// Integers may also be written like 5.0 or 1e3.
 		q, ok := new(big.Rat).SetString(n.String())
 		if !ok || !q.IsInt() || !q.Num().IsInt64() {
 			return 0, false
@@ -495,15 +470,4 @@ func toFloat64(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
-}
-
-func parseTimestampMicro(s string) (arrow.Timestamp, error) {
-	t, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		t, err = time.Parse(time.RFC3339, s)
-		if err != nil {
-			return 0, err
-		}
-	}
-	return arrow.Timestamp(t.UTC().UnixMicro()), nil
 }
