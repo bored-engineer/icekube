@@ -95,7 +95,7 @@ func TestMissingEventTypeStopsBeforeNextRevision(t *testing.T) {
 	rc.MaxBatchBytes = 1
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	err := r.runStreamOnce(ctx, f.start(t), rc, podsIdent, r.logger)
+	err := r.runStreamOnce(ctx, f.start(t), rc, podsIdent, new(string), r.logger)
 	if err == nil || !strings.Contains(err.Error(), "unexpected watch event type") || checkpoint(t, cat, "c").RV != "100" {
 		t.Fatalf("err=%v rows=%v", err, tableRows(t, cat))
 	}
@@ -136,7 +136,7 @@ func TestResourceIdentityCheckedBeforeWatch(t *testing.T) {
 	e.RestConfig.Host = s.URL
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	err := r.runStreamOnce(ctx, e, rc, rc.EffectiveTableIdent("k8s"), r.logger)
+	err := r.runStreamOnce(ctx, e, rc, rc.EffectiveTableIdent("k8s"), new(string), r.logger)
 	if err == nil || !strings.Contains(err.Error(), "icekube.gvr") || cursor.Load() != nil {
 		t.Errorf("services watch resumed from pods cursor %v, rows %v, err %v", cursor.Load(), tableRows(t, cat), err)
 	}

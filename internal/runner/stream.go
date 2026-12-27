@@ -32,12 +32,13 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 	maxClusterBackoff := cmp.Or(r.cfg.MaxClusterBackoff, config.DefaultMaxClusterBackoff)
 	backoff := min(time.Second, maxBackoff)
 	failures := 0 // since the stream last ran healthily
+	jsonRev := "" // see runStreamOnce
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		started := time.Now()
-		err := r.runStreamOnce(ctx, entry, rc, ident, log)
+		err := r.runStreamOnce(ctx, entry, rc, ident, &jsonRev, log)
 		if ctx.Err() != nil {
 			return
 		}
@@ -48,6 +49,10 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 		if errors.Is(err, errSchemaChanged) {
 			log.Info("cluster openapi schema changed; restarting stream")
 			backoff, failures = min(time.Second, maxBackoff), 0
+			continue
+		}
+		if errors.Is(err, errRestartWithJSON) {
+			log.Warn("restarting stream with JSON", "err", err)
 			continue
 		}
 		failures++
@@ -86,11 +91,16 @@ func (r *Runner) runStreamLoop(ctx context.Context, entry config.ClusterEntry, r
 // errSchemaChanged ends a stream so that it restarts with the new schema.
 var errSchemaChanged = errors.New("openapi schema changed")
 
+// errRestartWithJSON ends a stream that got an object which protobuf cannot represent, so
+// that it restarts with JSON from its last checkpoint.
+var errRestartWithJSON = errors.New("protobuf cannot be used")
+
 const minReconnectDelay = 100 * time.Millisecond
 
 // loadProjection negotiates the wire format and evolves both the table and
-// its current-state view before building the encoder.
-func loadProjection(ctx context.Context, store *icebergstore.Store, disc discovery.DiscoveryInterface, rc config.ResourceConfig, ident []string, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
+// its current-state view before building the encoder. It returns whether to use JSON, which
+// forceJSON demands.
+func loadProjection(ctx context.Context, store *icebergstore.Store, disc discovery.DiscoveryInterface, rc config.ResourceConfig, ident []string, forceJSON bool, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
 	iceSchema, err := schema.FetchGVKSchema(ctx, disc, rc.GVK())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("fetch openapi schema: %w", err)
@@ -107,20 +117,19 @@ func loadProjection(ctx context.Context, store *icebergstore.Store, disc discove
 	}
 
 	protoDesc := encoder.DescriptorForGVK(rc.GVK())
-	preferJSON := rc.PreferJSON
-	if !preferJSON && protoDesc == nil {
-		preferJSON = true
-	} else if !preferJSON {
-		if missing := encoder.FindMissingProtoFields(iceSchema, protoDesc); len(missing) > 0 {
-			log.Warn("cluster openapi schema has fields missing from compiled protobuf descriptor; falling back to JSON",
-				"missing_fields", missing)
-			preferJSON = true
-		}
-	}
+	preferJSON := forceJSON || rc.PreferJSON || protoDesc == nil
 
 	enc, err := encoder.NewBatchEncoder(tbl.Schema(), protoDesc)
 	if err != nil {
 		return nil, nil, false, err
+	}
+	if !preferJSON {
+		if missing := encoder.FindMissingProtoFields(iceSchema, protoDesc); len(missing) > 0 {
+			// Often these are alpha fields that no object has.
+			log.Info("cluster openapi schema has fields missing from compiled protobuf descriptor; using JSON once an object has one",
+				"missing_fields", missing)
+			enc.RejectUnknownFields()
+		}
 	}
 
 	enc.SetGVK(rc.GVK())
@@ -128,13 +137,16 @@ func loadProjection(ctx context.Context, store *icebergstore.Store, disc discove
 	return tbl, enc, preferJSON, nil
 }
 
+// runStreamOnce runs a stream until it fails. jsonRev is the schema revision for which the
+// stream has to use JSON; it is set if that turns out to be necessary.
 func (r *Runner) runStreamOnce(
 	ctx context.Context,
 	entry config.ClusterEntry,
 	rc config.ResourceConfig,
 	ident []string,
+	jsonRev *string,
 	log *slog.Logger,
-) error {
+) (err error) {
 	metrics.ActiveStreams.Inc()
 	defer metrics.ActiveStreams.Dec()
 
@@ -153,6 +165,12 @@ func (r *Runner) runStreamOnce(
 	if err != nil {
 		return fmt.Errorf("fetch openapi index: %w", err)
 	}
+	defer func() {
+		if schemaRev != "" && errors.Is(err, encoder.ErrNeedsJSON) {
+			*jsonRev = schemaRev
+			err = fmt.Errorf("%w: %w", errRestartWithJSON, err)
+		}
+	}()
 	// A watch or a long list can span a schema change. Never publish a
 	// cursor for data projected against an obsolete document.
 	checkSchema := func() error {
@@ -165,7 +183,7 @@ func (r *Runner) runStreamOnce(
 		}
 		return nil
 	}
-	tbl, enc, preferJSON, err := loadProjection(ctx, r.store, disc, rc, ident, log)
+	tbl, enc, preferJSON, err := loadProjection(ctx, r.store, disc, rc, ident, *jsonRev != "" && *jsonRev == schemaRev, log)
 	if err != nil {
 		return err
 	}
@@ -324,7 +342,7 @@ func (r *Runner) runStreamOnce(
 						return errSchemaChanged
 					}
 				}
-				_, refreshed, needJSON, err := loadProjection(ctx, store, disc, rc, ident, log)
+				_, refreshed, needJSON, err := loadProjection(ctx, store, disc, rc, ident, false, log)
 				if err != nil {
 					return err
 				}

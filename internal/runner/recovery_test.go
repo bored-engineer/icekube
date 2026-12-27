@@ -235,11 +235,7 @@ func TestResyncAppliesChangesDuringWatchList(t *testing.T) {
 					jsonWatchEvent("DELETED", "deleted", "95", "n") + initialEventsEnd))
 			})
 			client := jsonClient(t, srv.URL)
-			resync := r.resyncFullList
-			if mode == "upsert" {
-				resync = r.resyncUpsertOverwrite
-			}
-			cp, err := resync(ctx, store, client, enc, podsIdent, "c", r.cfg.Resources[0], nil, r.logger, nil)
+			cp, err := r.resyncFullList(ctx, store, client, enc, podsIdent, "c", r.cfg.Resources[0], nil, r.logger, nil)
 			if err != nil {
 				t.Fatalf("resync: %v", err)
 			}

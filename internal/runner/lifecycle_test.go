@@ -95,7 +95,7 @@ func TestReplacementFencesColdStart(t *testing.T) {
 	}))
 	defer srv.Close()
 	e.RestConfig.Host = srv.URL
-	err := r.runStreamOnce(ctx, e, rc, podsIdent, r.logger)
+	err := r.runStreamOnce(ctx, e, rc, podsIdent, new(string), r.logger)
 	tbl, loadErr := cat.LoadTable(ctx, podsIdent)
 	if loadErr != nil {
 		t.Fatal(loadErr)

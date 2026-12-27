@@ -84,7 +84,7 @@ func TestHTTP200Error(t *testing.T) {
 	r.staleGrace = time.Millisecond
 	r.cfg.StaleTTL = time.Hour
 	for range 3 {
-		err := r.runStreamOnce(t.Context(), entry, rc, podsIdent, r.logger)
+		err := r.runStreamOnce(t.Context(), entry, rc, podsIdent, new(string), r.logger)
 		if err == nil || f.watches.Load() == 0 {
 			t.Fatalf("expected watch failure, got %v", err)
 		}

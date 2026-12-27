@@ -694,6 +694,16 @@ func watchListOp(eventType string) string {
 	return eventType
 }
 
+// decodeProtoWatchEvent returns the parts of a metav1.WatchEvent, which refer to frame.
+func decodeProtoWatchEvent(frame []byte) (eventType string, object []byte, err error) {
+	event, err := encoder.BytesFields(frame)
+	if err != nil {
+		return "", nil, err
+	}
+	extension, err := encoder.BytesFields(event[2])
+	return string(event[1]), extension[1], err
+}
+
 func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, error) {
 	var lenBuf [4]byte
 	for {
@@ -708,11 +718,11 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 		if _, err := io.ReadFull(r, frame); err != nil {
 			return "", err
 		}
-		var we metav1.WatchEvent
-		if err := we.Unmarshal(frame); err != nil {
+		eventType, object, err := decodeProtoWatchEvent(frame)
+		if err != nil {
 			return "", fmt.Errorf("unmarshal proto WatchList event: %w", err)
 		}
-		inner, itemCT, err := encoder.UnwrapKubernetesProtoEnvelope(we.Object.Raw)
+		inner, itemCT, err := encoder.UnwrapKubernetesProtoEnvelope(object)
 		if err != nil {
 			return "", err
 		}
@@ -720,7 +730,7 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			itemCT = batch.ContentTypeProtobuf
 		}
 
-		switch we.Type {
+		switch eventType {
 		case "ERROR":
 			return "", watchError("watchlist", inner, true)
 		case "BOOKMARK":
@@ -741,14 +751,14 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 			if err := onItem(batch.Event{
 				UID:             uid,
 				ResourceVersion: rv,
-				Op:              watchListOp(we.Type),
+				Op:              watchListOp(eventType),
 				ContentType:     itemCT,
 				Raw:             inner,
 			}); err != nil {
 				return "", err
 			}
 		default:
-			return "", fmt.Errorf("unexpected watch event type %q", we.Type)
+			return "", fmt.Errorf("unexpected watch event type %q", eventType)
 		}
 	}
 }
@@ -898,12 +908,11 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			return ignoreEOF(err)
 		}
 
-		var we metav1.WatchEvent
-		if err := we.Unmarshal(frame); err != nil {
+		eventType, object, err := decodeProtoWatchEvent(frame)
+		if err != nil {
 			return fmt.Errorf("unmarshal proto WatchEvent: %w", err)
 		}
-
-		inner, itemCT, err := encoder.UnwrapKubernetesProtoEnvelope(we.Object.Raw)
+		inner, itemCT, err := encoder.UnwrapKubernetesProtoEnvelope(object)
 		if err != nil {
 			return err
 		}
@@ -911,7 +920,7 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			itemCT = batch.ContentTypeProtobuf
 		}
 
-		switch we.Type {
+		switch eventType {
 		case "ERROR":
 			return watchError("watch", inner, true)
 		case "BOOKMARK":
@@ -933,14 +942,14 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 			if err := onEvent(batch.Event{
 				UID:             uid,
 				ResourceVersion: rv,
-				Op:              we.Type,
+				Op:              eventType,
 				ContentType:     itemCT,
 				Raw:             inner,
 			}); err != nil {
 				return err
 			}
 		default:
-			return fmt.Errorf("unexpected watch event type %q", we.Type)
+			return fmt.Errorf("unexpected watch event type %q", eventType)
 		}
 	}
 }
