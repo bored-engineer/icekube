@@ -376,7 +376,22 @@ For several organizations:
 
 - **AWS**: without `cloudAuth.aws.roleARN`, the `roleARN` of each source is assumed directly with the token, so each organization trusts the OIDC issuer. With it, or with a native identity, that role assumes the others, so each organization trusts the role. `externalID` only works with the latter.
 - **Google Cloud**: grant each organization's roles to the same identity, or use `impersonateServiceAccount`.
-- **Azure**: use one multi-tenant application, or set `clientID` for each source.
+- **Azure**: use one multi-tenant application, or set `clientID` for each source. A client secret or certificate in `AZURE_*` variables only works for its own tenant, so other tenants need a `clientID`.
+
+#### Azure China and Government
+
+Set `cloud` to `china` or `government` on the `discovery.aks` entries of those clouds:
+
+```yaml
+aks:
+  - tenantID: 00000000-0000-0000-0000-000000000004
+    cloud: china
+    clientID: 00000000-0000-0000-0000-000000000005
+```
+
+The clouds share no identities, so unless the pod's own identity is in that cloud (according to `AZURE_AUTHORITY_HOST`), the entry needs a `clientID` of an application registered there. Its federated credential trusts the cluster that icekube runs in, with the audience `api://AzureADTokenExchangeChina` or `api://AzureADTokenExchangeUSGov`. The chart mounts those tokens with `cloudAuth.enabled`.
+
+This is about finding and logging in to clusters. The catalog and storage use one identity; if that is in one of these clouds but not set up by AKS, set `AZURE_AUTHORITY_HOST` with `env`.
 
 #### Iceberg catalog and storage
 

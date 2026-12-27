@@ -838,7 +838,7 @@ func TestGKEEndpoints(t *testing.T) {
 // stay until they are gone, as deleting them can take long or fail.
 func TestClusterStates(t *testing.T) {
 	defer func() { azureCredential = cloudauth.AzureCredential }()
-	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	azureCredential = func(_, tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
 	faults := fakeAWS(t)
 	const aksID = "/subscriptions/s/resourceGroups/g/providers/Microsoft.ContainerService/managedClusters/main"
 	handler := func(w http.ResponseWriter, r *http.Request) {
@@ -920,7 +920,7 @@ func (f tenantToken) GetToken(context.Context, policy.TokenRequestOptions) (azco
 
 func TestAKSTenants(t *testing.T) {
 	defer func() { azureCredential = cloudauth.AzureCredential }()
-	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	azureCredential = func(_, tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
 	denied := false
 	listed := make(map[string]int) // failures by resource group
 	handler := func(w http.ResponseWriter, r *http.Request) {
@@ -1009,7 +1009,7 @@ func TestAKSTenants(t *testing.T) {
 // The certificate of a local account gives full access, so it must stay out of the ConfigMap.
 func TestAKSLocalAccounts(t *testing.T) {
 	defer func() { azureCredential = cloudauth.AzureCredential }()
-	azureCredential = func(tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
+	azureCredential = func(_, tenant, _ string) (azcore.TokenCredential, error) { return tenantToken(tenant), nil }
 	const prefix = "/subscriptions/S1/resourcegroups/RG/providers/Microsoft.ContainerService/managedClusters/"
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

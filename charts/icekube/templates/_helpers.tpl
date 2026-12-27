@@ -97,6 +97,14 @@ cloudAuth:
           path: azure
           audience: {{ .Values.cloudAuth.azure.audience }}
           expirationSeconds: {{ $expiration }}
+      - serviceAccountToken:
+          path: azure-china
+          audience: api://AzureADTokenExchangeChina
+          expirationSeconds: {{ $expiration }}
+      - serviceAccountToken:
+          path: azure-government
+          audience: api://AzureADTokenExchangeUSGov
+          expirationSeconds: {{ $expiration }}
       {{- with .Values.cloudAuth.gcp.workloadIdentityProvider }}
       - serviceAccountToken:
           path: gcp

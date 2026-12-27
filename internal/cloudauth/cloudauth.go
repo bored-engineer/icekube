@@ -127,12 +127,16 @@ func New(args []string, metadata []byte) (*Login, error) {
 		serverID := fs.String("server-id", AKSServerID, "")
 		tenantID := fs.String("tenant-id", "", "")
 		clientID := fs.String("client-id", "", "")
+		cloudName := fs.String("cloud", "", "")
 		login.tokenFunc = func(ctx context.Context) (*oauth2.Token, error) {
-			return aksToken(ctx, *tenantID, *clientID, *serverID)
+			return aksToken(ctx, *cloudName, *tenantID, *clientID, *serverID)
 		}
 		local := fs.Bool("local-account", false, "")
 		resourceID := fs.String("resource-id", "", "")
 		validate = func() error {
+			if err := CheckAzureCloud(*cloudName); err != nil {
+				return fmt.Errorf("token aks: %w", err)
+			}
 			if !*local {
 				if *resourceID != "" {
 					return errors.New("token aks: --resource-id needs --local-account")
@@ -144,7 +148,7 @@ func New(args []string, metadata []byte) (*Login, error) {
 			}
 			login.tokenFunc = nil
 			login.certificate = func(ctx context.Context) (*keyPair, error) {
-				return aksCertificate(ctx, *tenantID, *clientID, *resourceID)
+				return aksCertificate(ctx, *cloudName, *tenantID, *clientID, *resourceID)
 			}
 			return nil
 		}
@@ -441,22 +445,38 @@ func gkeToken(impersonated string) (*oauth2.Token, error) {
 
 // AzureCredential returns the default credentials of the process, in the given tenant if
 // it is not empty. With a client ID, it returns those of that application, which has to
-// trust the token issued by Kubernetes.
-func AzureCredential(tenantID, clientID string) (azcore.TokenCredential, error) {
-	return azureCreds.get(tenantID+"\x00"+clientID, func() (azcore.TokenCredential, error) {
+// trust the token issued by Kubernetes. cloudName is the Azure cloud of the tenant, or
+// empty for the public one. Only an application works in another cloud than that of the
+// process.
+func AzureCredential(cloudName, tenantID, clientID string) (azcore.TokenCredential, error) {
+	cloudName = cmp.Or(cloudName, AzurePublic)
+	return azureCreds.get(cloudName+"\x00"+tenantID+"\x00"+clientID, func() (azcore.TokenCredential, error) {
+		own := ownAzureCloud()
 		if clientID != "" {
 			options := &azidentity.WorkloadIdentityCredentialOptions{TenantID: tenantID, ClientID: clientID}
-			if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") == "" {
-				options.TokenFilePath = filepath.Join(tokenDir(), "azure")
+			target := azureClouds[cloudName]
+			if cloudName != own {
+				options.Cloud = target.config
+				options.TokenFilePath = filepath.Join(tokenDir(), target.tokenFile)
+			} else if os.Getenv("AZURE_FEDERATED_TOKEN_FILE") == "" {
+				options.TokenFilePath = filepath.Join(tokenDir(), target.tokenFile)
 			}
 			return azidentity.NewWorkloadIdentityCredential(options)
+		}
+		if cloudName != own {
+			return nil, fmt.Errorf("the Azure %s cloud needs a clientID, as the identity of this process is in the %s cloud", cloudName, own)
+		}
+		// The SDK would silently sign in to the tenant of the secret instead.
+		if tenantID != "" && !strings.EqualFold(tenantID, os.Getenv("AZURE_TENANT_ID")) &&
+			firstSet("AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PATH", "AZURE_PASSWORD") != "" {
+			return nil, fmt.Errorf("the client secret or certificate in AZURE_* variables cannot sign in to tenant %s; set clientID", tenantID)
 		}
 		return azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{TenantID: tenantID})
 	})
 }
 
-func aksToken(ctx context.Context, tenantID, clientID, serverID string) (*oauth2.Token, error) {
-	cred, err := AzureCredential(tenantID, clientID)
+func aksToken(ctx context.Context, cloudName, tenantID, clientID, serverID string) (*oauth2.Token, error) {
+	cred, err := AzureCredential(cloudName, tenantID, clientID)
 	if err != nil {
 		return nil, fmt.Errorf("find Azure credentials: %w", err)
 	}

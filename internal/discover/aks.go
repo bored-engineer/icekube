@@ -21,12 +21,12 @@ const subscriptionsVersion = "2022-12-01"
 var azureCredential = cloudauth.AzureCredential
 
 func (f *finder) findAKS(ctx context.Context, s config.AKSSource) (out result) {
-	cred, err := azureCredential(s.TenantID, s.ClientID)
+	cred, err := azureCredential(s.Cloud, s.TenantID, s.ClientID)
 	if err != nil {
 		out.fail(scope{provider: "aks"}, fmt.Errorf("find Azure credentials: %w", err))
 		return out
 	}
-	azure := cloudauth.NewAzure(cred, f.azure, f.http, f.retryWait)
+	azure := cloudauth.NewAzure(cred, cloudauth.AzureCloudEndpoint(s.Cloud, f.azure), f.http, f.retryWait)
 
 	if len(s.Clusters) > 0 {
 		return parallel(ctx, f.limits, f.limits.requests, s.Clusters, func(ctx context.Context, id string) result {
@@ -180,6 +180,9 @@ func (f *finder) newAKSCluster(ctx context.Context, azure cloudauth.Azure, mc ak
 	}
 	if s.ClientID != "" {
 		out.login = append(out.login, "--client-id", s.ClientID)
+	}
+	if s.Cloud != "" && s.Cloud != cloudauth.AzurePublic {
+		out.login = append(out.login, "--cloud", s.Cloud)
 	}
 	if mc.Properties.AADProfile == nil {
 		out.login = append(out.login, "--local-account")

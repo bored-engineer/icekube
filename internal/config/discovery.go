@@ -90,6 +90,8 @@ type GKESource struct {
 type AKSSource struct {
 	// TenantID defaults to the tenant of the pod's identity.
 	TenantID string `yaml:"tenantID"`
+	// Cloud is the Azure cloud of the tenant: "public" (default), "china" or "government".
+	Cloud string `yaml:"cloud"`
 	// ClientID is an application that trusts the tokens of the pod's ServiceAccount, to use
 	// instead of the pod's own identity. It needs TenantID.
 	ClientID string `yaml:"clientID"`
@@ -191,6 +193,11 @@ func (d *DiscoveryConfig) applyDefaults() error {
 		}
 		if len(s.Subscriptions) > 0 && s.AccountFilter != nil {
 			return fmt.Errorf("discovery.aks[%d]: subscriptions and accountFilter are mutually exclusive", i)
+		}
+		switch s.Cloud {
+		case "", "public", "china", "government":
+		default:
+			return fmt.Errorf("discovery.aks[%d]: invalid cloud %q: must be public, china or government", i, s.Cloud)
 		}
 		if s.ClientID != "" && s.TenantID == "" {
 			return fmt.Errorf("discovery.aks[%d]: clientID needs tenantID", i)

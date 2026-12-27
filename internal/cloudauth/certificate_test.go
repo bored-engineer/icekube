@@ -85,7 +85,7 @@ func restConfig(srv *httptest.Server) *rest.Config {
 
 // The certificate comes from Azure, in the process as well as for kubectl.
 func TestAKSLocalAccount(t *testing.T) {
-	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"tenant\x00": &fakeAzure{}}}
+	azureCreds = cache[azcore.TokenCredential]{values: map[string]azcore.TokenCredential{"public\x00tenant\x00": &fakeAzure{}}}
 	defer func() { azureCreds, azureEndpoint = cache[azcore.TokenCredential]{}, AzureEndpoint }()
 	var accepted atomic.Value
 	accepted.Store("one")

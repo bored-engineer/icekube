@@ -245,10 +245,10 @@ func TestGoogleFederation(t *testing.T) {
 func TestAzureApplicationUsesToken(t *testing.T) {
 	cleanEnv(t)
 	setup(t, Config{TokenDir: tokens(t, "azure")})
-	if _, err := AzureCredential("tenant", "app"); err != nil {
+	if _, err := AzureCredential("", "tenant", "app"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := AzureCredential("", "app"); err == nil {
+	if _, err := AzureCredential("", "", "app"); err == nil {
 		t.Fatal("application without a tenant accepted")
 	}
 }

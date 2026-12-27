@@ -232,6 +232,7 @@ discovery:
   #   endpoint: auto                # DNS if the cluster allows it, or else IP; or dns or ip
   aks: []
   # - tenantID: ""                  # default: tenant of the identity
+  #   cloud: public                 # or china or government
   #   clientID: ""                  # default: identity of the pod; needs tenantID
   #   clusters: []                  # resource IDs, instead of searching subscriptions
   #   subscriptions: []             # default: all that the identity can see

@@ -32,7 +32,7 @@ type Azure struct {
 // NewAzure returns a client that retries temporary errors, at first after retryWait.
 func NewAzure(cred azcore.TokenCredential, endpoint string, client *http.Client, retryWait time.Duration) Azure {
 	return Azure{endpoint: endpoint, pipeline: runtime.NewPipeline("icekube", "", runtime.PipelineOptions{
-		PerRetry: []policy.Policy{runtime.NewBearerTokenPolicy(cred, []string{"https://management.azure.com/.default"}, nil)},
+		PerRetry: []policy.Policy{runtime.NewBearerTokenPolicy(cred, []string{azureScope(endpoint)}, nil)},
 	}, &policy.ClientOptions{Transport: client, Retry: policy.RetryOptions{MaxRetries: 4, RetryDelay: retryWait}})}
 }
 
@@ -80,12 +80,12 @@ func (a Azure) AKSKubeconfig(ctx context.Context, id string) (*clientcmdapi.Conf
 var azureEndpoint = AzureEndpoint
 
 // aksCertificate returns the client certificate of the local account of an AKS cluster.
-func aksCertificate(ctx context.Context, tenantID, clientID, id string) (*keyPair, error) {
-	cred, err := AzureCredential(tenantID, clientID)
+func aksCertificate(ctx context.Context, cloudName, tenantID, clientID, id string) (*keyPair, error) {
+	cred, err := AzureCredential(cloudName, tenantID, clientID)
 	if err != nil {
 		return nil, fmt.Errorf("find Azure credentials: %w", err)
 	}
-	kubeconfig, err := NewAzure(cred, azureEndpoint, &http.Client{Timeout: requestTimeout}, time.Second).AKSKubeconfig(ctx, id)
+	kubeconfig, err := NewAzure(cred, AzureCloudEndpoint(cloudName, azureEndpoint), &http.Client{Timeout: requestTimeout}, time.Second).AKSKubeconfig(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get local account of %s: %w", id, err)
 	}
