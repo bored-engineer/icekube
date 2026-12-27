@@ -113,7 +113,7 @@ func loadProjection(ctx context.Context, store *icebergstore.Store, disc discove
 		return nil, nil, false, fmt.Errorf("fetch openapi schema: %w", err)
 	}
 
-	tbl, err := store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode(), rc.ResourceID())
+	tbl, err := store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode(), rc.ResourceID(), rc.EffectiveClusterBuckets())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("ensure iceberg table: %w", err)
 	}

@@ -303,7 +303,7 @@ func (r *Runner) sweepOrphanedClusters(ctx context.Context, names map[string]boo
 		if err != nil {
 			continue // Not created yet, or the catalog is unavailable; retried next sweep.
 		}
-		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
+		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID(), rc.EffectiveClusterBuckets()); err != nil {
 			r.logger.Error("skipping stale cleanup", "err", err)
 			continue
 		}
@@ -493,7 +493,7 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 		if err != nil {
 			continue
 		}
-		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
+		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID(), rc.EffectiveClusterBuckets()); err != nil {
 			r.logger.Error("skipping stale cleanup", "err", err)
 			continue
 		}
@@ -512,7 +512,7 @@ func (r *Runner) enforceStaleTTL(ctx context.Context, cluster string, resources 
 func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluster string, rc config.ResourceConfig, reason string) error {
 	log := r.logger.With("cluster", cluster, "reason", reason)
 	ident := tbl.Identifier()
-	if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
+	if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID(), rc.EffectiveClusterBuckets()); err != nil {
 		return fmt.Errorf("refusing cluster cleanup: %w", err)
 	}
 	store := r.store.Bind(tbl)

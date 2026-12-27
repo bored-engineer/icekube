@@ -62,6 +62,11 @@ type Config struct {
 	CloudAuth     cloudauth.Config `yaml:"cloudAuth"`
 
 	// Global defaults applied when per-resource fields are omitted.
+	// ClusterBuckets controls how __cluster is partitioned in Iceberg:
+	//   nil (omitted): identity(__cluster) [default, best for small fleets]
+	//   0:             no cluster partition (best for tiny tables across large fleets)
+	//   N > 0:         bucket(N, __cluster) (best for thousands of clusters)
+	ClusterBuckets       *int          `yaml:"clusterBuckets"`
 	MaxConcurrentResyncs int           `yaml:"maxConcurrentResyncs"`
 	FlushInterval        time.Duration `yaml:"flushInterval"`
 	MaxBatchBytes        int64         `yaml:"maxBatchBytes"`
@@ -137,6 +142,9 @@ type ResourceConfig struct {
 	TableName      string `yaml:"tableName"`
 	Mode           string `yaml:"mode"` // "append" (default) or "upsert"
 	PartitionByDay *bool  `yaml:"partitionByDay"`
+	// ClusterBuckets overrides Config.ClusterBuckets for this table.
+	// nil = identity(__cluster), 0 = unpartitioned on __cluster, N > 0 = bucket(N, __cluster).
+	ClusterBuckets *int `yaml:"clusterBuckets"`
 	// DailySnapshot makes "icekube compact" write a SNAPSHOT row for every live
 	// object at the start of each UTC day. Defaults to PartitionByDay.
 	DailySnapshot *bool         `yaml:"dailySnapshot"`
@@ -178,6 +186,16 @@ func (r ResourceConfig) GVK() schema.GroupVersionKind {
 		Version: r.Version,
 		Kind:    r.Kind,
 	}
+}
+
+// EffectiveClusterBuckets returns the cluster partitioning setting for this resource:
+// icebergstore.ClusterPartitionIdentity (-1) for identity(__cluster),
+// icebergstore.ClusterPartitionNone (0) for no cluster partition, or N > 0 for bucket(N, __cluster).
+func (r ResourceConfig) EffectiveClusterBuckets() int {
+	if r.ClusterBuckets == nil {
+		return icebergstore.ClusterPartitionIdentity
+	}
+	return *r.ClusterBuckets
 }
 
 // ShouldPartitionByDay returns whether the table should partition by day(__ts) in addition to cluster.
@@ -397,6 +415,9 @@ func (c *Config) ApplyDefaults() error {
 	if err := checkTableProperties(c.TableProperties); err != nil {
 		return err
 	}
+	if c.ClusterBuckets != nil && *c.ClusterBuckets < 0 {
+		return fmt.Errorf("invalid clusterBuckets %d: must be >= 0", *c.ClusterBuckets)
+	}
 	if err := checkCompressionLevel(c.TableProperties); err != nil {
 		return err
 	}
@@ -453,6 +474,12 @@ func (c *Config) ApplyDefaults() error {
 		}
 		if err := checkCompressionLevel(c.TablePropertiesOf(r.EffectiveTableIdent(c.Catalog.Namespace))); err != nil {
 			return fmt.Errorf("resource[%d]: %w", i, err)
+		}
+		if r.ClusterBuckets == nil {
+			r.ClusterBuckets = c.ClusterBuckets
+		}
+		if r.ClusterBuckets != nil && *r.ClusterBuckets < 0 {
+			return fmt.Errorf("resource[%d]: invalid clusterBuckets %d: must be >= 0", i, *r.ClusterBuckets)
 		}
 		if r.FlushInterval <= 0 {
 			r.FlushInterval = c.FlushInterval

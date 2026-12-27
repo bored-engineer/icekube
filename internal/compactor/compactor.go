@@ -177,7 +177,16 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 			errs = append(errs, err)
 		}
 	}
-	if len(clusters) <= 1 || concurrency == 1 {
+
+	layout, bucketField := clusterPartitionLayout(tbl.Spec())
+	if len(opts.Clusters) == 0 && (layout == clusterLayoutBucket || layout == clusterLayoutNone) {
+		if err := c.compactByBuckets(ctx, tbl, layout == clusterLayoutBucket, bucketField, concurrency, stats); err != nil {
+			if ctx.Err() != nil {
+				return stats, err
+			}
+			errs = append(errs, err)
+		}
+	} else if len(clusters) <= 1 || concurrency == 1 {
 		for _, cluster := range clusters {
 			if err := c.compact(ctx, cluster, stats); err != nil {
 				if ctx.Err() != nil {
@@ -737,16 +746,19 @@ func uniqueDeleteFiles(tasks []table.FileScanTask) []iceberg.DataFile {
 
 // objectRows holds the ordering columns of a resource table.
 type objectRows struct {
+	clusters          []string
 	namespaces, names []string // empty for rows without metadata, like inferred tombstones
 	uids, ops         []string
 	rvs, tss          []int64
 }
 
-// compare orders rows for storage. Sorting by name before the random UID puts the
-// near-identical objects of a workload next to each other, and all rows of an object
-// stay together, which is what Parquet compresses best.
+// compare orders rows for storage. Sorting by __cluster first keeps each cluster's
+// rows contiguous for min/max row-group pruning in bucketed/unpartitioned tables;
+// sorting by name before the random UID puts near-identical objects of a workload
+// next to each other, which is what Parquet compresses best.
 func (o objectRows) compare(a, b int64) int {
 	return cmp.Or(
+		cmp.Compare(o.clusters[a], o.clusters[b]),
 		cmp.Compare(o.namespaces[a], o.namespaces[b]),
 		cmp.Compare(o.names[a], o.names[b]),
 		cmp.Compare(o.uids[a], o.uids[b]),
@@ -767,7 +779,12 @@ func readObjectRows(arrowTbl arrow.Table) (objectRows, bool) {
 		}
 		cols = append(cols, arrowTbl.Column(idx[0]))
 	}
+	clusters := make([]string, n)
+	if idx := arrowTbl.Schema().FieldIndices(schema.ColCluster); len(idx) > 0 {
+		clusters = extractStringCol(arrowTbl.Column(idx[0]), n)
+	}
 	return objectRows{
+		clusters:   clusters,
 		namespaces: extractMetadataField(arrowTbl, "namespace"),
 		names:      extractMetadataField(arrowTbl, "name"),
 		uids:       extractStringCol(cols[0], n),
@@ -777,13 +794,18 @@ func readObjectRows(arrowTbl arrow.Table) (objectRows, bool) {
 	}, true
 }
 
-// latest maps each object to the index of its latest row.
+func (o objectRows) key(i int) string {
+	return o.clusters[i] + "\x00" + o.uids[i]
+}
+
+// latest maps each (cluster, uid) object to the index of its latest row.
 func (o objectRows) latest() map[string]int {
 	out := make(map[string]int)
-	for i, uid := range o.uids {
-		prev, exists := out[uid]
+	for i := range o.uids {
+		k := o.key(i)
+		prev, exists := out[k]
 		if !exists || icebergstore.Supersedes(o.rvs[i], o.tss[i], o.ops[i], o.rvs[prev], o.tss[prev], o.ops[prev]) {
-			out[uid] = i
+			out[k] = i
 		}
 	}
 	return out
@@ -803,16 +825,17 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutof
 		latest = rows.latest()
 		for i, ts := range rows.tss {
 			if ts >= cutoffMicros {
-				recent[rows.uids[i]] = true
+				recent[rows.key(i)] = true
 			}
 		}
 	}
 	kept := make([]int64, 0, len(rows.uids))
-	for i, uid := range rows.uids {
+	for i := range rows.uids {
 		if prune && rows.tss[i] < cutoffMicros {
+			k := rows.key(i)
 			// Clock skew can place an older version inside the retention window.
 			// Keep the winning tombstone as long as it masks any retained row.
-			if latest[uid] != i || rows.ops[i] == batch.OpDeleted && !recent[uid] {
+			if latest[k] != i || rows.ops[i] == batch.OpDeleted && !recent[k] {
 				continue
 			}
 		}

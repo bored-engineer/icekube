@@ -115,8 +115,11 @@ func replaceCluster(ctx context.Context, tbl *table.Table, txn *table.Transactio
 	return replaceClusters(ctx, tbl, txn, []string{cluster}, files, props)
 }
 
-// replaceClusters atomically replaces the partitions of all given clusters in a single
-// ReplaceFiles operation so concurrent upsert resyncs can be combined into one commit.
+// replaceClusters atomically replaces the rows of all given clusters in a single
+// commit. On identity(__cluster)-partitioned tables it swaps the cluster's files
+// via ReplaceFiles; on bucketed or unpartitioned upsert tables it writes a
+// cluster-level equality delete ([__cluster]) and commits a RowDelta so shared
+// data files of other clusters remain untouched until compaction.
 func replaceClusters(ctx context.Context, tbl *table.Table, txn *table.Transaction, clusters []string, files []iceberg.DataFile, props iceberg.Properties) (bool, error) {
 	if len(clusters) == 0 {
 		return false, nil
@@ -128,6 +131,24 @@ func replaceClusters(ctx context.Context, tbl *table.Table, txn *table.Transacti
 		}
 		clusterSet[c] = true
 	}
+
+	if !tbl.Spec().Equals(buildPartitionSpec(false, ClusterPartitionIdentity)) {
+		rec := buildClusterEqualityDeleteRecord(clusters)
+		defer rec.Release()
+		eqDeletes, err := tbl.NewTransaction().WriteEqualityDeletes(ctx, []int{schema.FieldIDCluster}, retainRecordsSeq([]arrow.RecordBatch{rec}))
+		if err != nil {
+			return false, fmt.Errorf("write cluster equality deletes for %v: %w", tbl.Identifier(), err)
+		}
+		rd := txn.NewRowDelta(props).AddDeletes(eqDeletes...)
+		if len(files) > 0 {
+			rd.AddRows(files...)
+		}
+		if err := rd.Commit(ctx); err != nil {
+			return false, fmt.Errorf("stage cluster replace RowDelta for %v: %w", tbl.Identifier(), err)
+		}
+		return true, nil
+	}
+
 	var filter iceberg.BooleanExpression
 	if len(clusters) == 1 {
 		filter = iceberg.EqualTo(iceberg.Reference(schema.ColCluster), clusters[0])
@@ -203,6 +224,64 @@ func clusterDeletesForSet(ctx context.Context, tbl *table.Table, clusters map[st
 				return nil, fmt.Errorf("unexpected partition for delete file %s", file.FilePath())
 			}
 			if clusters == nil || clusters[owner] {
+				deletes = append(deletes, file)
+			}
+		}
+	}
+	return deletes, nil
+}
+
+// BucketDeletes returns all live delete files in a bucketed or unpartitioned
+// upsert table. When hasBucket is true, only delete files matching bucket are
+// returned; otherwise all live delete files in the table are returned.
+func BucketDeletes(ctx context.Context, tbl *table.Table, bucket int, hasBucket bool) ([]iceberg.DataFile, error) {
+	if tbl.Properties()["icekube.mode"] != "upsert" || hasDayPartition(tbl.Spec()) {
+		return nil, fmt.Errorf("table %v is not a bucketed/unpartitioned upsert table", tbl.Identifier())
+	}
+	snap := tbl.CurrentSnapshot()
+	if snap == nil {
+		return nil, nil
+	}
+	fs, err := tbl.FS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	manifests, err := snap.Manifests(ctx, fs)
+	if err != nil {
+		return nil, err
+	}
+	spec := tbl.Spec()
+	var bucketField int
+	if hasBucket {
+		for _, f := range spec.Fields() {
+			if _, ok := f.Transform.(iceberg.BucketTransform); ok && len(f.SourceIDs) == 1 && f.SourceIDs[0] == schema.FieldIDCluster {
+				bucketField = f.FieldID
+				break
+			}
+		}
+	}
+	var deletes []iceberg.DataFile
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		for entry, err := range m.Entries(ctx, fs, true) {
+			if err != nil {
+				return nil, err
+			}
+			file := entry.DataFile()
+			if !hasBucket {
+				deletes = append(deletes, file)
+				continue
+			}
+			if int(file.SpecID()) != spec.ID() {
+				continue
+			}
+			b, ok := file.Partition()[bucketField].(int32)
+			if !ok {
+				return nil, fmt.Errorf("unexpected bucket partition for delete file %s", file.FilePath())
+			}
+			if int(b) == bucket {
 				deletes = append(deletes, file)
 			}
 		}

@@ -35,6 +35,7 @@ type turn struct {
 	ensuredUUID     string
 	ensuredMode     string
 	ensuredDay      bool
+	ensuredBuckets  int
 	ensuredResource string
 
 	viewMu       sync.Mutex
@@ -317,8 +318,8 @@ func stageGroup(ctx context.Context, tbl *table.Table, txn *table.Transaction, g
 	replaced := false
 	if group[0].overwrite {
 		props["icekube.mode"] = "upsert"
-		if !tbl.Spec().Equals(buildPartitionSpec(false)) {
-			return fmt.Errorf("upsert requires identity cluster partitioning")
+		if hasDayPartition(tbl.Spec()) {
+			return fmt.Errorf("upsert cannot be partitioned by day")
 		}
 		if tbl.CurrentSnapshot() != nil {
 			clusters := make([]string, len(group))

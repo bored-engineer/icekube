@@ -36,7 +36,19 @@ const (
 
 	// DefaultMaxCommitAttempts is how often a commit is tried if others conflict with it.
 	DefaultMaxCommitAttempts = 5
+
+	// ClusterPartitionIdentity partitions tables by identity(__cluster) (default).
+	ClusterPartitionIdentity = -1
+	// ClusterPartitionNone omits __cluster from the Iceberg partition spec.
+	ClusterPartitionNone = 0
 )
+
+func resolveClusterBuckets(opts []int) int {
+	if len(opts) > 0 {
+		return opts[0]
+	}
+	return ClusterPartitionIdentity
+}
 
 // ErrFenced is returned when another worker pod has already advanced the
 // checkpoint for a cluster during a rebalance overlap.
@@ -141,11 +153,13 @@ func IsNotFound(err error) bool {
 }
 
 // EnsureResourceTable also checks the write mode before evolving a resource.
-// Internal metadata tables use an empty mode.
-func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (tbl *table.Table, err error) {
+// Internal metadata tables use an empty mode. Optional clusterBuckets selects
+// identity (-1, default), unpartitioned (0), or bucket(N, __cluster) (N > 0).
+func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string, clusterBuckets ...int) (tbl *table.Table, err error) {
 	if (mode == "") != (resourceID == "") {
 		return nil, fmt.Errorf("resource tables require both a mode and a group/version/resource identity")
 	}
+	buckets := resolveClusterBuckets(clusterBuckets)
 	t := s.turnOf(ident)
 	checkEnsured := func() (*table.Table, bool) {
 		recent := t.recent.get()
@@ -157,6 +171,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 			t.ensuredUUID == recent.Metadata().TableUUID().String() &&
 			t.ensuredMode == mode &&
 			t.ensuredDay == partitionByDay &&
+			t.ensuredBuckets == buckets &&
 			t.ensuredResource == resourceID
 		t.mu.Unlock()
 		if !same {
@@ -178,13 +193,14 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 	}
 	// Usually there is nothing to change. Do not make all clusters queue up for that.
 	if tbl, err = s.LoadTable(ctx, ident); err == nil {
-		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID); err != nil || !changed {
+		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, buckets, mode, resourceID); err != nil || !changed {
 			if err == nil {
 				t.mu.Lock()
 				t.ensuredSchema = candidateSchema
 				t.ensuredUUID = tbl.Metadata().TableUUID().String()
 				t.ensuredMode = mode
 				t.ensuredDay = partitionByDay
+				t.ensuredBuckets = buckets
 				t.ensuredResource = resourceID
 				t.mu.Unlock()
 			}
@@ -200,7 +216,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 			tbl = cached
 			return nil
 		}
-		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode, resourceID)
+		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, buckets, mode, resourceID)
 		if err == nil && tbl != nil {
 			s.remember(tbl, time.Now())
 			t.mu.Lock()
@@ -208,6 +224,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 			t.ensuredUUID = tbl.Metadata().TableUUID().String()
 			t.ensuredMode = mode
 			t.ensuredDay = partitionByDay
+			t.ensuredBuckets = buckets
 			t.ensuredResource = resourceID
 			t.mu.Unlock()
 		}
@@ -217,10 +234,10 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 }
 
 // stageEvolution stages the columns and properties that tbl lacks, if any.
-func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (txn *table.Transaction, changed bool, err error) {
+func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema, partitionByDay bool, clusterBuckets int, mode, resourceID string) (txn *table.Transaction, changed bool, err error) {
 	ident := tbl.Identifier()
 	if mode != "" {
-		if err := ValidateResourceTable(tbl, mode, partitionByDay, resourceID); err != nil {
+		if err := ValidateResourceTable(tbl, mode, partitionByDay, resourceID, clusterBuckets); err != nil {
 			return nil, false, err
 		}
 	}
@@ -259,7 +276,7 @@ func defaultResourceMetricsProperties() iceberg.Properties {
 	}
 }
 
-func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (*table.Table, error) {
+func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, clusterBuckets int, mode, resourceID string) (*table.Table, error) {
 	props := iceberg.Properties{}
 	if mode != "" {
 		maps.Copy(props, defaultResourceMetricsProperties())
@@ -279,7 +296,7 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 				nsErr = fmt.Errorf("ensure namespace %v: %w", ns, err)
 			}
 		}
-		spec := buildPartitionSpec(partitionByDay)
+		spec := buildPartitionSpec(partitionByDay, clusterBuckets)
 		tbl, err = s.cat.CreateTable(ctx, ident, candidateSchema, catalog.WithPartitionSpec(&spec), catalog.WithProperties(props))
 		if err == nil {
 			return tbl, nil
@@ -311,7 +328,7 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 				return nil, fmt.Errorf("reload table %v for schema evolution: %w", ident, err)
 			}
 		}
-		txn, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID)
+		txn, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, clusterBuckets, mode, resourceID)
 		if err != nil || !changed {
 			return tbl, err
 		}
@@ -325,30 +342,40 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 }
 
 // ValidateResourceTable guards cursors and data against reuse across API resources.
-func ValidateResourceTable(tbl *table.Table, mode string, day bool, resourceID string) error {
+func ValidateResourceTable(tbl *table.Table, mode string, day bool, resourceID string, clusterBuckets ...int) error {
 	if stored := tbl.Properties()["icekube.gvr"]; resourceID == "" || stored != resourceID {
 		return fmt.Errorf("table %v has icekube.gvr=%q, expected %q; choose a new tableName", tbl.Identifier(), stored, resourceID)
 	}
-	return ValidateTableMode(tbl, mode, day)
+	return ValidateTableMode(tbl, mode, day, clusterBuckets...)
 }
 
 // ValidateTableMode prevents accidental reuse of history as current state.
-func ValidateTableMode(tbl *table.Table, mode string, day bool) error {
+func ValidateTableMode(tbl *table.Table, mode string, day bool, clusterBuckets ...int) error {
+	buckets := resolveClusterBuckets(clusterBuckets)
 	stored := tbl.Properties()["icekube.mode"]
-	if stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day)) {
-		return fmt.Errorf("table %v incompatible with mode=%s partitionByDay=%t, migrate to a new tableName", tbl.Identifier(), mode, day)
+	if stored != mode || !tbl.Spec().Equals(buildPartitionSpec(day, buckets)) {
+		return fmt.Errorf("table %v incompatible with mode=%s partitionByDay=%t clusterBuckets=%d, migrate to a new tableName", tbl.Identifier(), mode, day, buckets)
 	}
 	return nil
 }
 
-func buildPartitionSpec(partitionByDay bool) iceberg.PartitionSpec {
-	fields := []iceberg.PartitionField{
-		{
+func buildPartitionSpec(partitionByDay bool, clusterBuckets int) iceberg.PartitionSpec {
+	var fields []iceberg.PartitionField
+	switch {
+	case clusterBuckets < 0:
+		fields = append(fields, iceberg.PartitionField{
 			SourceIDs: []int{schema.FieldIDCluster},
 			FieldID:   1000,
 			Transform: iceberg.IdentityTransform{},
 			Name:      schema.ColCluster,
-		},
+		})
+	case clusterBuckets > 0:
+		fields = append(fields, iceberg.PartitionField{
+			SourceIDs: []int{schema.FieldIDCluster},
+			FieldID:   1000,
+			Transform: iceberg.BucketTransform{NumBuckets: clusterBuckets},
+			Name:      schema.ColCluster + "_bucket",
+		})
 	}
 	if partitionByDay {
 		fields = append(fields, iceberg.PartitionField{
@@ -359,6 +386,16 @@ func buildPartitionSpec(partitionByDay bool) iceberg.PartitionSpec {
 		})
 	}
 	return iceberg.NewPartitionSpec(fields...)
+}
+
+// hasDayPartition reports whether spec contains a day(__synced_at) partition field.
+func hasDayPartition(spec iceberg.PartitionSpec) bool {
+	for _, f := range spec.Fields() {
+		if _, ok := f.Transform.(iceberg.DayTransform); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadCheckpoint reads and decodes the per-cluster checkpoint from table properties.
@@ -707,6 +744,26 @@ func buildEqualityDeleteRecord(cluster string, uids []string) arrow.RecordBatch 
 	for _, uid := range uids {
 		cb.Append(cluster)
 		ub.Append(uid)
+	}
+	return rb.NewRecordBatch()
+}
+
+func buildClusterEqualityDeleteRecord(clusters []string) arrow.RecordBatch {
+	alloc := memory.DefaultAllocator
+	eqSchema := arrow.NewSchema([]arrow.Field{
+		{
+			Name:     schema.ColCluster,
+			Type:     arrow.BinaryTypes.String,
+			Nullable: false,
+			Metadata: arrow.NewMetadata([]string{"PARQUET:field_id"}, []string{fmt.Sprintf("%d", schema.FieldIDCluster)}),
+		},
+	}, nil)
+
+	rb := array.NewRecordBuilder(alloc, eqSchema)
+	defer rb.Release()
+	cb := rb.Field(0).(*array.StringBuilder)
+	for _, c := range clusters {
+		cb.Append(c)
 	}
 	return rb.NewRecordBatch()
 }

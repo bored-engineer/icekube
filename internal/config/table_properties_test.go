@@ -92,3 +92,40 @@ func TestTuningDefaults(t *testing.T) {
 		t.Errorf("short lease: %v", err)
 	}
 }
+
+func TestClusterBucketsConfig(t *testing.T) {
+	cfg, err := Load(tempFile(t, `
+clusterBuckets: 32
+resources:
+  - {version: v1, resource: pods}
+  - {version: v1, resource: namespaces, clusterBuckets: 0}
+  - {version: v1, resource: nodes, clusterBuckets: 8}
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Resources[0].EffectiveClusterBuckets(); got != 32 {
+		t.Errorf("pods clusterBuckets = %d, want 32", got)
+	}
+	if got := cfg.Resources[1].EffectiveClusterBuckets(); got != 0 {
+		t.Errorf("namespaces clusterBuckets = %d, want 0", got)
+	}
+	if got := cfg.Resources[2].EffectiveClusterBuckets(); got != 8 {
+		t.Errorf("nodes clusterBuckets = %d, want 8", got)
+	}
+
+	defCfg, err := Load(tempFile(t, "resources: [{version: v1, resource: pods}]\n"))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if got := defCfg.Resources[0].EffectiveClusterBuckets(); got != -1 {
+		t.Errorf("default clusterBuckets = %d, want -1 (identity)", got)
+	}
+
+	if _, err := Load(tempFile(t, "clusterBuckets: -1\nresources: [{version: v1, resource: pods}]\n")); err == nil {
+		t.Error("expected error for negative global clusterBuckets")
+	}
+	if _, err := Load(tempFile(t, "resources: [{version: v1, resource: pods, clusterBuckets: -2}]\n")); err == nil {
+		t.Error("expected error for negative resource clusterBuckets")
+	}
+}
