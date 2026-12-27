@@ -94,13 +94,15 @@ func currentStateSelectSQL(dialect string, sourceTable table.Identifier, tblSche
 		parts[i] = quoteIdent(dialect, part)
 	}
 	src := strings.Join(parts, ".")
-	if tblSchema != nil && len(tblSchema.Fields()) > 0 {
-		cols := make([]string, 0, len(tblSchema.Fields()))
-		for _, f := range tblSchema.Fields() {
-			cols = append(cols, quoteIdent(dialect, f.Name))
-		}
-		colList := strings.Join(cols, ", ")
-		return fmt.Sprintf(`SELECT %s
+	if tblSchema != nil {
+		fields := tblSchema.Fields()
+		if len(fields) > 0 {
+			cols := make([]string, 0, len(fields))
+			for _, f := range fields {
+				cols = append(cols, quoteIdent(dialect, f.Name))
+			}
+			colList := strings.Join(cols, ", ")
+			return fmt.Sprintf(`SELECT %s
 FROM (
     SELECT %s,
            ROW_NUMBER() OVER (
@@ -110,13 +112,14 @@ FROM (
     FROM %s%s
 ) t
 WHERE _icekube_rn = 1 AND %s != 'DELETED'`,
-			colList,
-			colList,
-			schema.ColCluster, schema.ColUID,
-			schema.ColRV, schema.ColTS,
-			src, where,
-			schema.ColOp,
-		)
+				colList,
+				colList,
+				schema.ColCluster, schema.ColUID,
+				schema.ColRV, schema.ColTS,
+				src, where,
+				schema.ColOp,
+			)
+		}
 	}
 
 	return fmt.Sprintf(`SELECT * EXCLUDE (_icekube_rn)
@@ -159,12 +162,43 @@ func (s *Store) EnsureCurrentStateView(ctx context.Context, source *table.Table)
 	if !ok {
 		return nil
 	}
-	return s.limited(ctx, fmt.Sprintf("update of view %v", CurrentStateViewIdent(sourceTable)), func(ctx context.Context) error {
-		return s.ensureCurrentStateView(ctx, vc, sourceTable)
+	t := s.turnOf(sourceTable)
+	uuid := source.Metadata().TableUUID().String()
+	schemaID := source.Schema().ID
+	floor, _ := SnapshotFloor(source)
+	isFresh := func() bool {
+		recent := t.recent.get()
+		if recent == nil || recent.Metadata().TableUUID().String() != uuid {
+			return false
+		}
+		t.mu.Lock()
+		fresh := t.viewUUID == uuid && t.viewSchemaID == schemaID && t.viewFloor == floor && time.Since(t.viewAt) < maxTableAge
+		t.mu.Unlock()
+		return fresh
+	}
+	if isFresh() {
+		return nil
+	}
+	t.viewMu.Lock()
+	defer t.viewMu.Unlock()
+	if isFresh() {
+		return nil
+	}
+	err := s.limited(ctx, fmt.Sprintf("update of view %v", CurrentStateViewIdent(sourceTable)), func(ctx context.Context) error {
+		return s.ensureCurrentStateView(ctx, vc, source, sourceTable)
 	})
+	if err == nil {
+		t.mu.Lock()
+		t.viewUUID = uuid
+		t.viewSchemaID = schemaID
+		t.viewFloor = floor
+		t.viewAt = time.Now()
+		t.mu.Unlock()
+	}
+	return err
 }
 
-func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatalog, sourceTable table.Identifier) error {
+func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatalog, source *table.Table, sourceTable table.Identifier) error {
 	tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
 	if loadErr != nil {
 		return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
@@ -192,9 +226,11 @@ func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatal
 	// concurrently. Always use the latest table schema, and check again afterwards,
 	// so that a slower stream does not leave the view without newer columns.
 	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
-		if loadErr != nil {
-			return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
+		if attempt > 0 {
+			tbl, loadErr = s.cat.LoadTable(ctx, sourceTable)
+			if loadErr != nil {
+				return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
+			}
 		}
 		latest := tbl.Schema()
 		latestFloor, _ := SnapshotFloor(tbl)
@@ -202,7 +238,11 @@ func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatal
 			return nil
 		}
 		tblSchema, floor = latest, latestFloor
-		err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema, floor)
+		var updated bool
+		updated, err = updateCurrentStateView(ctx, vc, updater, viewIdent, sourceTable, tblSchema, floor)
+		if err == nil && !updated {
+			return nil
+		}
 		if err != nil && !errors.Is(err, table.ErrCommitFailed) {
 			return err
 		}
@@ -238,10 +278,10 @@ func updateCurrentStateView(
 	viewIdent, sourceTable table.Identifier,
 	tblSchema *iceberg.Schema,
 	floor int64,
-) error {
+) (bool, error) {
 	existing, err := vc.LoadView(ctx, viewIdent)
 	if err != nil {
-		return fmt.Errorf("load view %v: %w", viewIdent, err)
+		return false, fmt.Errorf("load view %v: %w", viewIdent, err)
 	}
 	cur := existing.CurrentVersion()
 	sameSchema := existing.CurrentSchema().Equals(tblSchema)
@@ -249,7 +289,7 @@ func updateCurrentStateView(
 		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema, floor)
 	})
 	if upToDate || cur.Summary[viewEngineKey] != viewEngineName {
-		return nil
+		return false, nil
 	}
 
 	var updates []view.Update
@@ -264,12 +304,12 @@ func updateCurrentStateView(
 	}
 	ver, err := currentStateViewVersion(nextID+1, schemaID, sourceTable, tblSchema, floor)
 	if err != nil {
-		return fmt.Errorf("build view version for %v: %w", viewIdent, err)
+		return false, fmt.Errorf("build view version for %v: %w", viewIdent, err)
 	}
 	updates = append(updates, view.NewAddViewVersionUpdate(ver), view.NewSetCurrentVersionUpdate(view.LastAddedID))
 	reqs := []view.Requirement{view.AssertViewUUID(existing.Metadata().ViewUUID())}
 	if _, err := updater.UpdateView(ctx, viewIdent, reqs, updates); err != nil {
-		return fmt.Errorf("update view %v: %w", viewIdent, err)
+		return false, fmt.Errorf("update view %v: %w", viewIdent, err)
 	}
-	return nil
+	return true, nil
 }

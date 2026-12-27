@@ -27,7 +27,7 @@ type Stage struct {
 }
 
 func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, error) {
-	tbl, err := s.LoadTable(ctx, ident)
+	tbl, err := s.tableFor(ctx, ident, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -112,15 +112,33 @@ func addNewFiles(ctx context.Context, txn *table.Transaction, files []iceberg.Da
 
 // replaceCluster also handles partitions with nothing left but delete files.
 func replaceCluster(ctx context.Context, tbl *table.Table, txn *table.Transaction, cluster string, files []iceberg.DataFile, props iceberg.Properties) (bool, error) {
-	if cluster == "" {
-		return false, fmt.Errorf("cannot replace a cluster without a name")
+	return replaceClusters(ctx, tbl, txn, []string{cluster}, files, props)
+}
+
+// replaceClusters atomically replaces the partitions of all given clusters in a single
+// ReplaceFiles operation so concurrent upsert resyncs can be combined into one commit.
+func replaceClusters(ctx context.Context, tbl *table.Table, txn *table.Transaction, clusters []string, files []iceberg.DataFile, props iceberg.Properties) (bool, error) {
+	if len(clusters) == 0 {
+		return false, nil
 	}
-	filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
+	clusterSet := make(map[string]bool, len(clusters))
+	for _, c := range clusters {
+		if c == "" {
+			return false, fmt.Errorf("cannot replace a cluster without a name")
+		}
+		clusterSet[c] = true
+	}
+	var filter iceberg.BooleanExpression
+	if len(clusters) == 1 {
+		filter = iceberg.EqualTo(iceberg.Reference(schema.ColCluster), clusters[0])
+	} else {
+		filter = iceberg.IsIn(iceberg.Reference(schema.ColCluster), clusters...)
+	}
 	tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(ctx)
 	if err != nil {
 		return false, err
 	}
-	deletes, err := ClusterDeletes(ctx, tbl, cluster)
+	deletes, err := clusterDeletesForSet(ctx, tbl, clusterSet)
 	if err != nil {
 		return false, err
 	}
@@ -145,6 +163,14 @@ func replaceCluster(ctx context.Context, tbl *table.Table, txn *table.Transactio
 // upsert partition. Scan tasks only include deletes applicable to older data.
 // Callers must replace the entire partition against this exact snapshot.
 func ClusterDeletes(ctx context.Context, tbl *table.Table, cluster string) ([]iceberg.DataFile, error) {
+	var set map[string]bool
+	if cluster != "" {
+		set = map[string]bool{cluster: true}
+	}
+	return clusterDeletesForSet(ctx, tbl, set)
+}
+
+func clusterDeletesForSet(ctx context.Context, tbl *table.Table, clusters map[string]bool) ([]iceberg.DataFile, error) {
 	if err := ValidateTableMode(tbl, "upsert", false); err != nil {
 		return nil, err
 	}
@@ -176,7 +202,7 @@ func ClusterDeletes(ctx context.Context, tbl *table.Table, cluster string) ([]ic
 			if !ok || int(file.SpecID()) != spec.ID() {
 				return nil, fmt.Errorf("unexpected partition for delete file %s", file.FilePath())
 			}
-			if owner == cluster || cluster == "" {
+			if clusters == nil || clusters[owner] {
 				deletes = append(deletes, file)
 			}
 		}

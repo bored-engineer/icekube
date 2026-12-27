@@ -146,9 +146,48 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 	if (mode == "") != (resourceID == "") {
 		return nil, fmt.Errorf("resource tables require both a mode and a group/version/resource identity")
 	}
+	t := s.turnOf(ident)
+	checkEnsured := func() (*table.Table, bool) {
+		recent := t.recent.get()
+		if recent == nil {
+			return nil, false
+		}
+		t.mu.Lock()
+		same := t.ensuredSchema == candidateSchema &&
+			t.ensuredUUID == recent.Metadata().TableUUID().String() &&
+			t.ensuredMode == mode &&
+			t.ensuredDay == partitionByDay &&
+			t.ensuredResource == resourceID
+		t.mu.Unlock()
+		if !same {
+			return nil, false
+		}
+		set, remove := s.propertyChanges(ident, recent.Properties())
+		if len(set)+len(remove) != 0 {
+			return nil, false
+		}
+		if bound, ok := s.cat.(*boundCatalog); !ok {
+			return recent, true
+		} else if bound.accepts(recent) {
+			return table.New(ident, recent.Metadata(), recent.MetadataLocation(), recent.FS, bound), true
+		}
+		return nil, false
+	}
+	if cached, ok := checkEnsured(); ok {
+		return cached, nil
+	}
 	// Usually there is nothing to change. Do not make all clusters queue up for that.
 	if tbl, err = s.LoadTable(ctx, ident); err == nil {
 		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID); err != nil || !changed {
+			if err == nil {
+				t.mu.Lock()
+				t.ensuredSchema = candidateSchema
+				t.ensuredUUID = tbl.Metadata().TableUUID().String()
+				t.ensuredMode = mode
+				t.ensuredDay = partitionByDay
+				t.ensuredResource = resourceID
+				t.mu.Unlock()
+			}
 			return tbl, err
 		}
 		s = s.Bind(tbl)
@@ -156,7 +195,22 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 		return nil, fmt.Errorf("load table %v: %w", ident, err)
 	}
 	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
+		// Another cluster may have created or evolved the table while we waited for the turn.
+		if cached, ok := checkEnsured(); ok {
+			tbl = cached
+			return nil
+		}
 		tbl, err = s.ensureResourceTable(ctx, ident, candidateSchema, partitionByDay, mode, resourceID)
+		if err == nil && tbl != nil {
+			s.remember(tbl, time.Now())
+			t.mu.Lock()
+			t.ensuredSchema = candidateSchema
+			t.ensuredUUID = tbl.Metadata().TableUUID().String()
+			t.ensuredMode = mode
+			t.ensuredDay = partitionByDay
+			t.ensuredResource = resourceID
+			t.mu.Unlock()
+		}
 		return err
 	})
 	return tbl, err

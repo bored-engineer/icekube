@@ -28,6 +28,20 @@ type turn struct {
 	waiting []*checkpointCommit
 
 	recent recentTable
+
+	// Cached table/view ensure state to avoid redundant catalog round-trips and
+	// 1000-field schema comparisons when many clusters start up for the same table.
+	ensuredSchema   *iceberg.Schema
+	ensuredUUID     string
+	ensuredMode     string
+	ensuredDay      bool
+	ensuredResource string
+
+	viewMu       sync.Mutex
+	viewUUID     string
+	viewSchemaID int
+	viewFloor    int64
+	viewAt       time.Time
 }
 
 func (s *Store) turnOf(ident table.Identifier) *turn {
@@ -85,8 +99,7 @@ func (c *checkpointCommit) check(tbl *table.Table) error {
 
 // joins reports whether both can be part of the same commit.
 func (c *checkpointCommit) joins(other *checkpointCommit) bool {
-	// Replacing files depends on those that the table has, and is rare.
-	return !c.overwrite && !other.overwrite && c.cluster != other.cluster && c.store.sameTable(other.store)
+	return c.overwrite == other.overwrite && c.cluster != other.cluster && c.store.sameTable(other.store)
 }
 
 // sameTable reports whether both stores accept the same incarnation of a table, see Bind.
@@ -266,6 +279,7 @@ func (s *Store) tryCommitGroup(ctx context.Context, ident table.Identifier, grou
 		}
 		committed, err := txn.Commit(ctx)
 		if err == nil {
+			s.remember(committed, time.Now())
 			for _, c := range group {
 				c.finish(committed, nil)
 			}
@@ -301,14 +315,18 @@ func stageGroup(ctx context.Context, tbl *table.Table, txn *table.Transaction, g
 	}
 
 	replaced := false
-	if group[0].overwrite { // never in a group
+	if group[0].overwrite {
 		props["icekube.mode"] = "upsert"
 		if !tbl.Spec().Equals(buildPartitionSpec(false)) {
 			return fmt.Errorf("upsert requires identity cluster partitioning")
 		}
 		if tbl.CurrentSnapshot() != nil {
+			clusters := make([]string, len(group))
+			for i, c := range group {
+				clusters[i] = c.cluster
+			}
 			var err error
-			if replaced, err = replaceCluster(ctx, tbl, txn, group[0].cluster, files, props); err != nil {
+			if replaced, err = replaceClusters(ctx, tbl, txn, clusters, files, props); err != nil {
 				return err
 			}
 		}

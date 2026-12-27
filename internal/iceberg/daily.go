@@ -91,7 +91,14 @@ func (s *Store) CommitSnapshot(ctx context.Context, ident table.Identifier, clus
 
 // SetSnapshotFloor records that every cluster has a snapshot for day or later.
 func (s *Store) SetSnapshotFloor(ctx context.Context, ident table.Identifier, day int64) error {
-	return s.commitDaily(ctx, ident, floorKey, day, nil, "snapshot_floor")
+	if err := s.commitDaily(ctx, ident, floorKey, day, nil, "snapshot_floor"); err != nil {
+		return err
+	}
+	t := s.turnOf(ident)
+	t.mu.Lock()
+	t.viewAt = time.Time{}
+	t.mu.Unlock()
+	return nil
 }
 
 var errAlreadySet = errors.New("already set")
