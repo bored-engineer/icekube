@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 
@@ -66,13 +68,33 @@ func init() {
 
 func awsCredentials() withCredentials {
 	var configs shared[*aws.Config]
+	// Each S3 client gets connections of its own unless it is given a frozen HTTP client, so
+	// every commit would open new ones. Not even new credentials need that.
+	var clients shared[aws.HTTPClient]
 	return func(ctx context.Context, props map[string]string) (context.Context, error) {
 		if utils.GetAWSConfig(ctx) != nil {
 			return ctx, nil
 		}
 		// The properties choose the region, profile and so on.
 		config, err := configs.get(propertiesKey(props), func() (*aws.Config, error) {
-			return s3io.ParseAWSConfig(context.WithoutCancel(ctx), props)
+			config, err := s3io.ParseAWSConfig(context.WithoutCancel(ctx), props)
+			if err != nil {
+				return nil, err
+			}
+			client, ok := config.HTTPClient.(*awshttp.BuildableClient)
+			if config.HTTPClient == nil {
+				client, ok = awshttp.NewBuildableClient(), true
+			}
+			if ok {
+				// Whatever else the client depends on is the same for the whole process.
+				key := fmt.Sprintf("%q %q", props[iceio.S3ProxyURI], props[iceio.S3ConnectTimeout])
+				config.HTTPClient, err = clients.get(key, func() (aws.HTTPClient, error) {
+					return client.WithTransportOptions(func(t *http.Transport) {
+						t.MaxIdleConns, t.MaxIdleConnsPerHost = maxIdleConnections, maxIdleConnections
+					}).Freeze(), nil
+				})
+			}
+			return config, err
 		})
 		if err != nil {
 			return nil, err
@@ -103,7 +125,9 @@ func googleCredentials() withCredentials {
 
 func azureCredentials() withCredentials {
 	var credentials shared[azcore.TokenCredential]
+	options := azureClientOptions()
 	return func(ctx context.Context, _ map[string]string) (context.Context, error) {
+		ctx = azure.WithClientOptions(ctx, options)
 		credential, err := credentials.get("", func() (azcore.TokenCredential, error) {
 			return azidentity.NewDefaultAzureCredential(nil)
 		})

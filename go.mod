@@ -176,4 +176,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/apache/iceberg-go => github.com/bored-engineer/iceberg-go v0.8.1-0.20261227170940-3688c2dc1d08
+replace github.com/apache/iceberg-go => github.com/bored-engineer/iceberg-go v0.8.1-0.20261227192703-8556af78c5d6

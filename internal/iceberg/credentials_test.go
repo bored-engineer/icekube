@@ -3,6 +3,7 @@ package icebergstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +85,37 @@ func TestStorageTokensAreReused(t *testing.T) {
 	}
 	if sts.Load() != 1 || metadata.Load() != 1 {
 		t.Errorf("STS calls = %d, metadata token calls = %d, want 1 each", sts.Load(), metadata.Load())
+	}
+}
+
+// Neither a new client for each commit nor new credentials from the catalog may cost a connection.
+func TestS3ConnectionsAreReused(t *testing.T) {
+	srv, connections := newCountingServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "data")
+	})
+	srv.Start()
+	for i := range 6 {
+		props := map[string]string{
+			"s3.endpoint": srv.URL, "s3.region": "us-east-1", "s3.force-virtual-addressing": "false",
+			"s3.access-key-id": fmt.Sprint("key", i/2), "s3.secret-access-key": "secret",
+		}
+		client, err := iceio.LoadFS(t.Context(), props, "s3://bucket/key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := client.Open(t.Context(), "s3://bucket/key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(f); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := connections.Load(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
 	}
 }
 
