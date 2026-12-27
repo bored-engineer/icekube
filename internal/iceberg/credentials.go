@@ -55,13 +55,21 @@ func init() {
 		if !ok {
 			continue
 		}
+		isS3 := scheme == "s3" || scheme == "s3a" || scheme == "s3n"
 		iceio.Unregister(scheme)
 		iceio.Register(scheme, func(ctx context.Context, location *url.URL, props map[string]string) (iceio.IO, error) {
 			ctx, err := with(ctx, props)
 			if err != nil {
 				return nil, err
 			}
-			return base.LoadFS(ctx, props, location.String())
+			fs, err := base.LoadFS(ctx, props, location.String())
+			if err != nil {
+				return nil, err
+			}
+			if isS3 {
+				return wrapDirectS3IO(fs, location.Host), nil
+			}
+			return fs, nil
 		})
 	}
 }
