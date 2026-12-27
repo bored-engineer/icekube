@@ -239,9 +239,30 @@ func (s *Store) stageEvolution(tbl *table.Table, candidateSchema *iceberg.Schema
 	return txn, true, s.stageProperties(tbl, txn)
 }
 
+// defaultResourceMetricsProperties disables Iceberg column metrics on deep
+// Kubernetes spec/status fields (often 150-300+ leaf columns) and retains stats
+// only on system and metadata columns used for pruning, sorting, and filtering.
+// Caller-configured tableProperties override any of these defaults.
+func defaultResourceMetricsProperties() iceberg.Properties {
+	const prefix = table.MetricsModeColumnConfPrefix + "."
+	return iceberg.Properties{
+		table.DefaultWriteMetricsModeKey:       "none",
+		prefix + schema.ColCluster:             "truncate(16)",
+		prefix + schema.ColUID:                 "truncate(16)",
+		prefix + schema.ColRV:                  "full",
+		prefix + schema.ColOp:                  "truncate(16)",
+		prefix + schema.ColSynthetic:           "full",
+		prefix + schema.ColTS:                  "full",
+		prefix + "metadata.namespace":          "truncate(16)",
+		prefix + "metadata.name":               "truncate(16)",
+		prefix + "metadata.creationTimestamp":  "full",
+	}
+}
+
 func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string) (*table.Table, error) {
 	props := iceberg.Properties{}
 	if mode != "" {
+		maps.Copy(props, defaultResourceMetricsProperties())
 		props["icekube.mode"] = mode
 		props["icekube.gvr"] = resourceID
 	}
