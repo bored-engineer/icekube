@@ -320,7 +320,7 @@ Without a kubeconfig, icekube streams only the cluster it runs in, with the Serv
 
 ### Cloud credentials
 
-For each cloud, icekube uses the first of these that exists. The choice is logged at startup, and also applies to the Iceberg catalog and storage:
+For each cloud, icekube uses the first of these that exists. The choice is logged at startup, and also applies to the Iceberg catalog and storage (for AWS, see [below](#iceberg-catalog-and-storage)):
 
 | | AWS | Google Cloud | Azure |
 |---|---|---|---|
@@ -359,6 +359,43 @@ For several organizations:
 - **AWS**: without `cloudAuth.aws.roleARN`, the `roleARN` of each source is assumed directly with the token, so each organization trusts the OIDC issuer. With it, or with a native identity, that role assumes the others, so each organization trusts the role. `externalID` only works with the latter.
 - **Google Cloud**: grant each organization's roles to the same identity, or use `impersonateServiceAccount`.
 - **Azure**: use one multi-tenant application, or set `clientID` for each source.
+
+#### Iceberg catalog and storage
+
+The catalog and storage use the same credentials, also in another cloud than the one icekube runs in. With tokens issued by Kubernetes, that takes:
+
+| Storage | Chart values |
+|---|---|
+| S3 | `cloudAuth.aws.roleARN`, and the region of the bucket as `s3.region` |
+| Cloud Storage | `cloudAuth.gcp.workloadIdentityProvider` |
+| Azure Data Lake Storage | `cloudAuth.azure.clientID` and `tenantID` |
+
+**`cloudAuth.aws.roleARN` is required for S3 and SigV4.** Without it, the token is only used to assume the roles of `discovery` sources and clusters, and the catalog and storage fall back to the default credentials of the AWS SDK. For example, to write to S3 from GKE or AKS:
+
+```yaml
+cloudAuth:
+  aws:
+    roleARN: arn:aws:iam::111111111111:role/icekube
+config:
+  catalog:
+    properties:
+      s3.region: us-east-1
+```
+
+REST catalogs that expect AWS Signature Version 4, such as AWS Glue and S3 Tables, need these catalog properties:
+
+```yaml
+type: rest
+uri: https://glue.us-east-1.amazonaws.com/iceberg # S3 Tables: https://s3tables.us-east-1.amazonaws.com/iceberg
+warehouse: "111111111111" # S3 Tables: the ARN of the table bucket
+rest.sigv4-enabled: "true"
+rest.signing-name: glue # S3 Tables: s3tables
+rest.signing-region: us-east-1
+```
+
+Requests are signed with `s3.access-key-id` and `s3.secret-access-key` if the catalog properties have them, and else with the credentials above.
+
+For other REST catalogs, set the `token` or `credential` property. icekube does not exchange its Kubernetes token for either.
 
 ### Logins in a kubeconfig
 
