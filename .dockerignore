@@ -1,6 +1,9 @@
 .git
 .gitignore
-DESIGN.md
+docs/
+README.md
+SECURITY.md
+LICENSE
 charts/
 config.example.yaml
 **/*.test

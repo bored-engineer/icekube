@@ -74,7 +74,7 @@ initContainers: []
 config:
   clusterName: in-cluster # __cluster if no kubeconfig is set; must be unique in the tables
   # CEL expression that selects clusters, also for discovery (see "Selecting Clusters" in
-  # the README), e.g. cluster.tags["env"] == "prod"
+  # docs/discovery-and-auth.md), e.g. cluster.tags["env"] == "prod"
   clusterFilter: ""
   # How __cluster is partitioned in Iceberg (overridable per resource):
   #   null (default): identity(__cluster) — best for small fleets (< ~100 clusters)
@@ -105,7 +105,7 @@ config:
   #   write.target-file-size-bytes: 536870912         # 512 MiB
   #   write.parquet.row-group-size-bytes: 134217728   # 128 MiB
   #   write.parquet.compression-codec: zstd
-  # See "File Sizes and Table Properties" in the README for more. Entries of "resources"
+  # See "File Sizes and Table Properties" in docs/configuration.md for more. Entries of "resources"
   # below can have their own tableProperties.
   tableProperties: {}
 

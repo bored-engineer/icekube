@@ -246,7 +246,7 @@ icekube/
 │   ├── metrics/            # Prometheus metrics
 │   └── runner/             # Cluster reconciliation, stream lifecycle, error cooldowns, staleTTL enforcement
 ├── config.example.yaml
-└── DESIGN.md
+└── docs/design.md
 ```
 
 ---
