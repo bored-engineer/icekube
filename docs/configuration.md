@@ -67,7 +67,7 @@ Set `catalog.properties.type` to select any supported Iceberg catalog backend:
 | `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `day(__ts)` in addition to the cluster partition. |
 | `clusterBuckets` | omitted (`identity`) | How `__cluster` is partitioned (also settable globally): omitted = `identity(__cluster)`, `0` = no cluster partition (best for small tables across large fleets), `N > 0` = `bucket(N, __cluster)` (recommended for hundreds or thousands of clusters). |
 | `dailySnapshot` | same as `partitionByDay` | Have `icekube compact` write a `SNAPSHOT` row for every live object at the start of each UTC day. Consider disabling it for high-volume, short-lived resources such as Events. |
-| `coalesce` | `true` | Coalesce rapid updates for the same UID within a micro-batch. |
+| `coalesce` | `false` (`append`) / `true` (`upsert`) | Coalesce rapid updates for the same UID within a micro-batch. Disabled by default in `append` mode to preserve every state change; always enabled in `upsert` mode. |
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
 | `flushInterval`, `maxBatchBytes` | global values | When to commit buffered events. |
 | `tableProperties` | — | Take precedence over the global [`tableProperties`](#file-sizes-and-table-properties). |

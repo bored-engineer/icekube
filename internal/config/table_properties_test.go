@@ -129,3 +129,28 @@ resources:
 		t.Error("expected error for negative resource clusterBuckets")
 	}
 }
+
+func TestCoalesceDefaults(t *testing.T) {
+	cfg, err := Load(tempFile(t, `
+resources:
+  - {version: v1, resource: pods}
+  - {version: v1, resource: configmaps, coalesce: true}
+  - {group: apps, version: v1, resource: deployments, mode: upsert}
+  - {group: apps, version: v1, resource: daemonsets, mode: upsert, coalesce: false}
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Resources[0].ShouldCoalesce() {
+		t.Error("append default should not coalesce")
+	}
+	if !cfg.Resources[1].ShouldCoalesce() {
+		t.Error("append with coalesce: true should coalesce")
+	}
+	if !cfg.Resources[2].ShouldCoalesce() {
+		t.Error("upsert default should coalesce")
+	}
+	if !cfg.Resources[3].ShouldCoalesce() {
+		t.Error("upsert must always coalesce even when coalesce: false")
+	}
+}

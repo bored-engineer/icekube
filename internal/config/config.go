@@ -220,12 +220,13 @@ func (r ResourceConfig) ShouldSnapshotDaily() bool {
 
 // ShouldCoalesce returns whether rapid updates for the same UID should coalesce within a micro-batch.
 // Always true for upsert tables (mandatory for Iceberg Equality Delete sequence semantics).
+// Defaults to false for append tables so every observed state change is preserved in the CDC log.
 func (r ResourceConfig) ShouldCoalesce() bool {
 	if r.IsUpsert() {
 		return true
 	}
 	if r.Coalesce == nil {
-		return true
+		return false
 	}
 	return *r.Coalesce
 }

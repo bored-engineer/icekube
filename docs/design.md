@@ -130,8 +130,8 @@ When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTa
 
 ### 4.1 Micro-Batching & Coalescing
 Each `(cluster, GVK)` worker buffers events and flushes on a wall-clock `flushInterval` (default `30s`) or `maxBatchBytes` (default `32 MiB`)—even when the watch stream goes idle.
-* **Coalescing (`coalesce: true`, default and mandatory for `mode: upsert`)**: Collapses rapid bursts per `UID` within each flush window to the latest state (reducing noisy `Pod` startup writes by ~5–10x).
-* **Raw fidelity (`coalesce: false`, `mode: append` only)**: Records every watch event verbatim.
+* **Raw fidelity (`coalesce: false`, default for `mode: append`)**: Records every watch event verbatim so the CDC log preserves every state transition.
+* **Coalescing (`coalesce: true`, optional for `mode: append`, mandatory for `mode: upsert`)**: Collapses rapid bursts per `UID` within each flush window to the latest state (reducing noisy `Pod` startup writes by ~5–10x).
 
 ### 4.2 `mode: append` (Default) & Auto-Created Iceberg Views
 * Commits via pure Iceberg `FastAppend` (universal query-engine compatibility, minimal OCC contention).
