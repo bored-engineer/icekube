@@ -21,8 +21,10 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	_ "github.com/apache/iceberg-go/catalog/rest"
 	_ "github.com/apache/iceberg-go/catalog/sql"
+	iceio "github.com/apache/iceberg-go/io"
 	_ "github.com/apache/iceberg-go/io/gocloud" // s3://, gs://, and abfss:// warehouses
 	"github.com/apache/iceberg-go/table"
+	"gocloud.dev/blob/azureblob"
 	_ "modernc.org/sqlite"
 
 	"github.com/bored-engineer/icekube/internal/batch"
@@ -99,11 +101,21 @@ func Load(ctx context.Context, name string, props map[string]string) (*Store, er
 	for k, v := range props {
 		p[k] = v
 	}
+	allowAzureEndpoint(props)
 	cat, err := catalog.Load(ctx, name, p)
 	if err != nil {
 		return nil, fmt.Errorf("load iceberg catalog %q: %w", name, err)
 	}
 	return NewStore(cat), nil
+}
+
+// allowAzureEndpoint permits the storage domain of the configuration, such as a private
+// DNS zone. gocloud.dev otherwise only accepts those of the public Azure clouds. Endpoints
+// that a catalog vends stay limited to those.
+func allowAzureEndpoint(props map[string]string) {
+	if endpoint := props[iceio.ADLSEndpoint]; endpoint != "" {
+		azureblob.AllowedStorageDomains[strings.ToLower(endpoint)] = true
+	}
 }
 
 // NewStore wraps an existing catalog.Catalog (useful for tests).
