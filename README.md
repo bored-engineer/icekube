@@ -120,7 +120,8 @@ resources:
 | `group`, `version`, `resource`, `kind` | — | Kubernetes GVR/GVK to stream (`group: ""` for core v1). Discovery supplies an omitted kind. A conflicting kind stops that stream and records an error. |
 | `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). Required when two entries would share a table, e.g. two versions of one resource. |
 | `mode` | `append` | `append` (CDC log + auto-created `_current` view) or `upsert` (V2 Equality Deletes). |
-| `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `(day(__ts), identity(__cluster))` vs `identity(__cluster)` only. |
+| `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `day(__ts)` in addition to the cluster partition. |
+| `clusterBuckets` | omitted (`identity`) | How `__cluster` is partitioned (also settable globally): omitted = `identity(__cluster)`, `0` = no cluster partition (best for small tables across large fleets), `N > 0` = `bucket(N, __cluster)` (recommended for hundreds or thousands of clusters). |
 | `dailySnapshot` | same as `partitionByDay` | Have `icekube compact` write a `SNAPSHOT` row for every live object at the start of each UTC day. Consider disabling it for high-volume, short-lived resources such as Events. |
 | `coalesce` | `true` | Coalesce rapid updates for the same UID within a micro-batch. |
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
@@ -573,6 +574,7 @@ tableProperties:
 | `write.parquet.page-size-bytes` | `1048576` (1 MiB) | Row groups are measured in whole pages, so their size is not exact. |
 | `write.parquet.compression-codec`, `write.parquet.compression-level` | `zstd`, codec's default | For example `9` for smaller files at the cost of more CPU time. |
 
+- New resource tables default to `write.metadata.metrics.default=none` with explicit stats enabled on system and metadata columns (`__cluster`, `__uid`, `__rv`, `__op`, `__synthetic`, `__ts`, `metadata.namespace`, `metadata.name`, `metadata.creationTimestamp`) to avoid computing bounds on hundreds of nested `spec`/`status` leaf columns. Override via `tableProperties` if you need stats on additional columns.
 - Properties are updated when a stream starts and before each compaction. One that is removed from the configuration is removed from the tables as well. Properties that icekube did not set are left alone.
 - `icekube compact` rewrites a partition once it has `--min-files` files smaller than 75% of the target size. After raising the target size, existing files are therefore merged, but after lowering it, larger files are not split.
 - Files written by streams are limited by `flushInterval` and `maxBatchBytes`, and usually much smaller.
@@ -629,5 +631,11 @@ kind create cluster --name icekube-test --kubeconfig "$ICEKUBE_KIND_CONFIG" --wa
 bash integration/run.sh
 kind delete cluster --name icekube-test --kubeconfig "$ICEKUBE_KIND_CONFIG"
 ```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 
 For deep architectural details—including OpenAPI → Iceberg type mapping, Protobuf wire decoding, `410 Gone` diff resyncs, V2 Equality Deletes, and daily snapshot semantics—see [DESIGN.md](DESIGN.md).

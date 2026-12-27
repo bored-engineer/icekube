@@ -76,6 +76,11 @@ config:
   # CEL expression that selects clusters, also for discovery (see "Selecting Clusters" in
   # the README), e.g. cluster.tags["env"] == "prod"
   clusterFilter: ""
+  # How __cluster is partitioned in Iceberg (overridable per resource):
+  #   null (default): identity(__cluster) — best for small fleets (< ~100 clusters)
+  #   0:              unpartitioned on __cluster — best for tiny tables across large fleets
+  #   N > 0:          bucket(N, __cluster) — e.g. 16 or 32 for thousands of clusters
+  clusterBuckets: null
   flushInterval: 30s
   maxConcurrentResyncs: 4 # more are faster but need more memory, see resources
   maxBatchBytes: 33554432

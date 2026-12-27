@@ -3,6 +3,11 @@
 kubeconfig: ~/.kube/config
 # Optional CEL expression that selects clusters of the kubeconfig and of discovery:
 # clusterFilter: cluster.tags["env"] == "prod" && !cluster.context.endsWith("-sandbox")
+# Optional cluster partitioning (overridable per resource):
+#   omitted: identity(__cluster) (default)
+#   0:       no cluster partition (best for tiny tables across large fleets)
+#   N > 0:   bucket(N, __cluster) (e.g., 16 or 32 for thousands of clusters)
+# clusterBuckets: 32
 
 shard:
   # "statefulset" (deterministic ordinal) or "lease" (Deployment HA via K8s Leases)

@@ -32,6 +32,9 @@ data:
     {{- with .Values.config.clusterFilter }}
     clusterFilter: {{ . | quote }}
     {{- end }}
+    {{- if not (kindIs "invalid" .Values.config.clusterBuckets) }}
+    clusterBuckets: {{ int .Values.config.clusterBuckets }}
+    {{- end }}
     shard:
       mode: {{ .Values.shard.mode }}
       count: {{ .Values.replicaCount }}
