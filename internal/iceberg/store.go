@@ -19,7 +19,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
-	_ "github.com/apache/iceberg-go/catalog/rest"
 	_ "github.com/apache/iceberg-go/catalog/rest/sigv4" // AWS Glue, S3 Tables
 	_ "github.com/apache/iceberg-go/catalog/sql"
 	iceio "github.com/apache/iceberg-go/io"
@@ -74,7 +73,7 @@ type Store struct {
 	maxCommitAttempts int
 	commitTimeout     time.Duration
 	tableProperties   func(table.Identifier) map[string]string
-	turns             *sync.Map // table -> chan struct{}, see commitTurn
+	turns             *sync.Map // table -> *turn
 }
 
 // Options configures a Store. Zero values select the defaults.
@@ -345,7 +344,7 @@ func snapshotID(tbl *table.Table) *int64 {
 // A property-only update would leave the main snapshot unchanged, allowing
 // another writer to pass its snapshot assertion with an obsolete checkpoint.
 // Publish an empty append when no data operation advanced the snapshot.
-func advanceCheckpointSnapshot(ctx context.Context, tbl *table.Table, txn *table.Transaction, cluster string) error {
+func advanceCheckpointSnapshot(ctx context.Context, tbl *table.Table, txn *table.Transaction, props iceberg.Properties) error {
 	staged, err := txn.StagedTable()
 	if err != nil {
 		return err
@@ -353,101 +352,9 @@ func advanceCheckpointSnapshot(ctx context.Context, tbl *table.Table, txn *table
 	if snap := staged.CurrentSnapshot(); snap != nil && (tbl.CurrentSnapshot() == nil || snap.SnapshotID != tbl.CurrentSnapshot().SnapshotID) {
 		return nil
 	}
-	return appendNothing(ctx, tbl, txn, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "checkpoint"})
-}
-
-// commitWithCheckpoint runs stage in a transaction that also advances
-// icekube.checkpoint.<cluster>, retrying failures with backoff. Every attempt,
-// including iceberg-go's internal conflict replays, is fenced: it returns
-// ErrFenced once another owner has advanced the checkpoint past expectedPrev, and
-// ErrDayClosed if minTS, the lowest __ts of the committed rows, is in a closed day.
-func (s *Store) commitWithCheckpoint(
-	ctx context.Context,
-	ident table.Identifier,
-	cluster string,
-	expectedPrev *Checkpoint,
-	next Checkpoint,
-	minTS int64,
-	stage func(context.Context, *table.Table, *table.Transaction) error,
-) (tbl *table.Table, err error) {
-	err = s.commitTurn(ctx, ident, func(ctx context.Context) error {
-		tbl, err = s.tryCommitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, minTS, stage)
-		return err
-	})
-	return tbl, err
-}
-
-func (s *Store) tryCommitWithCheckpoint(
-	ctx context.Context,
-	ident table.Identifier,
-	cluster string,
-	expectedPrev *Checkpoint,
-	next Checkpoint,
-	minTS int64,
-	stage func(context.Context, *table.Table, *table.Transaction) error,
-) (*table.Table, error) {
-	if next.UpdatedAt.IsZero() {
-		next.UpdatedAt = time.Now().UTC()
-	}
-	cpBytes, err := json.Marshal(next)
-	if err != nil {
-		return nil, fmt.Errorf("marshal checkpoint: %w", err)
-	}
-	key := CheckpointKey(cluster)
-	props := iceberg.Properties{key: string(cpBytes)}
-
-	check := func(tbl *table.Table) error {
-		cur, err := ReadCheckpoint(tbl, cluster)
-		if err != nil {
-			return err
-		}
-		if isFenced(cur, expectedPrev) {
-			return fmt.Errorf("%w: cluster=%s checkpoint changed", ErrFenced, cluster)
-		}
-		return checkOpen(tbl, minTS)
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < s.maxCommitAttempts; attempt++ {
-		if err := waitToRetry(ctx, attempt); err != nil {
-			return nil, err
-		}
-
-		loaded, err := s.cat.LoadTable(ctx, ident)
-		if err != nil {
-			return nil, fmt.Errorf("load table %v: %w", ident, err)
-		}
-		if attempt > 0 && loaded.Properties()[key] == string(cpBytes) {
-			// The previous attempt landed although it reported an error (e.g. the
-			// response was lost); committing again would duplicate rows.
-			return loaded, nil
-		}
-		if err := check(loaded); err != nil {
-			return nil, err
-		}
-		tbl := table.New(ident, loaded.Metadata(), loaded.MetadataLocation(), loaded.FS,
-			&fencedCatalog{CatalogIO: s.cat, check: check, head: snapshotID(loaded)})
-
-		txn := tbl.NewTransaction()
-		if err := stage(ctx, tbl, txn); err != nil {
-			return nil, err
-		}
-		if err := advanceCheckpointSnapshot(ctx, tbl, txn, cluster); err != nil {
-			return nil, fmt.Errorf("advance checkpoint snapshot: %w", err)
-		}
-		if err := txn.SetProperties(props); err != nil {
-			return nil, fmt.Errorf("stage checkpoint property: %w", err)
-		}
-		committed, err := txn.Commit(ctx)
-		if err == nil {
-			return committed, nil
-		}
-		if errors.Is(err, ErrFenced) || errors.Is(err, ErrDayClosed) {
-			return nil, err
-		}
-		lastErr = err
-	}
-	return nil, fmt.Errorf("commit failed after %d attempts: %w", s.maxCommitAttempts, lastErr)
+	props = maps.Clone(props)
+	props["icekube.operation"] = "checkpoint"
+	return appendNothing(ctx, tbl, txn, props)
 }
 
 // AppendWithCheckpoint atomically appends Arrow RecordBatches (or none for a
@@ -462,8 +369,7 @@ func (s *Store) AppendWithCheckpoint(
 	next Checkpoint,
 ) (*table.Table, error) {
 	if len(records) == 0 {
-		return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, math.MaxInt64,
-			func(context.Context, *table.Table, *table.Transaction) error { return nil })
+		return s.commitWithCheckpoint(ctx, ident, cluster, expectedPrev, next, nil, false)
 	}
 	return s.stageAndCommit(ctx, ident, cluster, records, nil, expectedPrev, next)
 }
@@ -512,6 +418,8 @@ func tieRank(op string) int {
 
 // ClusterState is the latest known state of a cluster's objects in a table.
 type ClusterState struct {
+	tbl *table.Table // as it was scanned
+
 	Live    map[string]int64 // UID -> latest __rv of objects whose latest row is not DELETED
 	Deleted map[string]int64 // UID -> latest __rv of objects whose latest row is DELETED
 	MaxRV   int64            // highest __rv of any row read
@@ -536,7 +444,7 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 		return nil, fmt.Errorf("load table %v for live UID scan: %w", ident, err)
 	}
 	if tbl.CurrentSnapshot() == nil {
-		return &ClusterState{Live: map[string]int64{}, Deleted: map[string]int64{}}, nil
+		return &ClusterState{tbl: tbl, Live: map[string]int64{}, Deleted: map[string]int64{}}, nil
 	}
 
 	var filter iceberg.BooleanExpression = iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
@@ -554,7 +462,7 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 		return nil, fmt.Errorf("scan live UIDs for %v cluster=%s: %w", ident, cluster, cmp.Or(stalled(ctx), err))
 	}
 
-	out := &ClusterState{Live: make(map[string]int64, len(latest)), Deleted: make(map[string]int64)}
+	out := &ClusterState{tbl: tbl, Live: make(map[string]int64, len(latest)), Deleted: make(map[string]int64)}
 	for uid, st := range latest {
 		out.MaxRV = max(out.MaxRV, st.RV)
 		if st.Op == batch.OpDeleted {
@@ -593,10 +501,11 @@ func (s *Store) stageAndCommit(
 	expectedPrev *Checkpoint,
 	next Checkpoint,
 ) (*table.Table, error) {
-	stage, err := s.NewStage(ctx, ident)
+	tbl, err := s.tableFor(ctx, ident, records)
 	if err != nil {
 		return nil, fmt.Errorf("load table %v: %w", ident, err)
 	}
+	stage := &Stage{store: s, tbl: tbl, minTS: math.MaxInt64}
 	defer stage.Abort()
 	for _, rec := range records {
 		if err := stage.Write(ctx, rec); err != nil {
@@ -607,14 +516,6 @@ func (s *Store) stageAndCommit(
 		return nil, err
 	}
 	return stage.Commit(ctx, cluster, expectedPrev, next, false)
-}
-
-func upsertSnapshotProps(cluster, rv string) iceberg.Properties {
-	return iceberg.Properties{
-		"icekube.cluster": cluster,
-		"icekube.rv":      rv,
-		"icekube.mode":    "upsert",
-	}
 }
 
 // DeleteCluster atomically deletes all rows for __cluster == cluster and its
@@ -679,7 +580,7 @@ func (s *Store) deleteClusterAt(ctx context.Context, observed *table.Table, clus
 			}
 		}
 		if hasCheckpoint {
-			if err := advanceCheckpointSnapshot(ctx, tbl, txn, cluster); err != nil {
+			if err := advanceCheckpointSnapshot(ctx, tbl, txn, iceberg.Properties{"icekube.cluster": cluster}); err != nil {
 				return err
 			}
 			if err := txn.RemoveProperties([]string{key}); err != nil {

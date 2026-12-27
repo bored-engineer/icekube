@@ -49,9 +49,14 @@ func (c *boundCatalog) LoadTable(ctx context.Context, id table.Identifier) (*tab
 	if err != nil {
 		return nil, err
 	}
-	props := tbl.Properties()
-	if tbl.Metadata().TableUUID() != c.uuid || props["icekube.gvr"] != c.resource || props["icekube.mode"] != c.mode || !tbl.Spec().Equals(c.spec) {
+	if !c.accepts(tbl) {
 		return nil, fmt.Errorf("%w: identity or partitioning changed for %v", ErrFenced, id)
 	}
 	return table.New(id, tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, c), nil
+}
+
+// accepts reports whether tbl is the same incarnation, with the same purpose and partitioning.
+func (c *boundCatalog) accepts(tbl *table.Table) bool {
+	props := tbl.Properties()
+	return tbl.Metadata().TableUUID() == c.uuid && props["icekube.gvr"] == c.resource && props["icekube.mode"] == c.mode && tbl.Spec().Equals(c.spec)
 }

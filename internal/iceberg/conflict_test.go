@@ -31,13 +31,18 @@ func envelopeSchema(extra ...iceberg.NestedField) *iceberg.Schema {
 
 func envelopeRow(t *testing.T, tbl *table.Table, uid string, rv int64, op string, ts time.Time) arrow.RecordBatch {
 	t.Helper()
+	return clusterRow(t, tbl, "a", uid, rv, op, ts)
+}
+
+func clusterRow(t *testing.T, tbl *table.Table, cluster, uid string, rv int64, op string, ts time.Time) arrow.RecordBatch {
+	t.Helper()
 	as, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
 	if err != nil {
 		t.Fatalf("SchemaToArrowSchema: %v", err)
 	}
 	b := array.NewRecordBuilder(memory.DefaultAllocator, as)
 	defer b.Release()
-	b.Field(0).(*array.StringBuilder).Append("a")
+	b.Field(0).(*array.StringBuilder).Append(cluster)
 	b.Field(1).(*array.StringBuilder).Append(uid)
 	b.Field(2).(*array.Int64Builder).Append(rv)
 	b.Field(3).(*array.StringBuilder).Append(op)
@@ -124,12 +129,15 @@ func TestCommitConflictIsFenced(t *testing.T) {
 // lostResponseCatalog commits successfully once but reports a failure.
 type lostResponseCatalog struct {
 	catalog.Catalog
+	skip int // commits to answer before that
 	lost bool
 }
 
 func (c *lostResponseCatalog) CommitTable(ctx context.Context, ident table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	meta, loc, err := c.Catalog.CommitTable(ctx, ident, reqs, updates)
-	if err == nil && !c.lost {
+	if err == nil && c.skip > 0 {
+		c.skip--
+	} else if err == nil && !c.lost {
 		c.lost = true
 		return nil, "", errors.New("connection reset")
 	}

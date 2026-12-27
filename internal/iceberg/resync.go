@@ -23,6 +23,7 @@ type Stage struct {
 	deletes   []iceberg.DataFile // equality deletes
 	minTS     int64
 	attempted bool
+	upload    *Upload // the last one, if any
 }
 
 func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, error) {
@@ -31,6 +32,11 @@ func (s *Store) NewStage(ctx context.Context, ident table.Identifier) (*Stage, e
 		return nil, err
 	}
 	return &Stage{store: s, tbl: tbl, minTS: math.MaxInt64}, nil
+}
+
+// NewStageFor is like NewStage for the table of a ClusterState, but does not load it again.
+func (s *Store) NewStageFor(known *ClusterState) *Stage {
+	return &Stage{store: s, tbl: known.tbl, minTS: math.MaxInt64}
 }
 
 func (s *Stage) Write(ctx context.Context, rec arrow.RecordBatch) error {
@@ -72,6 +78,10 @@ func (s *Stage) writeDeletes(ctx context.Context, cluster string, uids []string)
 // Abort cleans up abandoned lists. After a commit attempt the outcome can be
 // ambiguous, so only orphan-file maintenance may remove the files.
 func (s *Stage) Abort() {
+	if s.upload != nil {
+		s.upload.stop()
+		<-s.upload.done
+	}
 	if s.attempted || len(s.files)+len(s.deletes) == 0 {
 		return
 	}
@@ -87,45 +97,10 @@ func (s *Stage) Abort() {
 	s.files, s.deletes = nil, nil
 }
 
+// Commit publishes the staged rows together with the checkpoint next. With overwrite, they
+// replace all rows that the cluster has.
 func (s *Stage) Commit(ctx context.Context, cluster string, prev *Checkpoint, next Checkpoint, overwrite bool) (*table.Table, error) {
-	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, s.minTS, func(ctx context.Context, tbl *table.Table, txn *table.Transaction) error {
-		if s.tbl.Metadata().TableUUID() != tbl.Metadata().TableUUID() || !s.tbl.Spec().Equals(tbl.Spec()) {
-			return fmt.Errorf("table %v was replaced or repartitioned", tbl.Identifier())
-		}
-		props := iceberg.Properties{"icekube.cluster": cluster, "icekube.rv": next.RV}
-		if overwrite {
-			props = upsertSnapshotProps(cluster, next.RV)
-			if !tbl.Spec().Equals(buildPartitionSpec(false)) {
-				return fmt.Errorf("upsert requires identity cluster partitioning")
-			}
-			if tbl.CurrentSnapshot() != nil {
-				replaced, err := replaceCluster(ctx, tbl, txn, cluster, s.files, props)
-				if err != nil {
-					return err
-				}
-				if replaced {
-					s.attempted = true
-					return nil
-				}
-			}
-		}
-		if len(s.deletes) > 0 {
-			rd := txn.NewRowDelta(upsertSnapshotProps(cluster, next.RV)).AddRows(s.files...).AddDeletes(s.deletes...)
-			if err := rd.Commit(ctx); err != nil {
-				return fmt.Errorf("stage RowDelta for %v: %w", tbl.Identifier(), err)
-			}
-			s.attempted = true
-			return nil
-		}
-		if len(s.files) == 0 {
-			return nil
-		}
-		if err := addNewFiles(ctx, txn, s.files, props); err != nil {
-			return err
-		}
-		s.attempted = true
-		return nil
-	})
+	return s.store.commitWithCheckpoint(ctx, s.tbl.Identifier(), cluster, prev, next, s, overwrite)
 }
 
 // addNewFiles adds files that this process has just written: their names are unique, so

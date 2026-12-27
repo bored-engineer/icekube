@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"strings"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -42,14 +41,13 @@ func waitToRetry(ctx context.Context, attempt int) error {
 // The time limit starts when it is this commit's turn. The REST catalog has none of its
 // own, so a request that is never answered would otherwise block the table forever.
 func (s *Store) commitTurn(ctx context.Context, ident table.Identifier, commit func(context.Context) error) error {
-	v, _ := s.turns.LoadOrStore(strings.Join(ident, "\x00"), make(chan struct{}, 1))
-	turn := v.(chan struct{})
+	turn := s.turnOf(ident)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case turn <- struct{}{}:
+	case turn.taken <- struct{}{}:
 	}
-	defer func() { <-turn }()
+	defer func() { <-turn.taken }()
 
 	return s.limited(ctx, fmt.Sprintf("commit to %v", ident), commit)
 }
@@ -68,10 +66,14 @@ func (s *Store) limited(ctx context.Context, what string, f func(context.Context
 
 // LoadTable loads a table from the catalog, but does not wait forever for it.
 func (s *Store) LoadTable(ctx context.Context, ident table.Identifier) (tbl *table.Table, err error) {
+	begin := time.Now()
 	err = s.limited(ctx, fmt.Sprintf("loading %v", ident), func(ctx context.Context) error {
 		tbl, err = s.cat.LoadTable(ctx, ident)
 		return err
 	})
+	if err == nil {
+		s.remember(tbl, begin)
+	}
 	return tbl, err
 }
 

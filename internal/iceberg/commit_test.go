@@ -3,11 +3,9 @@ package icebergstore
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -47,34 +45,6 @@ func dataFiles(t *testing.T, tbl *table.Table) (n int) {
 		t.Fatal(err)
 	}
 	return n
-}
-
-func TestClustersTakeTurnsToCommit(t *testing.T) {
-	s := newTestSQLiteStore(t)
-	ident := table.Identifier{"k8s", "p"}
-	tbl, err := s.EnsureTable(t.Context(), ident, envelopeSchema(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cat := &commitCatalog{Catalog: s.cat, before: func(context.Context, int32) error {
-		time.Sleep(5 * time.Millisecond)
-		return nil
-	}}
-	s = NewStore(cat)
-	const clusters = 20
-	var wg sync.WaitGroup
-	for i := range clusters {
-		recs := []arrow.RecordBatch{envelopeRow(t, tbl, "u", 1, batch.OpAdded, time.Now())}
-		wg.Go(func() {
-			if _, err := s.AppendWithCheckpoint(t.Context(), ident, fmt.Sprint(i), recs, nil, Checkpoint{RV: "1", Owner: "o"}); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
-	if commits, files := cat.n.Load(), dataFiles(t, tbl); commits != clusters || files != clusters {
-		t.Fatalf("%d commits and %d files for %d clusters", commits, files, clusters)
-	}
 }
 
 func TestConflictsDoNotRepeatUploads(t *testing.T) {
