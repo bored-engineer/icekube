@@ -113,6 +113,16 @@ resources:
     kind: DaemonSet
 ```
 
+### Catalog Backends
+
+Set `catalog.properties.type` to select any supported Iceberg catalog backend:
+
+- **`rest`** — Apache Polaris, Lakekeeper, Nessie, or AWS S3 Tables (SigV4 signing enabled automatically via `rest.sigv4-enabled: "true"`).
+- **`glue`** — AWS Glue Data Catalog (no catalog server to run; natively queried by Athena, Trino, Spark, DuckDB, and Snowflake).
+- **`dynamodb`** — AWS DynamoDB Iceberg catalog (Java-compatible).
+- **`s3`** — Pure S3-only catalog with **no external catalog service**, storing standard Hadoop-layout metadata (`metadata/v<N>.metadata.json` + `metadata/version-hint.text`) and using S3 conditional writes (`If-None-Match: *` / `If-Match`) for atomic multi-pod OCC commits. Directly readable by DuckDB (`iceberg_scan`), Spark, and Trino; pair with `mode: upsert` if your query engine does not read Iceberg views from S3.
+- **`sql`** — SQLite (built-in) or other SQL catalogs for local testing.
+
 ### Key Resource Options
 
 | Field | Default | Description |

@@ -19,6 +19,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	_ "github.com/apache/iceberg-go/catalog/dynamodb"   // AWS DynamoDB catalog
+	_ "github.com/apache/iceberg-go/catalog/glue"       // AWS Glue Data Catalog
 	_ "github.com/apache/iceberg-go/catalog/rest/sigv4" // AWS Glue, S3 Tables
 	_ "github.com/apache/iceberg-go/catalog/sql"
 	iceio "github.com/apache/iceberg-go/io"
