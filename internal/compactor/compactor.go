@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -50,6 +51,10 @@ type Options struct {
 	// MaxAttempts bounds how often a commit is tried if others conflict with it.
 	// Defaults to 5.
 	MaxAttempts int
+
+	// Concurrency bounds how many clusters are compacted in parallel.
+	// Defaults to DefaultCompactionConcurrency (4).
+	Concurrency int
 
 	// MinFilesToCompact is the number of data files below the target size (see
 	// smallFileRatio) a partition needs before it is rewritten, unless it has delete
@@ -125,6 +130,10 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 	if opts.MaxAttempts <= 0 {
 		opts.MaxAttempts = DefaultMaxAttempts
 	}
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = DefaultCompactionConcurrency
+	}
 
 	stats := &TableStats{Table: strings.Join(ident, ".")}
 
@@ -168,13 +177,48 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 			errs = append(errs, err)
 		}
 	}
-	for _, cluster := range clusters {
-		if err := c.compact(ctx, cluster, stats); err != nil {
-			if ctx.Err() != nil {
-				return stats, err
+	if len(clusters) <= 1 || concurrency == 1 {
+		for _, cluster := range clusters {
+			if err := c.compact(ctx, cluster, stats); err != nil {
+				if ctx.Err() != nil {
+					return stats, err
+				}
+				logger.Error("cluster compaction failed", "table", stats.Table, "cluster", cluster, "err", err)
+				errs = append(errs, err)
 			}
-			logger.Error("cluster compaction failed", "table", stats.Table, "cluster", cluster, "err", err)
-			errs = append(errs, err)
+		}
+	} else {
+		var (
+			wg    sync.WaitGroup
+			errMu sync.Mutex
+			sem   = make(chan struct{}, min(concurrency, len(clusters)))
+		)
+		for _, cluster := range clusters {
+			if ctx.Err() != nil {
+				break
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(cluster string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if err := c.compact(ctx, cluster, stats); err != nil {
+					if ctx.Err() != nil {
+						errMu.Lock()
+						errs = append(errs, err)
+						errMu.Unlock()
+						return
+					}
+					logger.Error("cluster compaction failed", "table", stats.Table, "cluster", cluster, "err", err)
+					errMu.Lock()
+					errs = append(errs, err)
+					errMu.Unlock()
+				}
+			}(cluster)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return stats, errors.Join(errs...)
 		}
 	}
 
@@ -237,8 +281,9 @@ func expireSnapshotsWithRetry(ctx context.Context, cat catalog.Catalog, ident ta
 }
 
 const (
-	DefaultMaxAttempts = 5
-	DefaultCloseGrace  = time.Hour
+	DefaultMaxAttempts           = 5
+	DefaultCompactionConcurrency = 4
+	DefaultCloseGrace            = time.Hour
 
 	// smallFileRatio is the share of the target size below which a file is small. Larger
 	// ones are left alone: a partition that needs several files would otherwise be
@@ -253,6 +298,8 @@ type clusterCompactor struct {
 	minFiles int
 	now      time.Time
 	logger   *slog.Logger
+	commitMu sync.Mutex
+	statsMu  sync.Mutex
 }
 
 // rewrite is a compacted replacement for one cluster's files, written to storage
@@ -352,14 +399,19 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 			pending.inputs = inputs
 		}
 
-		if err = c.commit(ctx, tbl, cluster, pending.oldFiles, oldDeleteFiles, pending.newFiles); err == nil {
+		c.commitMu.Lock()
+		err = c.commit(ctx, tbl, cluster, pending.oldFiles, oldDeleteFiles, pending.newFiles)
+		c.commitMu.Unlock()
+		if err == nil {
 			pruned := pending.rowsBefore - pending.rowsAfter
+			c.statsMu.Lock()
 			stats.ClustersScanned++
 			stats.FilesReplaced += len(pending.oldFiles)
 			stats.FilesWritten += len(pending.newFiles)
 			stats.RowsBefore += pending.rowsBefore
 			stats.RowsAfter += pending.rowsAfter
 			stats.RowsPruned += pruned
+			c.statsMu.Unlock()
 			c.logger.Info("compacted cluster partition",
 				"table", stats.Table,
 				"cluster", cluster,
@@ -572,9 +624,11 @@ func (c *clusterCompactor) rewrite(
 		}
 	}
 	if len(dirty) == 0 && len(out.oldFiles) == 0 {
+		c.statsMu.Lock()
 		stats.ClustersScanned++
 		stats.RowsBefore += arrowTbl.NumRows()
 		stats.RowsAfter += arrowTbl.NumRows()
+		c.statsMu.Unlock()
 		return nil, nil
 	}
 

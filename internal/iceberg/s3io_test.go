@@ -55,6 +55,12 @@ func newFakeS3Server(t *testing.T) (*httptest.Server, *sync.Mutex, *[]recordedRe
 			delete(objects, r.URL.Path)
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+		case http.MethodPost:
+			// Handle S3 DeleteObjects (?delete=)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Deleted><Key>data/a.parquet</Key></Deleted><Deleted><Key>data/b.parquet</Key></Deleted></DeleteResult>`))
 		case http.MethodHead:
 			data, ok := objects[r.URL.Path]
 			mu.Unlock()
@@ -206,6 +212,31 @@ func TestDirectS3IO(t *testing.T) {
 		}
 		if gotReqs[0].method != http.MethodDelete || gotReqs[0].path != "/test-bucket/data/part-0.parquet" {
 			t.Fatalf("unexpected request: %s %s", gotReqs[0].method, gotReqs[0].path)
+		}
+	})
+
+	t.Run("DeleteFiles batches via single DeleteObjects POST", func(t *testing.T) {
+		mu.Lock()
+		*reqs = nil
+		mu.Unlock()
+
+		deleted, err := dio.DeleteFiles(ctx, []string{
+			"s3://test-bucket/data/a.parquet",
+			"s3://test-bucket/data/b.parquet",
+		})
+		if err != nil {
+			t.Fatalf("DeleteFiles: %v", err)
+		}
+		if len(deleted) != 2 {
+			t.Fatalf("expected 2 deleted paths, got %v", deleted)
+		}
+
+		mu.Lock()
+		gotReqs := append([]recordedReq(nil), (*reqs)...)
+		mu.Unlock()
+
+		if len(gotReqs) != 1 || gotReqs[0].method != http.MethodPost {
+			t.Fatalf("expected 1 POST DeleteObjects request, got %+v", gotReqs)
 		}
 	})
 }

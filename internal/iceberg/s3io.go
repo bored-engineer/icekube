@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
@@ -22,7 +24,9 @@ const (
 	// 64 MiB covers nearly all Iceberg Parquet data files, manifests, and
 	// metadata JSON files in 1 RTT without multipart upload overhead while
 	// keeping per-writer buffer memory bounded.
-	directS3MaxPutSize = 64 << 20
+	directS3MaxPutSize       = 64 << 20
+	directS3MaxPooledBufSize = 16 << 20
+	directS3MaxDeleteBatch   = 1000
 
 	directS3StreamBufSize = 256 << 10
 	directS3ContentType   = "application/octet-stream"
@@ -47,7 +51,7 @@ func putS3UploadBuf(buf *bytes.Buffer) {
 	if buf == nil {
 		return
 	}
-	if buf.Cap() <= directS3MaxPutSize {
+	if buf.Cap() <= directS3MaxPooledBufSize {
 		buf.Reset()
 		s3UploadBufPool.Put(buf)
 	}
@@ -150,6 +154,81 @@ func (d *directS3IO) Remove(ctx context.Context, name string) error {
 		return &fs.PathError{Op: "remove", Path: name, Err: err}
 	}
 	return nil
+}
+
+// DeleteFiles implements iceberg-go/io.BulkRemovableIO using S3's DeleteObjects
+// API (up to 1,000 keys per request) instead of per-file HeadObject+DeleteObject.
+func (d *directS3IO) DeleteFiles(ctx context.Context, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+
+	var (
+		deleted []string
+		errs    []error
+	)
+	type keyPath struct {
+		key  string
+		path string
+	}
+	valid := make([]keyPath, 0, len(paths))
+	for _, p := range paths {
+		key, err := d.extractKey(p)
+		if err != nil {
+			errs = append(errs, &fs.PathError{Op: "remove", Path: p, Err: err})
+			continue
+		}
+		valid = append(valid, keyPath{key: key, path: p})
+	}
+
+	for start := 0; start < len(valid); start += directS3MaxDeleteBatch {
+		end := min(start+directS3MaxDeleteBatch, len(valid))
+		batch := valid[start:end]
+
+		objs := make([]s3types.ObjectIdentifier, len(batch))
+		keyToPaths := make(map[string][]string, len(batch))
+		for i, kp := range batch {
+			objs[i] = s3types.ObjectIdentifier{Key: aws.String(kp.key)}
+			keyToPaths[kp.key] = append(keyToPaths[kp.key], kp.path)
+		}
+
+		out, err := d.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(d.bucket),
+			Delete: &s3types.Delete{
+				Objects: objs,
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("s3 DeleteObjects batch (%d keys): %w", len(batch), err))
+			continue
+		}
+
+		for _, del := range out.Deleted {
+			if k := aws.ToString(del.Key); k != "" {
+				deleted = append(deleted, keyToPaths[k]...)
+				delete(keyToPaths, k)
+			}
+		}
+		for _, delErr := range out.Errors {
+			k := aws.ToString(delErr.Key)
+			if aws.ToString(delErr.Code) == "NoSuchKey" {
+				deleted = append(deleted, keyToPaths[k]...)
+				delete(keyToPaths, k)
+				continue
+			}
+			for _, p := range keyToPaths[k] {
+				errs = append(errs, &fs.PathError{
+					Op:   "remove",
+					Path: p,
+					Err:  fmt.Errorf("%s: %s", aws.ToString(delErr.Code), aws.ToString(delErr.Message)),
+				})
+			}
+			delete(keyToPaths, k)
+		}
+	}
+
+	return deleted, errors.Join(errs...)
 }
 
 type directS3Writer struct {
