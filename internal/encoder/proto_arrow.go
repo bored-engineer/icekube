@@ -14,9 +14,19 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"google.golang.org/protobuf/encoding/protowire"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,18 +37,33 @@ import (
 // ProtoMagicPrefix is the 4-byte Kubernetes protobuf wire framing prefix ("k8s\x00").
 var ProtoMagicPrefix = []byte{0x6b, 0x38, 0x73, 0x00}
 
+var (
+	protoContentTypeBytes = []byte("application/vnd.kubernetes.protobuf")
+	jsonContentTypeBytes  = []byte("application/json")
+)
+
 // UnwrapKubernetesProtoEnvelope strips the 4-byte "k8s\x00" magic prefix and
 // unwraps the runtime.Unknown envelope, returning the inner protobuf message bytes,
 // which are a part of wire, and content type.
 func UnwrapKubernetesProtoEnvelope(wire []byte) (inner []byte, contentType string, err error) {
-	if len(wire) < 4 || string(wire[:4]) != string(ProtoMagicPrefix) {
+	if len(wire) < 4 || wire[0] != 0x6b || wire[1] != 0x38 || wire[2] != 0x73 || wire[3] != 0x00 {
 		return wire, "", nil
 	}
 	fields, err := BytesFields(wire[4:])
 	if err != nil {
 		return nil, "", fmt.Errorf("unmarshal runtime.Unknown envelope: %w", err)
 	}
-	return fields[2], string(fields[4]), nil
+	ct := fields[4]
+	switch {
+	case len(ct) == 0:
+		return fields[2], "", nil
+	case len(ct) == len(protoContentTypeBytes) && string(ct) == "application/vnd.kubernetes.protobuf":
+		return fields[2], "application/vnd.kubernetes.protobuf", nil
+	case len(ct) == len(jsonContentTypeBytes) && string(ct) == "application/json":
+		return fields[2], "application/json", nil
+	default:
+		return fields[2], string(ct), nil
+	}
 }
 
 // BytesFields returns the length-delimited fields 1 to 4 of a protobuf message without copying
@@ -181,20 +206,45 @@ var (
 // DefaultProtoRegistry maps core Kubernetes GVKs to their compiled Go struct types
 // for direct protowire -> Arrow decoding.
 var DefaultProtoRegistry = map[schema.GroupVersionKind]reflect.Type{
-	{Group: "", Version: "v1", Kind: "Pod"}:                   reflect.TypeOf(corev1.Pod{}),
-	{Group: "", Version: "v1", Kind: "Node"}:                  reflect.TypeOf(corev1.Node{}),
-	{Group: "", Version: "v1", Kind: "Namespace"}:             reflect.TypeOf(corev1.Namespace{}),
-	{Group: "", Version: "v1", Kind: "Service"}:               reflect.TypeOf(corev1.Service{}),
-	{Group: "", Version: "v1", Kind: "ConfigMap"}:             reflect.TypeOf(corev1.ConfigMap{}),
-	{Group: "", Version: "v1", Kind: "Secret"}:                reflect.TypeOf(corev1.Secret{}),
-	{Group: "", Version: "v1", Kind: "PersistentVolume"}:      reflect.TypeOf(corev1.PersistentVolume{}),
-	{Group: "", Version: "v1", Kind: "PersistentVolumeClaim"}: reflect.TypeOf(corev1.PersistentVolumeClaim{}),
-	{Group: "apps", Version: "v1", Kind: "Deployment"}:        reflect.TypeOf(appsv1.Deployment{}),
-	{Group: "apps", Version: "v1", Kind: "DaemonSet"}:         reflect.TypeOf(appsv1.DaemonSet{}),
-	{Group: "apps", Version: "v1", Kind: "StatefulSet"}:       reflect.TypeOf(appsv1.StatefulSet{}),
-	{Group: "apps", Version: "v1", Kind: "ReplicaSet"}:        reflect.TypeOf(appsv1.ReplicaSet{}),
-	{Group: "batch", Version: "v1", Kind: "Job"}:              reflect.TypeOf(batchv1.Job{}),
-	{Group: "batch", Version: "v1", Kind: "CronJob"}:          reflect.TypeOf(batchv1.CronJob{}),
+	{Group: "", Version: "v1", Kind: "Pod"}:                                                 reflect.TypeOf(corev1.Pod{}),
+	{Group: "", Version: "v1", Kind: "Node"}:                                                reflect.TypeOf(corev1.Node{}),
+	{Group: "", Version: "v1", Kind: "Namespace"}:                                           reflect.TypeOf(corev1.Namespace{}),
+	{Group: "", Version: "v1", Kind: "Service"}:                                             reflect.TypeOf(corev1.Service{}),
+	{Group: "", Version: "v1", Kind: "ConfigMap"}:                                           reflect.TypeOf(corev1.ConfigMap{}),
+	{Group: "", Version: "v1", Kind: "Secret"}:                                              reflect.TypeOf(corev1.Secret{}),
+	{Group: "", Version: "v1", Kind: "ServiceAccount"}:                                      reflect.TypeOf(corev1.ServiceAccount{}),
+	{Group: "", Version: "v1", Kind: "Event"}:                                               reflect.TypeOf(corev1.Event{}),
+	{Group: "", Version: "v1", Kind: "Endpoints"}:                                           reflect.TypeOf(corev1.Endpoints{}),
+	{Group: "", Version: "v1", Kind: "LimitRange"}:                                          reflect.TypeOf(corev1.LimitRange{}),
+	{Group: "", Version: "v1", Kind: "ResourceQuota"}:                                       reflect.TypeOf(corev1.ResourceQuota{}),
+	{Group: "", Version: "v1", Kind: "ReplicationController"}:                               reflect.TypeOf(corev1.ReplicationController{}),
+	{Group: "", Version: "v1", Kind: "PersistentVolume"}:                                    reflect.TypeOf(corev1.PersistentVolume{}),
+	{Group: "", Version: "v1", Kind: "PersistentVolumeClaim"}:                               reflect.TypeOf(corev1.PersistentVolumeClaim{}),
+	{Group: "apps", Version: "v1", Kind: "Deployment"}:                                      reflect.TypeOf(appsv1.Deployment{}),
+	{Group: "apps", Version: "v1", Kind: "DaemonSet"}:                                       reflect.TypeOf(appsv1.DaemonSet{}),
+	{Group: "apps", Version: "v1", Kind: "StatefulSet"}:                                     reflect.TypeOf(appsv1.StatefulSet{}),
+	{Group: "apps", Version: "v1", Kind: "ReplicaSet"}:                                      reflect.TypeOf(appsv1.ReplicaSet{}),
+	{Group: "batch", Version: "v1", Kind: "Job"}:                                            reflect.TypeOf(batchv1.Job{}),
+	{Group: "batch", Version: "v1", Kind: "CronJob"}:                                        reflect.TypeOf(batchv1.CronJob{}),
+	{Group: "networking.k8s.io", Version: "v1", Kind: "Ingress"}:                            reflect.TypeOf(networkingv1.Ingress{}),
+	{Group: "networking.k8s.io", Version: "v1", Kind: "NetworkPolicy"}:                      reflect.TypeOf(networkingv1.NetworkPolicy{}),
+	{Group: "networking.k8s.io", Version: "v1", Kind: "IngressClass"}:                       reflect.TypeOf(networkingv1.IngressClass{}),
+	{Group: "discovery.k8s.io", Version: "v1", Kind: "EndpointSlice"}:                       reflect.TypeOf(discoveryv1.EndpointSlice{}),
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "Role"}:                       reflect.TypeOf(rbacv1.Role{}),
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding"}:                reflect.TypeOf(rbacv1.RoleBinding{}),
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"}:                reflect.TypeOf(rbacv1.ClusterRole{}),
+	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRoleBinding"}:         reflect.TypeOf(rbacv1.ClusterRoleBinding{}),
+	{Group: "storage.k8s.io", Version: "v1", Kind: "StorageClass"}:                          reflect.TypeOf(storagev1.StorageClass{}),
+	{Group: "storage.k8s.io", Version: "v1", Kind: "CSIDriver"}:                             reflect.TypeOf(storagev1.CSIDriver{}),
+	{Group: "storage.k8s.io", Version: "v1", Kind: "CSINode"}:                               reflect.TypeOf(storagev1.CSINode{}),
+	{Group: "storage.k8s.io", Version: "v1", Kind: "VolumeAttachment"}:                      reflect.TypeOf(storagev1.VolumeAttachment{}),
+	{Group: "policy", Version: "v1", Kind: "PodDisruptionBudget"}:                           reflect.TypeOf(policyv1.PodDisruptionBudget{}),
+	{Group: "autoscaling", Version: "v2", Kind: "HorizontalPodAutoscaler"}:                  reflect.TypeOf(autoscalingv2.HorizontalPodAutoscaler{}),
+	{Group: "scheduling.k8s.io", Version: "v1", Kind: "PriorityClass"}:                      reflect.TypeOf(schedulingv1.PriorityClass{}),
+	{Group: "coordination.k8s.io", Version: "v1", Kind: "Lease"}:                            reflect.TypeOf(coordinationv1.Lease{}),
+	{Group: "events.k8s.io", Version: "v1", Kind: "Event"}:                                  reflect.TypeOf(eventsv1.Event{}),
+	{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "MutatingWebhookConfiguration"}:   reflect.TypeOf(admissionregistrationv1.MutatingWebhookConfiguration{}),
+	{Group: "admissionregistration.k8s.io", Version: "v1", Kind: "ValidatingWebhookConfiguration"}: reflect.TypeOf(admissionregistrationv1.ValidatingWebhookConfiguration{}),
 }
 
 // DescriptorForGVK returns a cached ProtoDescriptor for a built-in K8s GVK, or

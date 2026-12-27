@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -23,6 +24,27 @@ import (
 	kschema "github.com/bored-engineer/icekube/internal/schema"
 )
 
+type encoderPlanKey struct {
+	iceSchema *iceberg.Schema
+	protoDesc *ProtoDescriptor
+}
+
+type cachedEncoderPlan struct {
+	arrowSchema  *arrow.Schema
+	protoPlan    *messagePlan
+	colCluster   int
+	colUID       int
+	colRV        int
+	colOp        int
+	colSynthetic int
+	colTS        int
+}
+
+var (
+	encoderPlanMu    sync.Mutex
+	encoderPlanCache = make(map[encoderPlanKey]*cachedEncoderPlan)
+)
+
 // BatchEncoder converts micro-batches of raw Kubernetes Protobuf or JSON events
 // into Arrow RecordBatches aligned with an Iceberg table schema.
 type BatchEncoder struct {
@@ -34,6 +56,13 @@ type BatchEncoder struct {
 	opaqueMicros int64
 	rvOffset     int64 // see SetRVOffset
 
+	colCluster   int
+	colUID       int
+	colRV        int
+	colOp        int
+	colSynthetic int
+	colTS        int
+
 	builder *array.RecordBuilder // without rows, or nil
 
 	protoPlan *messagePlan // nil without protoDesc
@@ -43,25 +72,62 @@ type BatchEncoder struct {
 // NewBatchEncoder constructs a BatchEncoder for the given Iceberg schema and
 // optional compiled ProtoDescriptor (may be nil for CRDs / JSON-only streams).
 func NewBatchEncoder(iceSchema *iceberg.Schema, protoDesc *ProtoDescriptor) (*BatchEncoder, error) {
-	arrowSchema, err := table.SchemaToArrowSchema(iceSchema, nil, true, false)
-	if err != nil {
-		return nil, fmt.Errorf("convert iceberg schema to arrow: %w", err)
-	}
-	e := &BatchEncoder{
-		iceSchema:   iceSchema,
-		arrowSchema: arrowSchema,
-		protoDesc:   protoDesc,
-		alloc:       bufpool.Default,
-	}
-	if protoDesc != nil {
-		e.protoPlan = newMessagePlan(protoDesc, func(name string) (int, arrow.DataType) {
-			if indices := arrowSchema.FieldIndices(name); len(indices) > 0 && !isMetadataCol(name) {
-				return indices[0], arrowSchema.Field(indices[0]).Type
+	key := encoderPlanKey{iceSchema: iceSchema, protoDesc: protoDesc}
+	encoderPlanMu.Lock()
+	cached := encoderPlanCache[key]
+	encoderPlanMu.Unlock()
+
+	if cached == nil {
+		arrowSchema, err := table.SchemaToArrowSchema(iceSchema, nil, true, false)
+		if err != nil {
+			return nil, fmt.Errorf("convert iceberg schema to arrow: %w", err)
+		}
+		var protoPlan *messagePlan
+		if protoDesc != nil {
+			protoPlan = newMessagePlan(protoDesc, func(name string) (int, arrow.DataType) {
+				if indices := arrowSchema.FieldIndices(name); len(indices) > 0 && !isMetadataCol(name) {
+					return indices[0], arrowSchema.Field(indices[0]).Type
+				}
+				return -1, nil
+			})
+		}
+		idxOf := func(name string) int {
+			if indices := arrowSchema.FieldIndices(name); len(indices) > 0 {
+				return indices[0]
 			}
-			return -1, nil
-		})
+			return -1
+		}
+		cached = &cachedEncoderPlan{
+			arrowSchema:  arrowSchema,
+			protoPlan:    protoPlan,
+			colCluster:   idxOf(kschema.ColCluster),
+			colUID:       idxOf(kschema.ColUID),
+			colRV:        idxOf(kschema.ColRV),
+			colOp:        idxOf(kschema.ColOp),
+			colSynthetic: idxOf(kschema.ColSynthetic),
+			colTS:        idxOf(kschema.ColTS),
+		}
+		encoderPlanMu.Lock()
+		if len(encoderPlanCache) >= 256 {
+			clear(encoderPlanCache)
+		}
+		encoderPlanCache[key] = cached
+		encoderPlanMu.Unlock()
 	}
-	return e, nil
+
+	return &BatchEncoder{
+		iceSchema:    iceSchema,
+		arrowSchema:  cached.arrowSchema,
+		protoDesc:    protoDesc,
+		alloc:        bufpool.Default,
+		colCluster:   cached.colCluster,
+		colUID:       cached.colUID,
+		colRV:        cached.colRV,
+		colOp:        cached.colOp,
+		colSynthetic: cached.colSynthetic,
+		colTS:        cached.colTS,
+		protoPlan:    cached.protoPlan,
+	}, nil
 }
 
 // RejectUnknownFields makes Encode return ErrNeedsJSON for protobuf objects with fields that
@@ -122,25 +188,26 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 	}
 	unsettled := false
 
-	// Map top-level field names to builder indices for O(1) lookup.
-	topIdx := make(map[string]int, e.arrowSchema.NumFields())
-	for i := 0; i < e.arrowSchema.NumFields(); i++ {
-		topIdx[e.arrowSchema.Field(i).Name] = i
-	}
+	clusterBldr := rb.Field(e.colCluster).(*array.StringBuilder)
+	uidBldr := rb.Field(e.colUID).(*array.StringBuilder)
+	rvBldr := rb.Field(e.colRV).(*array.Int64Builder)
+	opBldr := rb.Field(e.colOp).(*array.StringBuilder)
+	synBldr := rb.Field(e.colSynthetic).(*array.BooleanBuilder)
+	tsBldr := rb.Field(e.colTS).(*array.TimestampBuilder)
 
 	for row, ev := range events {
 		// 1. Write the 6 required metadata columns.
-		rb.Field(topIdx[kschema.ColCluster]).(*array.StringBuilder).Append(cluster)
-		rb.Field(topIdx[kschema.ColUID]).(*array.StringBuilder).Append(ev.UID)
+		clusterBldr.Append(cluster)
+		uidBldr.Append(ev.UID)
 		var rv int64
 		// Once a stream has opaque versions even numeric-looking tokens
 		// are opaque. Zero sorts ahead of numeric history in live views.
 		if e.opaqueMicros == 0 {
 			rv = batch.OrderedRV(ev.ResourceVersion, e.rvOffset)
 		}
-		rb.Field(topIdx[kschema.ColRV]).(*array.Int64Builder).Append(rv)
-		rb.Field(topIdx[kschema.ColOp]).(*array.StringBuilder).Append(ev.Op)
-		rb.Field(topIdx[kschema.ColSynthetic]).(*array.BooleanBuilder).Append(ev.Synthetic)
+		rvBldr.Append(rv)
+		opBldr.Append(ev.Op)
+		synBldr.Append(ev.Synthetic)
 		ts := syncedTS
 		if rv == 0 {
 			ts = max(ts, arrow.Timestamp(e.opaqueMicros+1))
@@ -148,7 +215,7 @@ func (e *BatchEncoder) Encode(cluster string, syncedAt time.Time, events []batch
 		if rv == 0 {
 			e.opaqueMicros = int64(ts)
 		}
-		rb.Field(topIdx[kschema.ColTS]).(*array.TimestampBuilder).Append(ts)
+		tsBldr.Append(ts)
 
 		// 2. Write Kubernetes object payload columns (all NULL for synthetic DELETED tombstones).
 		isProto := ev.ContentType == batch.ContentTypeProtobuf && e.protoDesc != nil
