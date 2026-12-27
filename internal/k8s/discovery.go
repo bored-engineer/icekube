@@ -76,8 +76,7 @@ func (p *ClusterProbe) SupportsListWatch(gvr schema.GroupVersionResource) (Disco
 }
 
 // ProbeCluster queries a cluster's /version endpoint and runs Kubernetes
-// Aggregated Discovery (falling back to legacy group/resource discovery on
-// older clusters) to determine supported APIs and resources.
+// Aggregated Discovery v2 to determine supported APIs and resources.
 //
 // probeTimeout bounds TCP dial and HTTP response time so clusters with
 // firewall/IP-allowlist drops fail fast with an actionable timeout error.
@@ -131,38 +130,20 @@ func ProbeCluster(ctx context.Context, restCfg *rest.Config, contextName, cluste
 	}
 	probe.Version = ver
 
-	// Prefer Aggregated Discovery (v2) — fetches all groups & resources in 1-2 requests.
+	// Aggregated Discovery (v2) — fetches all groups & resources in 1-2 requests.
 	_, resourcesByGV, failedGVs, err := disc.GroupsAndMaybeResourcesWithContext(ctx)
-	if err != nil && !discovery.IsGroupDiscoveryFailedError(err) {
+	if err != nil {
 		if isTimeoutErr(err) {
 			return nil, fmt.Errorf("aggregated discovery timed out after %s: %w", probeTimeout, err)
 		}
 		return nil, fmt.Errorf("aggregated discovery: %w", err)
 	}
 
-	if resourcesByGV != nil {
-		populateFromResourceMap(probe, resourcesByGV)
-		probe.FailedGroupVersions = failedGVs
-	} else {
-		// Fallback for older clusters that do not serve aggregated discovery.
-		_, lists, err := disc.ServerGroupsAndResourcesWithContext(ctx)
-		var groupErr *discovery.ErrGroupDiscoveryFailed
-		if errors.As(err, &groupErr) {
-			probe.FailedGroupVersions = groupErr.Groups
-		} else if err != nil {
-			return nil, fmt.Errorf("legacy discovery: %w", err)
-		}
-		fallbackMap := make(map[schema.GroupVersion]*metav1.APIResourceList, len(lists))
-		for _, l := range lists {
-			gv, parseErr := schema.ParseGroupVersion(l.GroupVersion)
-			if parseErr != nil {
-				continue
-			}
-			fallbackMap[gv] = l
-		}
-		populateFromResourceMap(probe, fallbackMap)
+	if resourcesByGV == nil {
+		return nil, errors.New("cluster must support Kubernetes Aggregated Discovery v2")
 	}
-
+	populateFromResourceMap(probe, resourcesByGV)
+	probe.FailedGroupVersions = failedGVs
 	return probe, nil
 }
 

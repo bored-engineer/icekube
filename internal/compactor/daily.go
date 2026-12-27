@@ -35,7 +35,7 @@ func timeRange(from, to int64) iceberg.BooleanExpression {
 // missed run is made up for by the next one.
 func (c *clusterCompactor) snapshotDays(ctx context.Context, stats *TableStats) error {
 	store := icebergstore.NewStore(c.cat)
-	store.Configure(icebergstore.Options{MaxCommitAttempts: c.opts.MaxAttempts})
+	store.Configure(icebergstore.Options{MaxCommitAttempts: c.opts.MaxAttempts, CommitTimeout: c.opts.CommitTimeout})
 	today := startOfDay(c.now.Add(-c.opts.CloseGrace))
 	if err := store.CloseDays(ctx, c.ident, today); err != nil {
 		return err
@@ -145,37 +145,122 @@ func writeSnapshot(ctx context.Context, tbl *table.Table, cluster string, from, 
 	if tbl.CurrentSnapshot() == nil || from >= day {
 		return nil, 0, nil
 	}
-	arrowTbl, err := tbl.Scan(table.WithRowFilter(iceberg.NewAnd(
-		iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster), timeRange(from, day),
-	))).ToArrowTable(ctx)
+	// Both passes use the same immutable snapshot. Read the four narrow
+	// columns first, then stream only the winning payloads to the writer.
+	filter := iceberg.NewAnd(iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster), timeRange(from, day))
+	opts := []table.ScanOption{table.WithSnapshotID(tbl.CurrentSnapshot().SnapshotID), table.WithRowFilter(filter), table.WithMaxConcurrency(1), table.WithArrowBatchSize(1024)}
+	keys := tbl.Scan(append(opts, table.WithSelectedFields(schema.ColUID, schema.ColRV, schema.ColTS, schema.ColOp))...)
+	latest, err := icebergstore.LatestVersions(ctx, keys, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("scan: %w", err)
+		return nil, 0, fmt.Errorf("scan snapshot keys: %w", err)
 	}
-	defer arrowTbl.Release()
-	rows, ok := readObjectRows(arrowTbl)
-	if !ok {
-		return nil, 0, errors.New("not a resource table")
-	}
-	var alive []int64
-	for _, i := range rows.latest() {
-		if rows.ops[i] != batch.OpDeleted {
-			alive = append(alive, int64(i))
+	for uid, v := range latest {
+		if v.Op == batch.OpDeleted {
+			delete(latest, uid)
 		}
 	}
-	if len(alive) == 0 {
+	count := int64(len(latest))
+	if count == 0 {
 		return nil, 0, nil
 	}
-	slices.SortFunc(alive, rows.compare)
-	recs, err := takeRecordBatches(ctx, arrowTbl, alive)
+	sc, records, err := tbl.Scan(opts...).ToArrowRecords(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
-	for i, rec := range recs {
-		recs[i] = asSnapshot(rec, day)
-		rec.Release()
+	winners := func(yield func(arrow.RecordBatch, error) bool) {
+		// Sort bounded runs so a large live set never requires a second
+		// full copy in memory. WriteRecords packs runs into target-sized files.
+		var run []arrow.RecordBatch
+		var size uint64
+		release := func() {
+			for _, r := range run {
+				r.Release()
+			}
+			run = nil
+			size = 0
+		}
+		defer release()
+		flush := func() bool {
+			if len(run) == 0 {
+				return true
+			}
+			t := array.NewTableFromRecords(sc, run)
+			defer t.Release()
+			release()
+			indices, err := selectAndSortRows(t, "", false, 0)
+			if err != nil {
+				yield(nil, err)
+				return false
+			}
+			sorted, err := takeRecordBatch(ctx, t, indices)
+			if err != nil {
+				yield(nil, err)
+				return false
+			}
+			return yield(sorted, nil)
+		}
+		for rec, err := range records {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			selected, err := snapshotBatch(ctx, rec, latest, day)
+			rec.Release()
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if selected != nil {
+				run = append(run, selected)
+				for _, c := range selected.Columns() {
+					size += uint64(c.Data().SizeInBytes())
+				}
+				if size >= 32<<20 && !flush() {
+					return
+				}
+			}
+		}
+		if len(latest) != 0 {
+			yield(nil, fmt.Errorf("snapshot missing %d live objects", len(latest)))
+			return
+		}
+		flush()
 	}
-	files, err := writeRecords(ctx, tbl, arrowTbl.Schema(), recs)
-	return files, int64(len(alive)), err
+	var files []iceberg.DataFile
+	for file, err := range table.WriteRecords(ctx, tbl, sc, winners, table.WithMaxWriteWorkers(1)) {
+		if err != nil {
+			return nil, 0, err
+		}
+		files = append(files, file)
+	}
+	return files, count, nil
+}
+
+func snapshotBatch(ctx context.Context, rec arrow.RecordBatch, latest map[string]icebergstore.Version, day int64) (arrow.RecordBatch, error) {
+	col := func(name string) arrow.Array { return rec.Column(rec.Schema().FieldIndices(name)[0]) }
+	uids := col(schema.ColUID).(*array.String)
+	rvs := col(schema.ColRV).(*array.Int64)
+	times := col(schema.ColTS).(*array.Timestamp)
+	ops := col(schema.ColOp).(*array.String)
+	var keep []int64
+	for i := range uids.Len() {
+		uid := uids.Value(i)
+		if v, ok := latest[uid]; ok && v.RV == rvs.Value(i) && v.TS == int64(times.Value(i)) && v.Op == ops.Value(i) {
+			keep = append(keep, int64(i))
+			delete(latest, uid)
+		}
+	}
+	if len(keep) == 0 {
+		return nil, nil
+	}
+	t := array.NewTableFromRecords(rec.Schema(), []arrow.RecordBatch{rec})
+	defer t.Release()
+	selected, err := takeRecordBatch(ctx, t, keep)
+	if err != nil {
+		return nil, err
+	}
+	defer selected.Release()
+	return asSnapshot(selected, day), nil
 }
 
 // asSnapshot returns rec with the __ts, __op and __synthetic of SNAPSHOT rows.

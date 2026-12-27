@@ -62,6 +62,7 @@ type Buffer struct {
 	byUID  map[string]int
 	bytes  int64
 	lastRV string
+	opaque bool
 }
 
 // NewBuffer creates a new micro-batch Buffer.
@@ -78,9 +79,7 @@ func NewBuffer(coalesce bool, maxBytes int64) *Buffer {
 
 // Add inserts an event into the buffer, coalescing by UID if enabled.
 func (b *Buffer) Add(ev Event) {
-	if ev.ResourceVersion != "" {
-		b.lastRV = ev.ResourceVersion
-	}
+	b.SetBookmarkRV(ev.ResourceVersion)
 
 	if b.coalesce && ev.UID != "" {
 		if idx, exists := b.byUID[ev.UID]; exists {
@@ -103,8 +102,12 @@ func (b *Buffer) Add(ev Event) {
 func (b *Buffer) SetBookmarkRV(rv string) {
 	if rv != "" {
 		b.lastRV = rv
+		b.opaque = b.opaque || ParseRV(rv) == 0
 	}
 }
+
+// Opaque survives coalescing, bookmarks and drains.
+func (b *Buffer) Opaque() bool { return b.opaque }
 
 // ShouldFlush reports whether the buffered byte size has reached maxBytes.
 func (b *Buffer) ShouldFlush() bool {

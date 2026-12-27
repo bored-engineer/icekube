@@ -67,6 +67,10 @@ func (e *BatchEncoder) SetRVOffset(offset int64) {
 // the committed checkpoint before retrying an aborted resync).
 func (e *BatchEncoder) SetOpaqueClock(last int64) { e.opaqueMicros = last }
 
+// UseOpaqueOrdering marks a stream opaque even if its first opaque token
+// was a bookmark or list cursor. Zero is reserved for numeric ordering.
+func (e *BatchEncoder) UseOpaqueOrdering() { e.ResumeOpaqueClock(1) }
+
 // ResumeOpaqueClock preserves watch order when resource versions cannot
 // be compared numerically, including across restarts and resync chunks.
 func (e *BatchEncoder) ResumeOpaqueClock(last int64) { e.opaqueMicros = max(e.opaqueMicros, last) }

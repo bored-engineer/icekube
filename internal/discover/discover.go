@@ -145,7 +145,10 @@ func (f *finder) search(ctx context.Context, d config.DiscoveryConfig) result {
 	var all result
 	for i, s := range sources {
 		r := results[i]
-		if len(r.clusters) == 0 && len(r.failed) == 0 && !s.allowEmpty {
+		for _, failed := range r.failed {
+			f.logger.Error("search failed", "source", s.name, "scope", failed.scope.String(), "err", failed.err)
+		}
+		if len(r.clusters) == 0 && !s.allowEmpty && (len(r.searched) > 0 || len(r.failed) == 0) {
 			// Some APIs leave out what the identity may not see.
 			err := errors.New("no clusters found; check the permissions and accountFilter, or set allowEmpty")
 			for _, searched := range r.searched {
@@ -156,10 +159,6 @@ func (f *finder) search(ctx context.Context, d config.DiscoveryConfig) result {
 			}
 			r.searched = nil
 			f.logger.Error("search failed", "source", s.name, "err", err) // once for all scopes
-		} else {
-			for _, failed := range r.failed {
-				f.logger.Error("search failed", "source", s.name, "scope", failed.scope.String(), "err", failed.err)
-			}
 		}
 		f.logger.Info("searched source", "source", s.name, "found", len(r.clusters), "failed", len(r.failed))
 		all.add(r)
@@ -173,6 +172,7 @@ func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi
 	out := clientcmdapi.NewConfig()
 	seen := make(map[string]bool)
 	isEnding := make(map[string]bool)
+	indeterminate := make(map[string]bool)
 	excluded, kept := 0, 0
 	for _, c := range found.clusters {
 		if c.state != usable {
@@ -195,7 +195,9 @@ func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi
 		if selected, err := cfg.MatchCluster(c.name, c.name, entry); err != nil {
 			f.logger.Error("cannot tell whether clusterFilter selects a cluster", "context", c.name, "err", err)
 			found.fail(scope{c.meta.Provider, c.meta.Account, c.meta.Location, c.meta.Name, c.meta.ResourceGroup}, err)
-			seen[c.name] = false // so that it is kept if it was selected before
+			// An exact lookup succeeded, but selection failed at the same scope.
+			indeterminate[c.name] = true
+			seen[c.name] = false
 			continue
 		} else if !selected {
 			excluded++
@@ -220,7 +222,7 @@ func (f *finder) merge(cfg *config.Config, found *result, previous *clientcmdapi
 			continue
 		}
 		meta, _ := cloudauth.MetadataOf(c) // without it, the cluster is kept if anything failed
-		if !isEnding[name] && !found.mayStillExist(meta) {
+		if !indeterminate[name] && !isEnding[name] && !found.mayStillExist(meta) {
 			continue
 		}
 		if selected, err := cfg.MatchCluster(name, old.Cluster, c); err == nil && !selected {

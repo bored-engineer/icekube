@@ -30,3 +30,19 @@ func TestBufferCoalescing(t *testing.T) {
 		t.Fatalf("expected empty buffer after Drain")
 	}
 }
+
+func TestOpaqueCursorSurvivesCoalescing(t *testing.T) {
+	for _, bookmark := range []bool{true, false} {
+		b := NewBuffer(true, 1024)
+		if bookmark {
+			b.SetBookmarkRV("opaque")
+		} else {
+			b.Add(Event{UID: "u", ResourceVersion: "opaque"})
+		}
+		b.Add(Event{UID: "u", ResourceVersion: "10"})
+		b.Drain()
+		if !b.Opaque() || b.LastRV() != "10" {
+			t.Fatalf("lost opaque token, bookmark=%v", bookmark)
+		}
+	}
+}

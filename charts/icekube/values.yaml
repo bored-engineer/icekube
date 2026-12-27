@@ -89,7 +89,7 @@ config:
 
   listPageSize: 500           # objects per request of a full list
   kubeconfigPollInterval: 30s # in addition to file system events
-  reprobeInterval: 10m        # for clusters that lack some of the resources below
+  reprobeInterval: 10m        # refresh Kubernetes version and API discovery
   errorInterval: 15m          # how often an unchanged error is recorded in icekube_errors
   maxStreamBackoff: 30s       # longest wait between attempts to stream a resource
   maxClusterBackoff: 5m       # same, if a cluster times out or rejects the credentials

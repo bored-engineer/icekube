@@ -202,3 +202,31 @@ func TestMissingResourceVersionRejected(t *testing.T) {
 		t.Fatalf("expected error for json watchlist end bookmark missing resourceVersion")
 	}
 }
+
+func TestRejectInconsistentPages(t *testing.T) {
+	for name, second := range map[string]string{
+		"cursor changed":          `{"metadata":{"resourceVersion":"11"},"items":[]}`,
+		"token repeated":          `{"metadata":{"resourceVersion":"10","continue":"again"},"items":[]}`,
+		"missing object revision": `{"metadata":{"resourceVersion":"10"},"items":[{"metadata":{"uid":"a"}}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("continue") == "" {
+					_, _ = w.Write([]byte(`{"metadata":{"resourceVersion":"10","continue":"again"},"items":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(second))
+			}))
+			defer srv.Close()
+			c, err := NewStreamClient(&rest.Config{Host: srv.URL}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			if _, err := c.ListAll(ctx, schema.GroupVersionResource{Version: "v1", Resource: "pods"}, func(batch.Event) error { return nil }); err == nil || ctx.Err() != nil {
+				t.Fatalf("expected validation failure, got %v", err)
+			}
+		})
+	}
+}

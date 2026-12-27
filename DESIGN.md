@@ -94,8 +94,8 @@ Alongside the full Kubernetes object structure (`apiVersion`, `kind`, `metadata`
 Both metadata tables are append-only, partitioned by `(identity(__cluster), day(__ts))`, and automatically maintained by `icekube compact`:
 
 * **`<namespace>.icekube_clusters`**:
-  * Before starting streams on a cluster (and on kubeconfig reload), `icekube` probes `/version` and runs **Kubernetes Aggregated Discovery (v2)** (`GroupsAndMaybeResources`, with legacy discovery fallback), bounded by `probeTimeout` (default `10s`) so IP-restricted firewalls fail fast.
-  * Any configured GVR not supported (or lacking `list`/`watch` verbs) on a cluster is skipped automatically, and missing `kind` values are auto-filled from discovery. While any configured resource is skipped, the cluster is re-probed roughly every 10 minutes so newly installed CRDs (or recovered aggregated APIs) are picked up without a restart.
+  * Before starting streams on a cluster (and on kubeconfig reload), `icekube` probes `/version` and runs **Kubernetes Aggregated Discovery (v2)** (`GroupsAndMaybeResources`), bounded by `probeTimeout` (default `10s`) so IP-restricted firewalls fail fast.
+  * Any configured GVR not supported (or lacking `list`/`watch` verbs) on a cluster is skipped automatically, and missing `kind` values are auto-filled from discovery. Every cluster is re-probed roughly every 10 minutes to discover new CRDs and refresh version and API metadata. A configured kind that conflicts with discovery prevents that stream from running.
   * Appends a row containing `__cluster`, `__ts`, `__owner`, `version` (`major`, `minor`, `gitVersion`, `gitCommit`, `gitTreeState`, `buildDate`, `goVersion`, `compiler`, `platform`), `namedCluster` (full kubeconfig `NamedCluster`: `name`, `cluster: {server, tlsServerName, insecureSkipTLSVerify, certificateAuthority, certificateAuthorityData, proxyURL, disableCompression, minConnectionPoolSize, extensions}`), `apiGroups` (structured groups, versions, resources, kinds, verbs, shortNames), `supportedResources`, and `skippedResources`.
 * **`<namespace>.icekube_errors`**:
   * Records classified probe, stream, and commit failures (`__cluster`, `__ts`, `__owner`, `group`, `version`, `resource`, `kind`, `phase`, `reason`, `httpStatus`, `message`) so missing historical data (e.g., `403 Forbidden` RBAC gaps, `timeout` IP allowlist drops, `401 Unauthorized`) is directly queryable in SQL.
@@ -120,7 +120,7 @@ Both metadata tables are append-only, partitioned by `(identity(__cluster), day(
 * **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `__`-prefixed `snake_case` for injected metadata.
 
 ### 3.5 Multi-Cluster Version Skew & Schema Evolution
-When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`. The hash in the OpenAPI v3 index is compared on every watch reconnect, and a change restarts the stream with the new schema.
+When clusters run different Kubernetes versions (e.g., 1.30 and 1.32), `EnsureTable` runs additive-only **`UnionByNameWith`** schema evolution (with OCC retries) to add new optional columns. Older clusters simply write `NULL` for newer columns; breaking CRD type changes fail fast and log to `icekube_errors`. The worker checks the OpenAPI v3 revision at watch reconnect, before committing an event batch and after each list. On change it projects buffered JSON with the new schema, replays Protobuf from the checkpoint, or discards the staged list and starts again.
 
 ---
 
@@ -297,13 +297,15 @@ icekube compact --config config.yaml \
 * **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints. These are Iceberg snapshots, not the daily ones.
 * **Metadata file cleanup (`--expire-metadata`)**: Every commit, including checkpoint-only ones, leaves the previous `*.metadata.json` file behind. This deletes those older than the given age that are neither current nor in the table's metadata log (the last 100 by default). A file is only deleted if it carries the table's own UUID, so tables sharing a location are safe. Tables with `gc.enabled=false`, compressed metadata files, and metadata stored outside the table's location are left alone. The storage credentials need permission to list and delete.
 
+For upsert tables, partition replacement reads live delete manifests directly. A delete file can outlive every older data file it applied to and disappear from planned scan tasks. Compaction, full resync and cluster removal retire those delete files in the same transaction as the partition replacement. Each compactor catalog load and commit has its own `catalog.commitTimeout` deadline.
+
 ### 8.1 Daily Snapshots
 A CDC log alone needs its whole history to answer what existed at a given time. For `append` tables partitioned by day (unless `dailySnapshot: false`), the compactor therefore writes the state at `D 00:00:00Z` into day `D` of the same table: one row per live object, with the `__rv` and payload of its latest row, `__op = 'SNAPSHOT'`, and `__ts` at midnight. Rows from any snapshot on fully describe everything after it.
 
 A snapshot must not miss rows committed after it was computed, so it is written in this order:
 
 1. **Close**: one commit sets `icekube.closed-before` to the start of `D`, at the earliest an hour (`--close-grace`) after midnight. Streaming commits check it on every attempt, along with their checkpoint, and fail if they contain rows before it; the stream then restarts from its checkpoint and writes them with a current `__ts`. As the commit advances the main branch, which all streaming commits assert, none can slip through.
-2. **Compute**: the now immutable rows since the previous snapshot are reduced to the winner per UID. Only one day is read, however long the history is.
+2. **Compute**: the now immutable rows since the previous snapshot are reduced to the winner per UID. The first pass reads UID, revision, timestamp and operation. The second streams payloads from that same Iceberg snapshot, retaining only winners. Catch-up across expired days can span several days in one pass.
 3. **Publish**: the rows are committed together with `icekube.snapshot.<cluster> = D`, so an interrupted run neither repeats nor skips a day.
 
 Missed days are made up for one by one, except for those already past `--retention`. A cluster without live objects gets the property but no rows.
@@ -311,7 +313,7 @@ Missed days are made up for one by one, except for those already past `--retenti
 Once every cluster has one, `icekube.snapshot-floor` is raised to the earliest of the clusters' latest snapshots. The `_current` view is then redefined to only read rows from that time on, as a constant that every engine can use to skip partitions. One cluster whose snapshots fail holds the floor back, which costs speed but not correctness. Resyncs use the cluster's own latest snapshot.
 
 ### 8.2 Sort Order
-Compacted files and daily snapshots of resource tables are sorted by `(metadata.namespace, metadata.name, __uid, __rv, __ts)`, within each cluster and day:
+Compacted files and individual daily snapshot runs (target 32 MiB) are sorted by `(metadata.namespace, metadata.name, __uid, __rv, __ts)`, within each cluster and day:
 
 * **Name before UID**: UIDs are random, while names share the prefix of their workload. Near-identical replicas become neighbours, whose repeated values Parquet's encodings and zstd remove. The UID then separates objects reusing a name.
 * **`SNAPSHOT` rows are not separated**: each sits next to the same object's changes, which it mostly repeats. Separating them would only let queries for one kind skip row groups in files with several of them (128 MiB each by default).
@@ -324,7 +326,7 @@ Filters on namespace or name can skip more data in large files, those on a singl
 
 ## 9. Observability
 
-Served on `metricsAddr` (default `:9090`) at `/metrics` and `/healthz` using a dedicated Prometheus registry (strictly bounded `O(R)` cardinality—no `cluster`, `host`, or `url` labels, so active series stay flat regardless of cluster count or shard rebalancing; per-cluster diagnostics live in `icekube_clusters`, `icekube_errors`, and structured logs):
+Served on `metricsAddr` (default `:9090`) at `/metrics`, `/healthz` and `/readyz` using a dedicated Prometheus registry (strictly bounded `O(R)` cardinality—no `cluster`, `host`, or `url` labels, so active series stay flat regardless of cluster count or shard rebalancing; per-cluster diagnostics live in `icekube_clusters`, `icekube_errors`, and structured logs):
 
 **Standard Go & Process Collectors**:
 * `go_*` (curated MemStats, goroutines, GC duration, GOMEMLIMIT/GOGC/GOMAXPROCS), `process_*`, `go_build_info`

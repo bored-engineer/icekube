@@ -21,6 +21,8 @@
 
 ## Quick Start
 
+Target clusters must serve Kubernetes Aggregated Discovery v2 and OpenAPI v3.
+
 ### 1. Run Locally
 
 ```bash
@@ -115,7 +117,7 @@ resources:
 
 | Field | Default | Description |
 |---|---|---|
-| `group`, `version`, `resource`, `kind` | — | Kubernetes GVR/GVK to stream (`group: ""` for core v1). |
+| `group`, `version`, `resource`, `kind` | — | Kubernetes GVR/GVK to stream (`group: ""` for core v1). Discovery supplies an omitted kind. A conflicting kind stops that stream and records an error. |
 | `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). Required when two entries would share a table, e.g. two versions of one resource. |
 | `mode` | `append` | `append` (CDC log + auto-created `_current` view) or `upsert` (V2 Equality Deletes). |
 | `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `(day(__ts), identity(__cluster))` vs `identity(__cluster)` only. |
@@ -125,6 +127,8 @@ resources:
 | `flushInterval`, `maxBatchBytes` | global values | When to commit buffered events. |
 | `tableProperties` | — | Take precedence over the global [`tableProperties`](#file-sizes-and-table-properties). |
 
+The worker checks the OpenAPI revision before publishing a list or a batch of changes. A changed schema triggers a fresh projection of buffered JSON or a replay from the committed cursor for Protobuf.
+
 ### Tuning
 
 | Field | Default | Description |
@@ -132,7 +136,7 @@ resources:
 | `listPageSize` | `500` | Objects per request of a full list. Lower it if objects are large or API servers struggle. |
 | `maxStreamBackoff` | `30s` | Longest wait between attempts to stream a resource. |
 | `maxClusterBackoff` | `5m` | Longest wait if a cluster cannot be reached, times out or rejects the credentials. |
-| `reprobeInterval` | `10m` | How often clusters that lack some of the `resources` are checked for them. |
+| `reprobeInterval` | `10m` | How often every cluster is checked for Kubernetes version and API changes. Unchanged probes do not add rows. |
 | `errorInterval` | `15m` | How often an unchanged error is recorded in `icekube_errors`. |
 | `kubeconfigPollInterval` | `30s` | How often the kubeconfig and the files it refers to are checked, in addition to file system events. |
 | `staleGrace` | `10m` | How long requests must have kept failing before `staleTTL` applies. |
@@ -246,7 +250,7 @@ Such an entry cannot also search accounts or regions, but other entries of the s
 - **Failures stay local.** Temporary errors are retried. If an account, region, project, subscription or single cluster still cannot be read, everything else is updated, and the clusters known from before are kept for the part that failed. A cluster is only dropped if a successful search no longer finds it. The job is then marked as failed and logs each `search failed` with its `scope`, so that you can alert on failed jobs. Exclude accounts that are not supposed to work with `accountFilter`.
 - **Google Cloud without the Cloud Asset API:** an entry without `scopes`, `projects` and `clusters` asks the Cloud Resource Manager API for all projects that the identity can see, and lists the clusters of each. Projects where the GKE API is disabled count as having none. This takes a request per project instead of one per 500 clusters, so with thousands of projects, narrow it down with `accountFilter`, e.g. `"folders/123456789" in account.paths && !account.id.startsWith("sys-")` (the latter are Apps Script projects). The identity needs `container.clusters.list` in every selected project that uses GKE.
 - **GKE endpoints:** icekube connects to the [DNS-based endpoint](https://cloud.google.com/kubernetes-engine/docs/concepts/network-isolation) of a cluster if that allows external traffic, and else to its IP address. The former is served by Google, so icekube needs no network connection to private clusters, but it also requires the permission `container.clusters.connect`, which e.g. `roles/container.clusterViewer` has. Without it, every request is denied, even if Kubernetes RBAC allows it. Set `endpoint: dns` or `endpoint: ip` for a source to use only that one; a cluster without it then counts as failed. The choice follows the settings of the cluster, never whether a connection works, and a change restarts its streams.
-- A source without any clusters also counts as failed, unless it sets `allowEmpty: true`. Azure and the project search of Google Cloud hide what an identity may not read instead of failing, so list `subscriptions` or `projects` to keep the clusters of one when access to it is lost.
+- A source returning zero clusters counts as failed even if individual searches also failed, unless it sets `allowEmpty: true`. A filter evaluation error preserves the previously selected entry. Azure and the project search of Google Cloud hide what an identity may not read instead of failing, so list `subscriptions` or `projects` to keep the clusters of one when access to it is lost.
 - **Clusters that are being created or deleted** are not added, and do not count as failed. A known cluster stays in the kubeconfig until it is really gone, as deleting one can take long or fail. Until then, icekube logs errors once its API server stops responding.
 - A cluster that is missing from the kubeconfig for longer than `removalGrace` counts as removed, and all of its objects are marked as deleted. Until then it is streamed as before. If icekube restarts in the meantime, the cluster is no longer streamed, and is only cleaned up once `staleTTL` has passed (never if that is `0s`).
 - [Filters](#selecting-clusters) select which accounts are searched and which clusters are written. A ConfigMap holds up to 1 MiB, enough for roughly 400 to 500 clusters, or fewer if they have many tags.
@@ -477,7 +481,7 @@ icekube compact \
 
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`. A run is stopped after `compactor.activeDeadlineSeconds` (default 6 hours), since one that hangs would block all later ones. Finished tables and clusters are kept, and the next run continues with the rest; raise the limit if your runs take longer.
 
-Rows are sorted by namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `metadata.namespace` and `metadata.name` can also skip more of a large file.
+Compaction sorts rows by namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `metadata.namespace` and `metadata.name` can also skip more of a large file.
 
 ### File Sizes and Table Properties
 
@@ -511,6 +515,8 @@ For `append` tables partitioned by day, each run writes a `SNAPSHOT` row for eve
 
 Filter on `__op != 'SNAPSHOT'` when counting or listing changes. In `_current`, an object that has not changed since the last snapshot shows `__op = 'SNAPSHOT'` and midnight as its `__ts`.
 
+Daily snapshot generation keeps one ordering key per UID and streams the payloads in a second pass. It sorts batches in runs targeting 32 MiB. Total memory also includes the UID index, decoded batches and Parquet buffers.
+
 Run the compactor at least daily, and later than 01:00 UTC: a day is closed one hour after it ends (`--close-grace`). Missed days are made up for by the next run. Until then history is kept longer and queries read more of it, but results stay correct. Only one compactor should run at a time.
 
 With `dailySnapshot: false`, `--retention` removes superseded and deleted rows individually and keeps the latest row of every live object.
@@ -527,7 +533,8 @@ With `dailySnapshot: false`, `--retention` removes superseded and deleted rows i
 ## Observability
 
 Served on `metricsAddr` (default `:9090`):
-- `GET /healthz` — liveness/readiness check (`200 ok`).
+- `GET /healthz` — process liveness check (`200 ok`).
+- `GET /readyz` — returns `200` after reconciliation if the shard is idle or has at least one open watch. Otherwise it returns `503`. Use stream error metrics to detect partial outages.
 - `GET /metrics` — Prometheus metrics from a dedicated registry with strictly bounded `O(resources)` cardinality (no `cluster`, `host`, or `url` labels):
   - **Go & Process**: `go_*`, `process_*`, `go_build_info`
   - **Kubernetes Client**: `rest_client_requests_total`, `rest_client_request_duration_seconds`, `rest_client_rate_limiter_duration_seconds`, `rest_client_request_retries_total`, `rest_client_exec_plugin_call_total`
@@ -540,6 +547,15 @@ Served on `metricsAddr` (default `:9090`):
 ```bash
 go vet ./...
 go test -race ./...
+```
+
+The integration test requires Docker and kind. It creates and deletes a ConfigMap and checks both table modes before and after compaction against an isolated Iceberg REST catalog. Use a disposable cluster with a separate kubeconfig.
+
+```bash
+export ICEKUBE_KIND_CONFIG="$(mktemp -d)/kind.yaml"
+kind create cluster --name icekube-test --kubeconfig "$ICEKUBE_KIND_CONFIG" --wait 120s
+bash integration/run.sh
+kind delete cluster --name icekube-test --kubeconfig "$ICEKUBE_KIND_CONFIG"
 ```
 
 For deep architectural details—including OpenAPI → Iceberg type mapping, Protobuf wire decoding, `410 Gone` diff resyncs, V2 Equality Deletes, and daily snapshot semantics—see [DESIGN.md](DESIGN.md).

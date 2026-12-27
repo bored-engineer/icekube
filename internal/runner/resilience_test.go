@@ -449,7 +449,7 @@ func TestExpiredListIsRetriedWithoutPaging(t *testing.T) {
 			enc := ensurePods(t, store, mode == "append")
 			rc := r.cfg.Resources[0]
 			rc.MaxBatchBytes = 1 // force staging before expiration, then one file per object
-			cp, err := r.resyncFullList(context.Background(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger)
+			cp, err := r.resyncFullList(context.Background(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -531,7 +531,7 @@ func TestStreamsDoNotWaitForProbeRecord(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.startSupportedStreams(ctx, entry, probe, true, map[int]bool{}, &wg, slog.Default())
+		r.startSupportedStreams(ctx, entry, probe, true, map[int]streamWorker{}, &wg, slog.Default())
 	}()
 	for f.watches.Load() == 0 && ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)

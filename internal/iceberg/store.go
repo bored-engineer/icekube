@@ -520,54 +520,18 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 	)
 	ctx, progress, stop := s.watchdog(ctx)
 	defer stop()
-	sc, records, err := scan.ToArrowRecords(ctx)
+	latest, err := LatestVersions(ctx, scan, progress)
 	if err != nil {
-		err = cmp.Or(stalled(ctx), err)
-		return nil, fmt.Errorf("scan live UIDs for %v cluster=%s: %w", ident, cluster, err)
-	}
-
-	type state struct {
-		rv int64
-		ts int64
-		op string
-	}
-	latest := make(map[string]state)
-
-	uidIdx := sc.FieldIndices(schema.ColUID)[0]
-	rvIdx := sc.FieldIndices(schema.ColRV)[0]
-	opIdx := sc.FieldIndices(schema.ColOp)[0]
-	tsIdx := sc.FieldIndices(schema.ColTS)[0]
-	for rec, err := range records {
-		progress()
-		if err != nil {
-			return nil, cmp.Or(stalled(ctx), err)
-		}
-		uidArr := rec.Column(uidIdx).(*array.String)
-		rvArr := rec.Column(rvIdx).(*array.Int64)
-		opArr := rec.Column(opIdx).(*array.String)
-		tsArr := rec.Column(tsIdx).(*array.Timestamp)
-		for row := 0; row < uidArr.Len(); row++ {
-			uid := uidArr.Value(row)
-			rv := rvArr.Value(row)
-			op := opArr.Value(row)
-			ts := int64(tsArr.Value(row))
-			prev, exists := latest[uid]
-			if !exists || Supersedes(rv, ts, op, prev.rv, prev.ts, prev.op) {
-				// Arrow strings alias the record buffers released below.
-				uid = strings.Clone(uid)
-				latest[uid] = state{rv: rv, ts: ts, op: strings.Clone(op)}
-			}
-		}
-		rec.Release()
+		return nil, fmt.Errorf("scan live UIDs for %v cluster=%s: %w", ident, cluster, cmp.Or(stalled(ctx), err))
 	}
 
 	out := &ClusterState{Live: make(map[string]int64, len(latest)), Deleted: make(map[string]int64)}
 	for uid, st := range latest {
-		out.MaxRV = max(out.MaxRV, st.rv)
-		if st.op == batch.OpDeleted {
-			out.Deleted[uid] = st.rv
+		out.MaxRV = max(out.MaxRV, st.RV)
+		if st.Op == batch.OpDeleted {
+			out.Deleted[uid] = st.RV
 		} else {
-			out.Live[uid] = st.rv
+			out.Live[uid] = st.RV
 		}
 	}
 	return out, nil
@@ -675,7 +639,11 @@ func (s *Store) deleteClusterAt(ctx context.Context, observed *table.Table, clus
 		tbl := table.New(ident, loaded.Metadata(), loaded.MetadataLocation(), loaded.FS,
 			&fencedCatalog{CatalogIO: s.cat, check: check, head: snapshotID(loaded)})
 		txn := tbl.NewTransaction()
-		if loaded.CurrentSnapshot() != nil {
+		if loaded.CurrentSnapshot() != nil && loaded.Properties()["icekube.mode"] == "upsert" {
+			if _, err := replaceCluster(ctx, tbl, txn, cluster, nil, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "cluster_removed"}); err != nil {
+				return err
+			}
+		} else if loaded.CurrentSnapshot() != nil {
 			filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
 			if err := txn.Delete(ctx, filter, iceberg.Properties{"icekube.cluster": cluster, "icekube.operation": "cluster_removed"}); err != nil {
 				return fmt.Errorf("stage cluster delete for %v: %w", ident, err)
@@ -736,4 +704,52 @@ func buildEqualityDeleteRecord(cluster string, uids []string) arrow.RecordBatch 
 		ub.Append(uid)
 	}
 	return rb.NewRecordBatch()
+}
+
+// Version identifies the winning row of a UID within a cluster.
+type Version struct {
+	RV int64
+	TS int64
+	Op string
+}
+
+// LatestVersions retains only ordering keys, never the Arrow payload buffers.
+// The scan must cover a single cluster.
+func LatestVersions(ctx context.Context, scan *table.Scan, progress func()) (map[string]Version, error) {
+	sc, records, err := scan.ToArrowRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	latest := make(map[string]Version)
+	uidIdx := sc.FieldIndices(schema.ColUID)[0]
+	rvIdx := sc.FieldIndices(schema.ColRV)[0]
+	opIdx := sc.FieldIndices(schema.ColOp)[0]
+	tsIdx := sc.FieldIndices(schema.ColTS)[0]
+	for rec, err := range records {
+		if progress != nil {
+			progress()
+		}
+		if err != nil {
+			return nil, err
+		}
+		uidArr := rec.Column(uidIdx).(*array.String)
+		rvArr := rec.Column(rvIdx).(*array.Int64)
+		opArr := rec.Column(opIdx).(*array.String)
+		tsArr := rec.Column(tsIdx).(*array.Timestamp)
+		for row := 0; row < uidArr.Len(); row++ {
+			uid := uidArr.Value(row)
+			rv := rvArr.Value(row)
+			op := opArr.Value(row)
+			ts := int64(tsArr.Value(row))
+			prev, exists := latest[uid]
+			if !exists || Supersedes(rv, ts, op, prev.RV, prev.TS, prev.Op) {
+				// Arrow strings alias the record buffers released below.
+				uid = strings.Clone(uid)
+				latest[uid] = Version{RV: rv, TS: ts, Op: strings.Clone(op)}
+			}
+		}
+		rec.Release()
+	}
+
+	return latest, ctx.Err()
 }

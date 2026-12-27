@@ -43,7 +43,8 @@ func TestProbeOmitsProxyCredentials(t *testing.T) {
 			_, _ = w.Write([]byte(`{"gitVersion":"v1.33.0"}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"kind":"APIGroupList","groups":[]}`))
+		w.Header().Set("Content-Type", "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList")
+		_, _ = w.Write([]byte(`{"apiVersion":"apidiscovery.k8s.io/v2","kind":"APIGroupDiscoveryList","items":[]}`))
 	}))
 	defer srv.Close()
 	raw := &clientcmdapi.Cluster{ProxyURL: "http://user:secret@proxy:3128"}
@@ -56,5 +57,27 @@ func TestProbeOmitsProxyCredentials(t *testing.T) {
 	}
 	if !strings.Contains(raw.ProxyURL, "secret") {
 		t.Fatal("the cluster's own configuration was modified")
+	}
+}
+
+func TestProbeRequiresAggregatedDiscovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/version":
+			_, _ = w.Write([]byte(`{"gitVersion":"v1.33.0"}`))
+		case "/api":
+			_, _ = w.Write([]byte(`{"kind":"APIVersions","versions":["v1"]}`))
+		case "/apis":
+			_, _ = w.Write([]byte(`{"kind":"APIGroupList","groups":[]}`))
+		default:
+			t.Errorf("unexpected discovery request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	_, err := ProbeCluster(t.Context(), &rest.Config{Host: srv.URL}, "c", "c", nil, time.Second)
+	if err == nil || !strings.Contains(err.Error(), "Aggregated Discovery v2") {
+		t.Fatalf("expected aggregated discovery requirement, got %v", err)
 	}
 }

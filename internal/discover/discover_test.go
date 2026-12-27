@@ -964,7 +964,7 @@ func TestAKSTenants(t *testing.T) {
 		}
 	}
 	// Azure has clusters with the same name in different resource groups.
-	const twoGroups = "discovery: {aks: [{tenantID: a, clusters: [/subscriptions/S1/resourceGroups/x/providers/Microsoft.ContainerService/managedClusters/Main, " +
+	const twoGroups = "discovery: {aks: [{tenantID: a, allowEmpty: true, clusters: [/subscriptions/S1/resourceGroups/x/providers/Microsoft.ContainerService/managedClusters/Main, " +
 		"/subscriptions/S1/resourceGroups/y/providers/Microsoft.ContainerService/managedClusters/Main]}]}"
 	listedPath := filepath.Join(t.TempDir(), "kubeconfig")
 	for _, tc := range []struct {

@@ -212,9 +212,22 @@ type jsonStatusObject struct {
 	Status string `json:"status"`
 }
 
+// An invalid item must abort the entire staged list or watch before its cursor
+// can advance. Bookmarks carry only a cursor and bypass this check.
+func checkedItems(deliver func(batch.Event) error) func(batch.Event) error {
+	return func(ev batch.Event) error {
+		if ev.UID == "" || ev.ResourceVersion == "" {
+			return fmt.Errorf("%s object missing metadata.uid or metadata.resourceVersion", ev.Op)
+		}
+		return deliver(ev)
+	}
+}
+
 // ListAll performs a paginated List of gvr, streaming each live object to onItem
 // and returning the consistent snapshot resourceVersion from ListMeta.
 func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, error) {
+	onItem = checkedItems(onItem)
+	seen := make(map[string]bool)
 	var (
 		continueToken string
 		listRV        string
@@ -239,7 +252,13 @@ func (c *StreamClient) ListAll(ctx context.Context, gvr schema.GroupVersionResou
 		}
 		if listRV == "" {
 			listRV = rv
+		} else if rv != listRV {
+			return "", fmt.Errorf("list %s changed resourceVersion between pages: %q to %q", gvr.Resource, listRV, rv)
 		}
+		if seen[nextCont] {
+			return "", fmt.Errorf("list %s repeated a continuation token", gvr.Resource)
+		}
+		seen[nextCont] = true
 		continueToken = nextCont
 		if continueToken == "" {
 			break
@@ -485,6 +504,7 @@ var ErrWatchListIncomplete = errors.New("initial watch did not complete")
 // The stream is aborted if the server sends nothing for listPageTimeout, so a
 // half-open connection cannot block the caller forever.
 func (c *StreamClient) WatchList(ctx context.Context, gvr schema.GroupVersionResource, onItem func(batch.Event) error) (string, bool, error) {
+	onItem = checkedItems(onItem)
 	if c.skipWatchList {
 		return "", false, nil
 	}
@@ -766,6 +786,7 @@ func (c *StreamClient) WatchFrom(
 	}
 	// Callback errors must be reported even if the deadline passes meanwhile.
 	var callbackErr error
+	onEvent = checkedItems(onEvent)
 	wrappedEvent := func(ev batch.Event) error {
 		callbackErr = onEvent(ev)
 		return callbackErr

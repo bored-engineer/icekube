@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -122,9 +121,9 @@ func loadStore(ctx context.Context, cfg *config.Config) (*icebergstore.Store, er
 }
 
 // Validate the entire plan before any retention or expiration can run.
-func validateCompactTargets(ctx context.Context, cat catalog.Catalog, cfg *config.Config) error {
+func validateCompactTargets(ctx context.Context, store *icebergstore.Store, cfg *config.Config) error {
 	for _, rc := range cfg.Resources {
-		tbl, err := cat.LoadTable(ctx, rc.EffectiveTableIdent(cfg.Catalog.Namespace))
+		tbl, err := store.LoadTable(ctx, rc.EffectiveTableIdent(cfg.Catalog.Namespace))
 		if icebergstore.IsNotFound(err) {
 			continue
 		}
@@ -177,11 +176,12 @@ func runCompact(args []string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 
-	if err := validateCompactTargets(ctx, store.Catalog(), cfg); err != nil {
+	if err := validateCompactTargets(ctx, store, cfg); err != nil {
 		logger.Error("invalid compaction targets", "err", err)
 		os.Exit(1)
 	}
 	opts := compactor.Options{
+		CommitTimeout:            cfg.Catalog.CommitTimeout,
 		Retention:                *retention,
 		CloseGrace:               *closeGrace,
 		MaxAttempts:              *maxAttempts,
@@ -256,7 +256,7 @@ func runCompact(args []string, logger *slog.Logger) {
 // refreshView lets the current-state view skip days made redundant by new daily
 // snapshots. The view stays correct without this, only slower.
 func refreshView(ctx context.Context, store *icebergstore.Store, ident table.Identifier, logger *slog.Logger) {
-	tbl, err := store.Catalog().LoadTable(ctx, ident)
+	tbl, err := store.LoadTable(ctx, ident)
 	if icebergstore.IsNotFound(err) {
 		return
 	}
@@ -294,7 +294,15 @@ func runStream(args []string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 
+	r := runner.New(cfg, store, logger)
 	mux := http.NewServeMux()
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !r.Ready() {
+			http.Error(w, "waiting for stream assignment or a healthy watch", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.Handle("/metrics", metrics.Handler())
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -316,8 +324,6 @@ func runStream(args []string, logger *slog.Logger) {
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
-
-	r := runner.New(cfg, store, logger)
 
 	// Wire SIGHUP to trigger immediate kubeconfig reload.
 	reloadCh := make(chan struct{}, 1)

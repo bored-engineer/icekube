@@ -29,6 +29,8 @@ import (
 
 // Options configures file compaction, safe historical row pruning, and snapshot expiration.
 type Options struct {
+	// CommitTimeout bounds each catalog load and commit.
+	CommitTimeout time.Duration
 	// Retention specifies how long historical (superseded or DELETED) rows are kept.
 	// When > 0, superseded rows and DELETED tombstones older than Now-Retention are pruned,
 	// while the latest row for every currently-live (__op != 'DELETED') object is ALWAYS kept.
@@ -99,6 +101,10 @@ type TableStats struct {
 // conflicting rewrites are retried, and a cluster that still cannot be compacted
 // is reported in the returned error after all others have been processed.
 func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifier, opts Options) (*TableStats, error) {
+	if opts.CommitTimeout <= 0 {
+		opts.CommitTimeout = icebergstore.DefaultCommitTimeout
+	}
+	cat = deadlineCatalog{cat, opts.CommitTimeout}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -323,6 +329,12 @@ func (c *clusterCompactor) compact(ctx context.Context, cluster string, stats *T
 		}
 		oldFiles := uniqueDataFiles(tasks)
 		oldDeleteFiles := uniqueDeleteFiles(tasks)
+		if tbl.Properties()["icekube.mode"] == "upsert" {
+			oldDeleteFiles, err = icebergstore.ClusterDeletes(ctx, tbl, cluster)
+			if err != nil {
+				return fmt.Errorf("list partition deletes: %w", err)
+			}
+		}
 
 		inputs := filePaths(oldFiles, oldDeleteFiles)
 		if pending == nil || !maps.Equal(pending.inputs, inputs) {
@@ -479,6 +491,9 @@ func (c *clusterCompactor) rewrite(
 	stats *TableStats,
 ) (*rewrite, error) {
 	if len(oldFiles) == 0 {
+		if len(oldDeleteFiles) > 0 {
+			return &rewrite{}, nil
+		}
 		return nil, nil
 	}
 	fileKeys, byDay, perPartition := groupByPartition(tbl.Spec(), oldFiles)

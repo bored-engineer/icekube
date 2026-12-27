@@ -77,3 +77,20 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: icekube-ci
+      - name: Verify Kubernetes list and watch against Iceberg REST
+        run: |
+          export ICEKUBE_KIND_CONFIG="$RUNNER_TEMP/kind.yaml"
+          kind get kubeconfig --name icekube-ci > "$ICEKUBE_KIND_CONFIG"
+          bash integration/run.sh

@@ -99,30 +99,11 @@ func (s *Stage) Commit(ctx context.Context, cluster string, prev *Checkpoint, ne
 				return fmt.Errorf("upsert requires identity cluster partitioning")
 			}
 			if tbl.CurrentSnapshot() != nil {
-				filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
-				tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(ctx)
+				replaced, err := replaceCluster(ctx, tbl, txn, cluster, s.files, props)
 				if err != nil {
 					return err
 				}
-				var old, deletes []iceberg.DataFile
-				seen := map[string]bool{}
-				add := func(dst *[]iceberg.DataFile, files ...iceberg.DataFile) {
-					for _, f := range files {
-						if !seen[f.FilePath()] {
-							seen[f.FilePath()] = true
-							*dst = append(*dst, f)
-						}
-					}
-				}
-				for _, task := range tasks {
-					add(&old, task.File)
-					add(&deletes, task.DeleteFiles...)
-					add(&deletes, task.EqualityDeleteFiles...)
-				}
-				if len(old) > 0 {
-					if err := txn.ReplaceFiles(ctx, old, s.files, deletes, props); err != nil {
-						return err
-					}
+				if replaced {
 					s.attempted = true
 					return nil
 				}
@@ -152,4 +133,78 @@ func (s *Stage) Commit(ctx context.Context, cluster string, prev *Checkpoint, ne
 // have IDs.
 func addNewFiles(ctx context.Context, txn *table.Transaction, files []iceberg.DataFile, props iceberg.Properties) error {
 	return txn.AddDataFiles(ctx, files, props, table.WithoutDuplicateCheck(), table.WithoutAutoNameMapping())
+}
+
+// replaceCluster also handles partitions with nothing left but delete files.
+func replaceCluster(ctx context.Context, tbl *table.Table, txn *table.Transaction, cluster string, files []iceberg.DataFile, props iceberg.Properties) (bool, error) {
+	if cluster == "" {
+		return false, fmt.Errorf("cannot replace a cluster without a name")
+	}
+	filter := iceberg.EqualTo(iceberg.Reference(schema.ColCluster), cluster)
+	tasks, err := tbl.Scan(table.WithRowFilter(filter)).PlanFiles(ctx)
+	if err != nil {
+		return false, err
+	}
+	deletes, err := ClusterDeletes(ctx, tbl, cluster)
+	if err != nil {
+		return false, err
+	}
+	var old []iceberg.DataFile
+	seen := map[string]bool{}
+	for _, task := range tasks {
+		if path := task.File.FilePath(); !seen[path] {
+			seen[path] = true
+			old = append(old, task.File)
+		}
+	}
+	if len(old)+len(deletes) > 0 {
+		if err := txn.ReplaceFiles(ctx, old, files, deletes, props); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// ClusterDeletes returns all live delete files in an identity-partitioned
+// upsert partition. Scan tasks only include deletes applicable to older data.
+// Callers must replace the entire partition against this exact snapshot.
+func ClusterDeletes(ctx context.Context, tbl *table.Table, cluster string) ([]iceberg.DataFile, error) {
+	if err := ValidateTableMode(tbl, "upsert", false); err != nil {
+		return nil, err
+	}
+	snap := tbl.CurrentSnapshot()
+	if snap == nil {
+		return nil, nil
+	}
+	fs, err := tbl.FS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	manifests, err := snap.Manifests(ctx, fs)
+	if err != nil {
+		return nil, err
+	}
+	var deletes []iceberg.DataFile
+	spec := tbl.Spec()
+	field := spec.Field(0).FieldID
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		for entry, err := range m.Entries(ctx, fs, true) {
+			if err != nil {
+				return nil, err
+			}
+			file := entry.DataFile()
+			owner, ok := file.Partition()[field].(string)
+			if !ok || int(file.SpecID()) != spec.ID() {
+				return nil, fmt.Errorf("unexpected partition for delete file %s", file.FilePath())
+			}
+			if owner == cluster || cluster == "" {
+				deletes = append(deletes, file)
+			}
+		}
+	}
+	return deletes, nil
 }
