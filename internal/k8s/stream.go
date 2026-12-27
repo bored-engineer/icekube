@@ -16,6 +16,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 
@@ -73,7 +74,22 @@ type HTTPError struct {
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Operation, e.Resource, e.StatusCode, e.Body)
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Operation, e.Resource, e.StatusCode, statusMessage(e.Body))
+}
+
+// statusMessage returns the message of a Protobuf-encoded Status, which would
+// otherwise end up as binary in logs and icekube_errors, or else body as is.
+func statusMessage(body string) string {
+	raw, ok := strings.CutPrefix(body, "k8s\x00")
+	if !ok {
+		return body
+	}
+	var envelope runtime.Unknown
+	var status metav1.Status
+	if envelope.Unmarshal([]byte(raw)) != nil || status.Unmarshal(envelope.Raw) != nil || status.Message == "" {
+		return body
+	}
+	return status.Message
 }
 
 // StreamClient performs stateless, Protobuf-first List and Watch calls directly
