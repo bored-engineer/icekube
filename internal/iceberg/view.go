@@ -148,27 +148,29 @@ func CurrentStateViewSQL(sourceTable table.Identifier, viewName string) string {
 
 // EnsureCurrentStateView creates the matching Iceberg View (<namespace>.<table>_current)
 // in the catalog if the catalog supports Iceberg Views, or replaces its definition
-// when it no longer matches tblSchema (e.g. after additive schema evolution) or
+// when it no longer matches the table schema (e.g. after additive schema evolution) or
 // newer daily snapshots allow it to skip more days.
 // Views not created by icekube are left untouched. If the catalog does not
 // implement catalog.ViewCatalog, it is a no-op.
-func (s *Store) EnsureCurrentStateView(ctx context.Context, sourceTable table.Identifier, tblSchema *iceberg.Schema) error {
+func (s *Store) EnsureCurrentStateView(ctx context.Context, source *table.Table) error {
+	sourceTable := source.Identifier()
+	s = s.Bind(source)
 	vc, ok := catalog.As[catalog.ViewCatalog](s.cat)
 	if !ok {
 		return nil
 	}
 	return s.limited(ctx, fmt.Sprintf("update of view %v", CurrentStateViewIdent(sourceTable)), func(ctx context.Context) error {
-		return s.ensureCurrentStateView(ctx, vc, sourceTable, tblSchema)
+		return s.ensureCurrentStateView(ctx, vc, sourceTable)
 	})
 }
 
-func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatalog, sourceTable table.Identifier, tblSchema *iceberg.Schema) error {
-
-	var floor int64
-	if tbl, loadErr := s.cat.LoadTable(ctx, sourceTable); loadErr == nil {
-		tblSchema = tbl.Schema()
-		floor, _ = SnapshotFloor(tbl)
+func (s *Store) ensureCurrentStateView(ctx context.Context, vc catalog.ViewCatalog, sourceTable table.Identifier) error {
+	tbl, loadErr := s.cat.LoadTable(ctx, sourceTable)
+	if loadErr != nil {
+		return fmt.Errorf("load table %v for view: %w", sourceTable, loadErr)
 	}
+	tblSchema := tbl.Schema()
+	floor, _ := SnapshotFloor(tbl)
 	viewIdent := CurrentStateViewIdent(sourceTable)
 	ver, err := currentStateViewVersion(1, tblSchema.ID, sourceTable, tblSchema, floor)
 	if err != nil {
@@ -242,7 +244,8 @@ func updateCurrentStateView(
 		return fmt.Errorf("load view %v: %w", viewIdent, err)
 	}
 	cur := existing.CurrentVersion()
-	upToDate := len(cur.Representations) == len(viewDialects) && !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
+	sameSchema := existing.CurrentSchema().Equals(tblSchema)
+	upToDate := sameSchema && len(cur.Representations) == len(viewDialects) && !slices.ContainsFunc(cur.Representations, func(r view.Representation) bool {
 		return r.SQL != currentStateSelectSQL(r.Dialect, sourceTable, tblSchema, floor)
 	})
 	if upToDate || cur.Summary[viewEngineKey] != viewEngineName {
@@ -251,7 +254,7 @@ func updateCurrentStateView(
 
 	var updates []view.Update
 	schemaID := cur.SchemaID
-	if !existing.CurrentSchema().Equals(tblSchema) {
+	if !sameSchema {
 		updates = append(updates, view.NewAddSchemaUpdate(tblSchema))
 		schemaID = view.LastAddedID
 	}

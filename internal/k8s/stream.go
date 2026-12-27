@@ -227,11 +227,26 @@ type jsonWatchEvent struct {
 	Object json.RawMessage `json:"object"`
 }
 
-type jsonStatusObject struct {
-	Kind   string `json:"kind"`
-	Code   int    `json:"code"`
-	Reason string `json:"reason"`
-	Status string `json:"status"`
+// Decode the whole status before trusting its code. Both decoders can
+// populate Code before encountering an invalid field later in the frame.
+func watchError(operation string, raw []byte, protobuf bool) error {
+	var st metav1.Status
+	var err error
+	if protobuf {
+		err = st.Unmarshal(raw)
+	} else {
+		err = json.Unmarshal(raw, &st)
+	}
+	if err != nil {
+		return fmt.Errorf("decode %s error status: %w", operation, err)
+	}
+	if st.Code == http.StatusGone || st.Reason == metav1.StatusReasonExpired {
+		return ErrGone
+	}
+	if st.Code < 400 || st.Code > 599 {
+		return fmt.Errorf("%s error with invalid status code %d: %s", operation, st.Code, st.Message)
+	}
+	return &HTTPError{Operation: operation, Resource: "event", StatusCode: int(st.Code), Body: st.Message}
 }
 
 // An invalid item must abort the entire staged list or watch before its cursor
@@ -691,11 +706,7 @@ func readProtoWatchList(r io.Reader, onItem func(batch.Event) error) (string, er
 
 		switch we.Type {
 		case "ERROR":
-			var st metav1.Status
-			if err := st.Unmarshal(inner); err == nil && (st.Code == http.StatusGone || st.Reason == metav1.StatusReasonExpired) {
-				return "", ErrGone
-			}
-			return "", &HTTPError{Operation: "watchlist", Resource: "event", StatusCode: int(st.Code), Body: st.Message}
+			return "", watchError("watchlist", inner, true)
 		case "BOOKMARK":
 			var partial metav1.PartialObjectMetadata
 			if err := partial.Unmarshal(inner); err == nil {
@@ -735,11 +746,7 @@ func readJSONWatchList(r io.Reader, onItem func(batch.Event) error) (string, err
 		}
 		switch we.Type {
 		case "ERROR":
-			var st jsonStatusObject
-			if err := json.Unmarshal(we.Object, &st); err == nil && (st.Code == http.StatusGone || st.Reason == "Expired") {
-				return "", ErrGone
-			}
-			return "", &HTTPError{Operation: "watchlist", Resource: "event", StatusCode: int(st.Code), Body: string(we.Object)}
+			return "", watchError("watchlist", we.Object, false)
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
 			if err := json.Unmarshal(we.Object, &hdr); err != nil {
@@ -890,12 +897,7 @@ func readProtoWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookma
 
 		switch we.Type {
 		case "ERROR":
-			var st metav1.Status
-			if err := st.Unmarshal(inner); err == nil && (st.Code == http.StatusGone || st.Reason == metav1.StatusReasonExpired) {
-				return ErrGone
-			}
-			return &HTTPError{Operation: "watch", Resource: "event", StatusCode: int(st.Code), Body: st.Message}
-
+			return watchError("watch", inner, true)
 		case "BOOKMARK":
 			_, rv, err := encoder.ExtractObjectMetaFromProto(inner)
 			if err != nil {
@@ -937,12 +939,7 @@ func readJSONWatchStream(r io.Reader, onEvent func(batch.Event) error, onBookmar
 
 		switch we.Type {
 		case "ERROR":
-			var st jsonStatusObject
-			if err := json.Unmarshal(we.Object, &st); err == nil && (st.Code == http.StatusGone || st.Reason == "Expired") {
-				return ErrGone
-			}
-			return &HTTPError{Operation: "watch", Resource: "event", StatusCode: int(st.Code), Body: string(we.Object)}
-
+			return watchError("watch", we.Object, false)
 		case "BOOKMARK":
 			var hdr jsonMetaHeader
 			if err := json.Unmarshal(we.Object, &hdr); err != nil {

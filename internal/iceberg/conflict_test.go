@@ -200,7 +200,7 @@ func TestEnsureCurrentStateViewFollowsSchema(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EnsureTable: %v", err)
 		}
-		if err := store.EnsureCurrentStateView(ctx, ident, tbl.Schema()); err != nil {
+		if err := store.EnsureCurrentStateView(ctx, tbl); err != nil {
 			t.Fatalf("EnsureCurrentStateView: %v", err)
 		}
 		v, err := views.LoadView(ctx, CurrentStateViewIdent(ident))

@@ -61,6 +61,9 @@ type Runner struct {
 	staleGrace time.Duration
 	mu         sync.Mutex // guards clusters; held for the whole of a reconcile
 	clusters   map[string]*activeCluster
+	// membership tracks all configured names. The value remembers whether
+	// this shard served the cluster, even after handing it off.
+	membership map[string]bool
 	// removed holds clusters gone from the kubeconfig that still have objects to
 	// tombstone (guarded by mu). Without staleTTL nothing else would retry them.
 	removed           map[string]bool
@@ -265,7 +268,7 @@ func (r *Runner) reconcileLoop(ctx context.Context) {
 		if all == nil {
 			continue
 		}
-		r.reconcileClusters(workCtx, all, peers)
+		r.reconcileSnapshot(workCtx, all, names, peers)
 		if sweep || !swept {
 			swept = true
 			r.sweepOrphanedClusters(workCtx, names, peers)
@@ -325,7 +328,7 @@ func (r *Runner) isStale(cp *icebergstore.Checkpoint) bool {
 		time.Since(cp.UpdatedAt) >= r.cfg.StaleTTL
 }
 
-func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]config.ClusterEntry, peers []string) {
+func (r *Runner) reconcileSnapshot(parentCtx context.Context, all map[string]config.ClusterEntry, names map[string]bool, peers []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -338,12 +341,28 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 		}
 	}
 
+	// A removal can arrive after the previous owner stopped and before
+	// the next owner starts. Compare full snapshots, including unresolved
+	// contexts, independently of the worker set.
+	for name, served := range r.membership {
+		if !names[name] && (served || shard.Owner(name, peers) == self) {
+			r.removed[name] = true
+		}
+	}
+	next := make(map[string]bool, len(names))
+	for name := range names {
+		_, wasRunning := r.clusters[name]
+		_, assigned := desired[name]
+		next[name] = r.membership[name] || wasRunning || assigned
+	}
+	r.membership = next
+
 	// Stop removed or modified clusters, canceling all before waiting for any.
 	var stopping []string
 	for name, act := range r.clusters {
 		entry, stillDesired := desired[name]
 		if !stillDesired || entry.Fingerprint != act.fingerprint || (act.ctx != nil && act.ctx.Err() != nil) {
-			_, stillInKubeconfig := all[name]
+			stillInKubeconfig := names[name]
 			r.logger.Info("stopping cluster workers",
 				"cluster", name,
 				"removed_from_kubeconfig", !stillInKubeconfig,
@@ -364,7 +383,7 @@ func (r *Runner) reconcileClusters(parentCtx context.Context, all map[string]con
 	// For clusters actually removed from kubeconfig (not merely rebalanced to another shard),
 	// synthesize DELETED tombstones (__synthetic=true) for all remaining live objects.
 	for name := range r.removed {
-		if _, returned := all[name]; returned {
+		if names[name] {
 			delete(r.removed, name)
 			continue
 		}
@@ -493,8 +512,9 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 	if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
 		return fmt.Errorf("refusing cluster cleanup: %w", err)
 	}
+	store := r.store.Bind(tbl)
 	if rc.IsUpsert() {
-		if err := r.store.DeleteClusterAt(ctx, tbl, cluster); icebergstore.IsNotFound(err) {
+		if err := store.DeleteClusterAt(ctx, tbl, cluster); icebergstore.IsNotFound(err) {
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("delete cluster partition: %w", err)
@@ -503,7 +523,7 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		log.Info("deleted cluster partition from upsert table", "table", ident)
 		return nil
 	}
-	live, err := r.store.ScanLiveUIDs(ctx, ident, cluster)
+	live, err := store.ScanLiveUIDs(ctx, ident, cluster)
 	if err != nil {
 		return fmt.Errorf("scan live UIDs for tombstoning in %v: %w", ident, err)
 	}
@@ -519,7 +539,7 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 	if len(live) == 0 {
 		if prevCP != nil && !prevCP.Retired {
 			// Nothing to delete, but reset the checkpoint so this is not repeated.
-			if _, err := r.store.AppendWithCheckpoint(ctx, ident, cluster, nil, prevCP, nextCP); err != nil {
+			if _, err := store.AppendWithCheckpoint(ctx, ident, cluster, nil, prevCP, nextCP); err != nil {
 				return fmt.Errorf("reset checkpoint in %v: %w", ident, err)
 			}
 		}
@@ -552,7 +572,7 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 	}
 
 	nextCP.OpaqueMicros = enc.OpaqueClock()
-	_, commitErr := r.store.AppendWithCheckpoint(ctx, ident, cluster, []arrow.RecordBatch{rec}, prevCP, nextCP)
+	_, commitErr := store.AppendWithCheckpoint(ctx, ident, cluster, []arrow.RecordBatch{rec}, prevCP, nextCP)
 	rec.Release()
 	if commitErr != nil {
 		return fmt.Errorf("commit synthetic DELETED tombstones to %v: %w", ident, commitErr)
@@ -607,6 +627,23 @@ func jitteredBackoff(base time.Duration) time.Duration {
 	return base + time.Duration(delta)
 }
 
+// Cluster reachability has its own grace period. A stream retry can fail
+// before it reaches the watch endpoint, for example while loading OpenAPI.
+func (r *Runner) probeCluster(ctx context.Context, entry config.ClusterEntry) (*k8s.ClusterProbe, error) {
+	probe, err := k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
+	key := config.ResourceConfig{}
+	if err == nil {
+		r.clearError(entry.Name, key)
+		r.markHealthy(entry.Name, key)
+	} else if ctx.Err() == nil {
+		r.recordErrorIfNeeded(ctx, entry.Name, key, "probe", err)
+		if r.sourceStale(entry.Name, key, err) {
+			r.enforceStaleTTL(ctx, entry.Name, r.cfg.Resources)
+		}
+	}
+	return probe, err
+}
+
 // runCluster streams a cluster until ctx is done. Entries received from updates only
 // differ in metadata, which is recorded without restarting any stream.
 func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, updates <-chan config.ClusterEntry, done chan struct{}) {
@@ -628,10 +665,8 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			return
 		}
 		var err error
-		probe, err = k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
+		probe, err = r.probeCluster(ctx, entry)
 		if err == nil {
-			r.clearError(entry.Name, config.ResourceConfig{})
-			r.markHealthy(entry.Name, config.ResourceConfig{})
 			break
 		}
 		reason, httpStatus := classifyError(err)
@@ -639,10 +674,6 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			backoff = max(backoff, min(2*time.Minute, maxBackoff))
 		}
 		log.Error("cluster probe failed; retrying", "err", err, "reason", reason, "http_status", httpStatus, "backoff", backoff)
-		r.recordErrorIfNeeded(ctx, entry.Name, config.ResourceConfig{}, "probe", err)
-		if r.sourceStale(entry.Name, config.ResourceConfig{}, err) {
-			r.enforceStaleTTL(ctx, entry.Name, r.cfg.Resources)
-		}
 		select {
 		case <-ctx.Done():
 			return
@@ -669,7 +700,7 @@ func (r *Runner) runCluster(ctx context.Context, entry config.ClusterEntry, upda
 			updated = true
 		case <-retry:
 		}
-		next, err := k8s.ProbeCluster(ctx, entry.RestConfig, entry.Name, entry.ClusterName, entry.RawCluster, r.cfg.ProbeTimeout)
+		next, err := r.probeCluster(ctx, entry)
 		if err != nil {
 			log.Warn("cluster re-probe failed; retrying", "err", err)
 			continue
@@ -729,13 +760,30 @@ func (r *Runner) startSupportedStreams(
 		}
 		if !ok {
 			skippedNames = append(skippedNames, gvrStr)
-			if !running {
-				log.Info("skipping unsupported resource on cluster", "gvr", gvrStr)
-				if _, inconclusive := probe.FailedGroupVersions[gvr.GroupVersion()]; !inconclusive && r.failingPersistently(entry.Name, resCfg) {
-					unserved = append(unserved, resCfg)
+			// A failed group or a change in advertised verbs is not evidence
+			// that the resource was removed. Preserve any running watch.
+			_, failed := probe.FailedGroupVersions[gvr.GroupVersion()]
+			_, present := probe.Resources[gvr]
+			if failed || present {
+				if !running {
+					r.markHealthy(entry.Name, resCfg)
 				}
+				continue
+			}
+			if running {
+				worker.cancel()
+				<-worker.done
+				delete(started, i)
+				// Start the absence window only after the stream has stopped.
+				r.markHealthy(entry.Name, resCfg)
+			}
+			if r.failingPersistently(entry.Name, resCfg) {
+				unserved = append(unserved, resCfg)
 			}
 			continue
+		}
+		if !running {
+			r.markHealthy(entry.Name, resCfg)
 		}
 		supportedNames = append(supportedNames, gvrStr)
 		if running {

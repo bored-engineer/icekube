@@ -120,21 +120,42 @@ func loadStore(ctx context.Context, cfg *config.Config) (*icebergstore.Store, er
 	return store, nil
 }
 
-// Validate the entire plan before any retention or expiration can run.
-func validateCompactTargets(ctx context.Context, store *icebergstore.Store, cfg *config.Config) error {
+type compactTarget struct {
+	ident                 table.Identifier
+	store                 *icebergstore.Store
+	upsert, append, daily bool
+}
+
+// Bind the entire plan before any property changes or retention. Missing
+// tables wait for the next run rather than becoming unvalidated targets.
+func compactTargets(ctx context.Context, store *icebergstore.Store, cfg *config.Config) ([]compactTarget, error) {
+	var targets []compactTarget
 	for _, rc := range cfg.Resources {
-		tbl, err := store.LoadTable(ctx, rc.EffectiveTableIdent(cfg.Catalog.Namespace))
+		ident := rc.EffectiveTableIdent(cfg.Catalog.Namespace)
+		tbl, err := store.LoadTable(ctx, ident)
 		if icebergstore.IsNotFound(err) {
 			continue
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := icebergstore.ValidateResourceTable(tbl, rc.EffectiveMode(), rc.ShouldPartitionByDay(), rc.ResourceID()); err != nil {
-			return err
+			return nil, err
 		}
+		targets = append(targets, compactTarget{ident: ident, store: store.Bind(tbl), upsert: rc.IsUpsert(), append: !rc.IsUpsert(), daily: rc.ShouldSnapshotDaily()})
 	}
-	return nil
+	for _, name := range []string{icebergstore.ClustersTableName, icebergstore.ErrorsTableName} {
+		ident := table.Identifier{cfg.Catalog.Namespace, name}
+		tbl, err := store.LoadTable(ctx, ident)
+		if icebergstore.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		targets = append(targets, compactTarget{ident: ident, store: store.Bind(tbl)})
+	}
+	return targets, nil
 }
 
 func runCompact(args []string, logger *slog.Logger) {
@@ -176,7 +197,8 @@ func runCompact(args []string, logger *slog.Logger) {
 		os.Exit(1)
 	}
 
-	if err := validateCompactTargets(ctx, store, cfg); err != nil {
+	targets, err := compactTargets(ctx, store, cfg)
+	if err != nil {
 		logger.Error("invalid compaction targets", "err", err)
 		os.Exit(1)
 	}
@@ -192,29 +214,9 @@ func runCompact(args []string, logger *slog.Logger) {
 		Logger:                   logger,
 	}
 
-	type compactTarget struct {
-		ident  table.Identifier
-		upsert bool
-		append bool
-		daily  bool
-	}
-	targets := make([]compactTarget, 0, len(cfg.Resources)+2)
-	for _, rc := range cfg.Resources {
-		targets = append(targets, compactTarget{
-			ident:  rc.EffectiveTableIdent(cfg.Catalog.Namespace),
-			upsert: rc.IsUpsert(),
-			append: !rc.IsUpsert(),
-			daily:  rc.ShouldSnapshotDaily(),
-		})
-	}
-	// Also compact & maintain append-only metadata tables (icekube_clusters, icekube_errors).
-	targets = append(targets,
-		compactTarget{ident: table.Identifier{cfg.Catalog.Namespace, icebergstore.ClustersTableName}},
-		compactTarget{ident: table.Identifier{cfg.Catalog.Namespace, icebergstore.ErrorsTableName}},
-	)
-
 	var failed bool
 	for _, tgt := range targets {
+		store := tgt.store
 		tblOpts := opts
 		tblOpts.DailySnapshots = tgt.daily
 		if tgt.upsert {
@@ -261,7 +263,7 @@ func refreshView(ctx context.Context, store *icebergstore.Store, ident table.Ide
 		return
 	}
 	if err == nil {
-		err = store.EnsureCurrentStateView(ctx, ident, tbl.Schema())
+		err = store.EnsureCurrentStateView(ctx, tbl)
 	}
 	if err != nil {
 		logger.Warn("failed to refresh current-state view", "table", ident, "err", err)

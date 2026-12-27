@@ -74,3 +74,11 @@ func TestRemovedClusterCleanupIsRetried(t *testing.T) {
 		}
 	}
 }
+
+func (r *Runner) reconcileClusters(ctx context.Context, all map[string]config.ClusterEntry, peers []string) {
+	names := make(map[string]bool, len(all))
+	for name := range all {
+		names[name] = true
+	}
+	r.reconcileSnapshot(ctx, all, names, peers)
+}

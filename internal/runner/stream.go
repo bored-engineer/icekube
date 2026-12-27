@@ -90,18 +90,18 @@ const minReconnectDelay = 100 * time.Millisecond
 
 // loadProjection negotiates the wire format and evolves both the table and
 // its current-state view before building the encoder.
-func (r *Runner) loadProjection(ctx context.Context, disc discovery.DiscoveryInterface, rc config.ResourceConfig, ident []string, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
+func loadProjection(ctx context.Context, store *icebergstore.Store, disc discovery.DiscoveryInterface, rc config.ResourceConfig, ident []string, log *slog.Logger) (*table.Table, *encoder.BatchEncoder, bool, error) {
 	iceSchema, err := schema.FetchGVKSchema(ctx, disc, rc.GVK())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("fetch openapi schema: %w", err)
 	}
 
-	tbl, err := r.store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode(), rc.ResourceID())
+	tbl, err := store.EnsureResourceTable(ctx, ident, iceSchema, rc.ShouldPartitionByDay(), rc.EffectiveMode(), rc.ResourceID())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("ensure iceberg table: %w", err)
 	}
 	if !rc.IsUpsert() {
-		if err := r.store.EnsureCurrentStateView(ctx, ident, tbl.Schema()); err != nil {
+		if err := store.EnsureCurrentStateView(ctx, tbl); err != nil {
 			log.Warn("failed to ensure current-state iceberg view", "table", ident, "err", err)
 		}
 	}
@@ -165,10 +165,11 @@ func (r *Runner) runStreamOnce(
 		}
 		return nil
 	}
-	tbl, enc, preferJSON, err := r.loadProjection(ctx, disc, rc, ident, log)
+	tbl, enc, preferJSON, err := loadProjection(ctx, r.store, disc, rc, ident, log)
 	if err != nil {
 		return err
 	}
+	store := r.store.Bind(tbl)
 	gvkLabel := rc.GVK().String()
 	client, err := k8s.NewStreamClient(entry.RestConfig, preferJSON)
 	if err != nil {
@@ -191,7 +192,7 @@ func (r *Runner) runStreamOnce(
 	synced := false
 	resync := func(reason string) error {
 		metrics.ResyncTotal.WithLabelValues(gvkLabel, reason).Inc()
-		next, err := r.resyncFullList(ctx, client, enc, ident, entry.Name, rc, cp, log, checkSchema)
+		next, err := r.resyncFullList(ctx, store, client, enc, ident, entry.Name, rc, cp, log, checkSchema)
 		if err != nil {
 			return err
 		}
@@ -299,7 +300,7 @@ func (r *Runner) runStreamOnce(
 				}
 				nextCP := r.nextCheckpoint(curCP, lastRV)
 				nextCP.OpaqueMicros = enc.OpaqueClock()
-				if _, err := r.store.AppendWithCheckpoint(ctx, ident, entry.Name, nil, curCP, nextCP); err != nil {
+				if _, err := store.AppendWithCheckpoint(ctx, ident, entry.Name, nil, curCP, nextCP); err != nil {
 					return err
 				}
 				bufMu.Lock()
@@ -323,7 +324,7 @@ func (r *Runner) runStreamOnce(
 						return errSchemaChanged
 					}
 				}
-				_, refreshed, needJSON, err := r.loadProjection(ctx, disc, rc, ident, log)
+				_, refreshed, needJSON, err := loadProjection(ctx, store, disc, rc, ident, log)
 				if err != nil {
 					return err
 				}
@@ -344,7 +345,7 @@ func (r *Runner) runStreamOnce(
 
 			var commitErr error
 			if rc.IsUpsert() {
-				commitErr = r.upsertEvents(ctx, enc, ident, entry.Name, events, curCP, &nextCP)
+				commitErr = r.upsertEvents(ctx, store, enc, ident, entry.Name, events, curCP, &nextCP)
 			} else {
 				rec, err := enc.Encode(entry.Name, nextCP.UpdatedAt, events)
 				if err != nil {
@@ -352,7 +353,7 @@ func (r *Runner) runStreamOnce(
 				}
 				defer rec.Release()
 				nextCP.OpaqueMicros = enc.OpaqueClock()
-				_, commitErr = r.store.AppendWithCheckpoint(ctx, ident, entry.Name, []arrow.RecordBatch{rec}, curCP, nextCP)
+				_, commitErr = store.AppendWithCheckpoint(ctx, ident, entry.Name, []arrow.RecordBatch{rec}, curCP, nextCP)
 			}
 
 			if commitErr != nil {
@@ -538,6 +539,7 @@ func (r *Runner) runStreamOnce(
 // upsertEvents commits coalesced events (at most one per UID) to a mode=upsert table.
 func (r *Runner) upsertEvents(
 	ctx context.Context,
+	store *icebergstore.Store,
 	enc *encoder.BatchEncoder,
 	ident []string,
 	cluster string,
@@ -565,6 +567,6 @@ func (r *Runner) upsertEvents(
 		dataRecs = []arrow.RecordBatch{rec}
 	}
 	nextCP.OpaqueMicros = enc.OpaqueClock()
-	_, err := r.store.UpsertWithCheckpoint(ctx, ident, cluster, dataRecs, deleteUIDs, prevCP, *nextCP)
+	_, err := store.UpsertWithCheckpoint(ctx, ident, cluster, dataRecs, deleteUIDs, prevCP, *nextCP)
 	return err
 }

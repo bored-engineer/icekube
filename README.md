@@ -138,7 +138,7 @@ The worker checks the OpenAPI revision before publishing a list or a batch of ch
 | `listPageSize` | `500` | Objects per request of a full list. Lower it if objects are large or API servers struggle. |
 | `maxStreamBackoff` | `30s` | Longest wait between attempts to stream a resource. |
 | `maxClusterBackoff` | `5m` | Longest wait if a cluster cannot be reached, times out or rejects the credentials. |
-| `reprobeInterval` | `10m` | How often every cluster is checked for Kubernetes version and API changes. Unchanged probes do not add rows. |
+| `reprobeInterval` | `10m` | How often every cluster is checked for Kubernetes version and API changes. Periodic probes track cluster outages independently of stream retries. Incomplete discovery preserves running watches. Unchanged probes do not add rows. |
 | `errorInterval` | `15m` | How often an unchanged error is recorded in `icekube_errors`. |
 | `kubeconfigPollInterval` | `30s` | How often the kubeconfig and the files it refers to are checked, in addition to file system events. |
 | `staleGrace` | `10m` | How long source availability failures must persist before `staleTTL` applies. Schema, encoding, catalog, permission and throttling errors do not qualify. |
@@ -388,7 +388,7 @@ Other exec plugins can be copied into a shared volume by `initContainers`.
 
 ## Table ownership
 
-Start with fresh resource tables. Each table records its Kubernetes group, version and resource in `icekube.gvr` (for example, `v1/pods` or `apps/v1/deployments`). Ingestion, cleanup and compaction reject tables with missing or mismatched identities. Use a new table name when changing the resource, API version, write mode or partition layout.
+Start with fresh resource tables. Each table records its Kubernetes group, version and resource in `icekube.gvr` (for example, `v1/pods` or `apps/v1/deployments`). Ingestion, cleanup and compaction reject tables with missing or mismatched identities. Use a new table name when changing the resource, API version, write mode or partition layout. Replacing a table under the same name interrupts operations bound to its original UUID. Tables created after the compaction plan is validated wait for the next run.
 
 ## Table Schema & Querying
 

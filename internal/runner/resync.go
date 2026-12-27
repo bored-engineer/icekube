@@ -19,6 +19,7 @@ import (
 
 func (r *Runner) resyncFullList(
 	ctx context.Context,
+	store *icebergstore.Store,
 	client *k8s.StreamClient,
 	enc *encoder.BatchEncoder,
 	ident []string,
@@ -34,22 +35,23 @@ func (r *Runner) resyncFullList(
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	cp, err := r.tryResync(ctx, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
+	cp, err := r.tryResync(ctx, store, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
 	if errors.Is(err, k8s.ErrWatchListIncomplete) && ctx.Err() == nil {
 		// Restart with fresh buffers. WatchList may already have delivered items.
-		cp, err = r.tryResync(ctx, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
+		cp, err = r.tryResync(ctx, store, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
 	}
 	if errors.Is(err, k8s.ErrListExpired) {
 		// Paging took longer than etcd keeps old revisions, and would again.
 		log.Warn("list expired before its last page; retrying without pagination")
 		client.DisablePaging()
-		cp, err = r.tryResync(ctx, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
+		cp, err = r.tryResync(ctx, store, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
 	}
 	return cp, err
 }
 
 func (r *Runner) tryResync(
 	ctx context.Context,
+	store *icebergstore.Store,
 	client *k8s.StreamClient,
 	enc *encoder.BatchEncoder,
 	ident []string,
@@ -65,12 +67,12 @@ func (r *Runner) tryResync(
 			prevOpaque = prevCP.OpaqueMicros
 		}
 		enc.SetOpaqueClock(prevOpaque)
-		return r.resyncUpsertOverwrite(ctx, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
+		return r.resyncUpsertOverwrite(ctx, store, client, enc, ident, cluster, rc, prevCP, log, checkSchema)
 	}
 
 	// Append-only mode: scan the known objects (__uid, __rv, __op) of this cluster so we emit
 	// only diffs (ADDED/MODIFIED) plus synthetic DELETED tombstones for offline deletes.
-	known, err := r.store.ScanClusterState(ctx, ident, cluster)
+	known, err := store.ScanClusterState(ctx, ident, cluster)
 	if err != nil {
 		return nil, fmt.Errorf("scan live UIDs before resync: %w", err)
 	}
@@ -83,12 +85,12 @@ func (r *Runner) tryResync(
 	if prevCP != nil && prevCP.OpaqueMicros == 0 {
 		known.MaxRV = max(known.MaxRV, batch.OrderedRV(prevCP.RV, prevCP.RVOffset))
 	}
-	cp, err := r.resyncDiff(ctx, client, enc, ident, cluster, rc, known, prevCP, nextCP, log, checkSchema)
+	cp, err := r.resyncDiff(ctx, store, client, enc, ident, cluster, rc, known, prevCP, nextCP, log, checkSchema)
 	if errors.Is(err, errRVRegressed) {
 		// Lift all new rows above every existing one so that they supersede them.
 		nextCP.RVOffset = known.MaxRV
 		log.Warn("cluster resourceVersions went backwards; raising __rv offset", "rv_offset", nextCP.RVOffset)
-		cp, err = r.resyncDiff(ctx, client, enc, ident, cluster, rc, known, prevCP, nextCP, log, checkSchema)
+		cp, err = r.resyncDiff(ctx, store, client, enc, ident, cluster, rc, known, prevCP, nextCP, log, checkSchema)
 	}
 	return cp, err
 }
@@ -101,6 +103,7 @@ var errRVRegressed = errors.New("cluster resourceVersion went backwards")
 // its RV set to that of the List.
 func (r *Runner) resyncDiff(
 	ctx context.Context,
+	store *icebergstore.Store,
 	client *k8s.StreamClient,
 	enc *encoder.BatchEncoder,
 	ident []string,
@@ -125,7 +128,7 @@ func (r *Runner) resyncDiff(
 		unchanged int
 		deleted   int
 	)
-	stage, err := r.store.NewStage(ctx, ident)
+	stage, err := store.NewStage(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
@@ -274,6 +277,7 @@ func (r *Runner) resyncDiff(
 // zero ghost rows, and free partition compaction).
 func (r *Runner) resyncUpsertOverwrite(
 	ctx context.Context,
+	store *icebergstore.Store,
 	client *k8s.StreamClient,
 	enc *encoder.BatchEncoder,
 	ident []string,
@@ -292,7 +296,7 @@ func (r *Runner) resyncUpsertOverwrite(
 		// on top of the overwrite as a regular upsert.
 		late = batch.NewBuffer(true, rc.MaxBatchBytes)
 	)
-	stage, err := r.store.NewStage(ctx, ident)
+	stage, err := store.NewStage(ctx, ident)
 	if err != nil {
 		return nil, err
 	}
@@ -376,7 +380,7 @@ func (r *Runner) resyncUpsertOverwrite(
 		return nil, fmt.Errorf("commit upsert partition overwrite rv=%s: %w", listRV, err)
 	}
 	if late.Len() > 0 {
-		if err := r.upsertEvents(ctx, enc, ident, cluster, late.Drain(), &overwriteCP, &nextCP); err != nil {
+		if err := r.upsertEvents(ctx, store, enc, ident, cluster, late.Drain(), &overwriteCP, &nextCP); err != nil {
 			return nil, fmt.Errorf("commit changes during upsert resync rv=%s: %w", listRV, err)
 		}
 	}

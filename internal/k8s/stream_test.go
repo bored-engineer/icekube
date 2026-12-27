@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -266,6 +267,36 @@ func TestAvailabilityRequiresSourceFailure(t *testing.T) {
 	for _, err := range []error{transportFailure(context.DeadlineExceeded), &HTTPError{StatusCode: 404}, &HTTPError{StatusCode: 503}} {
 		if !IsUnavailable(err) {
 			t.Errorf("missed source failure: %v", err)
+		}
+	}
+}
+
+func TestWatchErrorRejectsPartialStatus(t *testing.T) {
+	for _, code := range []int32{404, 410, 500} {
+		valid, err := (&metav1.Status{Code: code}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range []string{"watch", "watchlist"} {
+			for _, proto := range []bool{true, false} {
+				data := append(bytes.Clone(valid), 0xff)
+				if !proto {
+					data = []byte(fmt.Sprintf(`{"code":%d,"reason":[]}`, code))
+				}
+				err := watchError(op, data, proto)
+				var he *HTTPError
+				if err == nil || errors.Is(err, ErrGone) || errors.As(err, &he) || IsUnavailable(err) {
+					t.Fatalf("partial %s status %d proto=%v returned %v", op, code, proto, err)
+				}
+				data = valid
+				if !proto {
+					data = []byte(fmt.Sprintf(`{"code":%d}`, code))
+				}
+				err = watchError(op, data, proto)
+				if errors.Is(err, ErrGone) != (code == 410) || IsUnavailable(err) != (code != 410) {
+					t.Fatalf("valid %s status %d proto=%v returned %v", op, code, proto, err)
+				}
+			}
 		}
 	}
 }

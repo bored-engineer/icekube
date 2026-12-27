@@ -124,10 +124,10 @@ func TestEnsureCurrentStateView(t *testing.T) {
 	}
 
 	// Creating the view should succeed and be idempotent on repeated calls.
-	if err := store.EnsureCurrentStateView(ctx, ident, tbl.Schema()); err != nil {
+	if err := store.EnsureCurrentStateView(ctx, tbl); err != nil {
 		t.Fatalf("EnsureCurrentStateView (first): %v", err)
 	}
-	if err := store.EnsureCurrentStateView(ctx, ident, tbl.Schema()); err != nil {
+	if err := store.EnsureCurrentStateView(ctx, tbl); err != nil {
 		t.Fatalf("EnsureCurrentStateView (idempotent): %v", err)
 	}
 

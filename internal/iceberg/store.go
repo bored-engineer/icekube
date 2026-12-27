@@ -71,7 +71,7 @@ type Store struct {
 	maxCommitAttempts int
 	commitTimeout     time.Duration
 	tableProperties   func(table.Identifier) map[string]string
-	turns             sync.Map // table -> chan struct{}, see commitTurn
+	turns             *sync.Map // table -> chan struct{}, see commitTurn
 }
 
 // Options configures a Store. Zero values select the defaults.
@@ -108,7 +108,7 @@ func Load(ctx context.Context, name string, props map[string]string) (*Store, er
 
 // NewStore wraps an existing catalog.Catalog (useful for tests).
 func NewStore(cat catalog.Catalog) *Store {
-	return &Store{cat: cat, maxCommitAttempts: DefaultMaxCommitAttempts, commitTimeout: DefaultCommitTimeout}
+	return &Store{cat: cat, turns: new(sync.Map), maxCommitAttempts: DefaultMaxCommitAttempts, commitTimeout: DefaultCommitTimeout}
 }
 
 // Catalog returns the underlying Iceberg catalog.
@@ -139,6 +139,7 @@ func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier,
 		if _, changed, err := s.stageEvolution(tbl, candidateSchema, partitionByDay, mode, resourceID); err != nil || !changed {
 			return tbl, err
 		}
+		s = s.Bind(tbl)
 	} else if !IsNotFound(err) {
 		return nil, fmt.Errorf("load table %v: %w", ident, err)
 	}
@@ -207,6 +208,9 @@ func (s *Store) ensureResourceTable(ctx context.Context, ident table.Identifier,
 		return nil, fmt.Errorf("load table %v: %w", ident, err)
 	}
 
+	// Pin even when another creator won the initial create race.
+	s = s.Bind(tbl)
+	tbl = table.New(ident, tbl.Metadata(), tbl.MetadataLocation(), tbl.FS, s.cat)
 	// Evolve schema additively if candidateSchema has new fields, retrying OCC conflicts
 	// when multiple clusters start up concurrently.
 	var lastErr error

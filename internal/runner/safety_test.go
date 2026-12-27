@@ -58,7 +58,7 @@ func TestInvalidInitialSnapshotIsAtomic(t *testing.T) {
 				seedCluster(t, store, enc, r, f.start(t).RestConfig.Host, "c", 0)
 				prev := checkpoint(t, cat, "c")
 				g := &fakeCluster{rv: "110", initial: items}
-				_, err := r.resyncFullList(t.Context(), jsonClient(t, g.start(t).RestConfig.Host), enc, podsIdent, "c", rc, prev, r.logger, nil)
+				_, err := r.resyncFullList(t.Context(), r.store, jsonClient(t, g.start(t).RestConfig.Host), enc, podsIdent, "c", rc, prev, r.logger, nil)
 				if err == nil || *checkpoint(t, cat, "c") != *prev || !slices.Equal(tableRows(t, cat), []string{"u@99 ADDED"}) {
 					t.Fatalf("failed to preserve snapshot: error=%v rows=%v", err, tableRows(t, cat))
 				}

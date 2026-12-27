@@ -139,6 +139,7 @@ func CompactTable(ctx context.Context, cat catalog.Catalog, ident table.Identifi
 		return stats, nil
 	}
 
+	cat = icebergstore.BindCatalog(cat, tbl)
 	clusters := opts.Clusters
 	if len(clusters) == 0 {
 		clusters = discoverClustersFromProperties(tbl.Properties())

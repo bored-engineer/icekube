@@ -42,8 +42,8 @@ func TestViewIsNotDowngraded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sc := range []*iceberg.Schema{latest.Schema(), old.Schema()} {
-		if err := s.EnsureCurrentStateView(ctx, id, sc); err != nil {
+	for _, source := range []*table.Table{latest, old} {
+		if err := s.EnsureCurrentStateView(ctx, source); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -67,7 +67,7 @@ func TestViewStartsAtSnapshotFloor(t *testing.T) {
 	}
 	check := func(want map[string]string) {
 		t.Helper()
-		if err := s.EnsureCurrentStateView(ctx, id, tbl.Schema()); err != nil {
+		if err := s.EnsureCurrentStateView(ctx, tbl); err != nil {
 			t.Fatal(err)
 		}
 		v, err := s.cat.(catalog.ViewCatalog).LoadView(ctx, CurrentStateViewIdent(id))

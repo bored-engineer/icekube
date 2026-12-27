@@ -449,7 +449,7 @@ func TestExpiredListIsRetriedWithoutPaging(t *testing.T) {
 			enc := ensurePods(t, store, mode == "append")
 			rc := r.cfg.Resources[0]
 			rc.MaxBatchBytes = 1 // force staging before expiration, then one file per object
-			cp, err := r.resyncFullList(context.Background(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger, nil)
+			cp, err := r.resyncFullList(context.Background(), r.store, jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

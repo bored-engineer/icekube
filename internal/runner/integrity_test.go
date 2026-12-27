@@ -82,7 +82,7 @@ func TestCompactionRemovesUnmatchedDeletes(t *testing.T) {
 	for i, op := range []string{"ADDED", "DELETED", "ADDED", "DELETED"} {
 		rv := fmt.Sprint(i + 1)
 		cp := r.nextCheckpoint(prev, rv)
-		if err := r.upsertEvents(ctx, enc, podsIdent, "c", []batch.Event{{Op: op, UID: fmt.Sprint(i / 2), ResourceVersion: rv}}, prev, &cp); err != nil {
+		if err := r.upsertEvents(ctx, r.store, enc, podsIdent, "c", []batch.Event{{Op: op, UID: fmt.Sprint(i / 2), ResourceVersion: rv}}, prev, &cp); err != nil {
 			t.Fatal(err)
 		}
 		prev = &cp
@@ -127,7 +127,7 @@ func TestUpsertRejectsMissingUID(t *testing.T) {
 	g := &fakeCluster{rv: "101", uid: "new", initial: []string{jsonWatchEvent("ADDED", "", "91", "n")}}
 	entry := g.start(t)
 	enc := ensurePods(t, store, false)
-	_, err := r.resyncFullList(t.Context(), jsonClient(t, entry.RestConfig.Host), enc, podsIdent, "c", r.cfg.Resources[0], checkpoint(t, cat, "c"), r.logger, nil)
+	_, err := r.resyncFullList(t.Context(), r.store, jsonClient(t, entry.RestConfig.Host), enc, podsIdent, "c", r.cfg.Resources[0], checkpoint(t, cat, "c"), r.logger, nil)
 	if err == nil || checkpoint(t, cat, "c").RV != "100" {
 		t.Errorf("invalid list committed: %v", tableRows(t, cat))
 	}
@@ -208,7 +208,7 @@ func TestDeleteOnlyPartitionCleanup(t *testing.T) {
 			r := newTestRunner(t, store, "upsert")
 			for _, cluster := range []string{"a", "b"} {
 				cp := r.nextCheckpoint(nil, "1")
-				if err := r.upsertEvents(ctx, enc, podsIdent, cluster, []batch.Event{{Op: batch.OpDeleted, UID: "u", ResourceVersion: "1"}}, nil, &cp); err != nil {
+				if err := r.upsertEvents(ctx, r.store, enc, podsIdent, cluster, []batch.Event{{Op: batch.OpDeleted, UID: "u", ResourceVersion: "1"}}, nil, &cp); err != nil {
 					t.Fatal(err)
 				}
 			}

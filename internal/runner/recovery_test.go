@@ -196,7 +196,7 @@ func TestObjectsReturnAfterStaleTTL(t *testing.T) {
 	})
 	client := jsonClient(t, srv.URL)
 
-	if _, err := r.resyncFullList(ctx, client, enc, podsIdent, "c", rc, nil, r.logger, nil); err != nil {
+	if _, err := r.resyncFullList(ctx, r.store, client, enc, podsIdent, "c", rc, nil, r.logger, nil); err != nil {
 		t.Fatalf("cold start: %v", err)
 	}
 	if err := r.tombstoneRemovedCluster(ctx, "c"); err != nil {
@@ -209,7 +209,7 @@ func TestObjectsReturnAfterStaleTTL(t *testing.T) {
 	if cp == nil || !cp.Retired || cp.RV != "100" {
 		t.Fatalf("checkpoint %+v must not allow resuming the watch", cp)
 	}
-	if _, err := r.resyncFullList(ctx, client, enc, podsIdent, "c", rc, cp, r.logger, nil); err != nil {
+	if _, err := r.resyncFullList(ctx, r.store, client, enc, podsIdent, "c", rc, cp, r.logger, nil); err != nil {
 		t.Fatalf("resync: %v", err)
 	}
 	if live, _ := store.ScanLiveUIDs(ctx, podsIdent, "c"); len(live) != 1 || live["uid-1"] != 50 {
@@ -239,7 +239,7 @@ func TestResyncAppliesChangesDuringWatchList(t *testing.T) {
 			if mode == "upsert" {
 				resync = r.resyncUpsertOverwrite
 			}
-			cp, err := resync(ctx, client, enc, podsIdent, "c", r.cfg.Resources[0], nil, r.logger, nil)
+			cp, err := resync(ctx, store, client, enc, podsIdent, "c", r.cfg.Resources[0], nil, r.logger, nil)
 			if err != nil {
 				t.Fatalf("resync: %v", err)
 			}
@@ -329,7 +329,7 @@ func TestFailedFlushIsNotSkippedByLaterFlush(t *testing.T) {
 func seedCluster(t *testing.T, store *icebergstore.Store, enc *encoder.BatchEncoder, r *Runner, url, cluster string, age time.Duration) {
 	t.Helper()
 	ctx := context.Background()
-	cp, err := r.resyncFullList(ctx, jsonClient(t, url), enc, podsIdent, cluster, r.cfg.Resources[0], nil, r.logger, nil)
+	cp, err := r.resyncFullList(ctx, r.store, jsonClient(t, url), enc, podsIdent, cluster, r.cfg.Resources[0], nil, r.logger, nil)
 	if err != nil {
 		t.Fatalf("seed %s: %v", cluster, err)
 	}
@@ -418,7 +418,7 @@ func TestIncompleteWatchListDiscardsStagedFiles(t *testing.T) {
 			defer srv.Close()
 			rc := r.cfg.Resources[0]
 			rc.MaxBatchBytes = 1
-			cp, err := r.resyncFullList(t.Context(), jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger, nil)
+			cp, err := r.resyncFullList(t.Context(), r.store, jsonClient(t, srv.URL), enc, podsIdent, "c", rc, nil, r.logger, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
