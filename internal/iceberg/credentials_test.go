@@ -8,10 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	iceio "github.com/apache/iceberg-go/io"
 )
@@ -71,11 +71,11 @@ func TestStorageTokensAreReused(t *testing.T) {
 			t.Fatalf("%s: %v", location, err)
 		}
 		cancel()
-		// Reads still follow the context of whoever asked for the client...
+		// Reads follow the context of whoever asked for the client...
 		if err := open(canceled); !errors.Is(err, context.Canceled) && (err == nil || !strings.Contains(err.Error(), "canceled")) {
 			t.Errorf("%s: canceled context: %v", location, err)
 		}
-		// ...while the client itself survives the context that created it.
+		// ...while the credentials survive the context that created them.
 		for range 3 {
 			if err := open(context.Background()); err != nil {
 				t.Fatalf("%s: %v", location, err)
@@ -87,23 +87,23 @@ func TestStorageTokensAreReused(t *testing.T) {
 	}
 }
 
-// The bucket holds the credentials, so sharing it is what reuses them.
-func TestStorageClientsAreShared(t *testing.T) {
-	bucket := func(location string, props map[string]string) uintptr {
-		client, err := iceio.LoadFS(context.Background(), props, location)
-		if err != nil {
+func TestSharedCredentials(t *testing.T) {
+	var s shared[int]
+	created := 0
+	create := func() (int, error) { created++; return created, nil }
+	for _, key := range []string{"a", "a", "b", "a", "b"} {
+		if _, err := s.get(key, create); err != nil {
 			t.Fatal(err)
 		}
-		return reflect.ValueOf(client).Elem().FieldByName("Bucket").Pointer()
 	}
-	const azure = "abfss://lake@account.dfs.core.windows.net/key"
-	if bucket(azure, nil) != bucket(azure+"2", nil) {
-		t.Error("clients of one container do not share a bucket")
+	if created != 2 {
+		t.Errorf("created %d values for two keys", created)
 	}
-	if bucket(azure, nil) == bucket("abfss://other@account.dfs.core.windows.net/key", nil) {
-		t.Error("containers share a bucket")
+	s.entries["a"] = entry[int]{1, time.Now().Add(-credentialLifetime)}
+	if value, _ := s.get("a", create); value != 3 {
+		t.Errorf("expired value was not created again: %d", value)
 	}
-	if bucket(azure, nil) == bucket(azure, map[string]string{"adls.client-id": "other"}) {
-		t.Error("different properties share a bucket")
+	if _, err := s.get("c", func() (int, error) { return 0, errors.New("no") }); err == nil || len(s.entries) != 2 {
+		t.Errorf("failure was kept: err=%v entries=%d", err, len(s.entries))
 	}
 }
