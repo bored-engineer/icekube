@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/apache/iceberg-go"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -54,11 +56,144 @@ type OpenAPIDoc struct {
 	} `json:"components"`
 }
 
+const (
+	maxCachedDocs    = 256
+	maxCachedSchemas = 1024
+)
+
+type schemaCacheKey struct {
+	hash string
+	gvk  schema.GroupVersionKind
+}
+
+type docFlight struct {
+	done chan struct{}
+	doc  *OpenAPIDoc
+	err  error
+}
+
+type pathsFlight struct {
+	done  chan struct{}
+	paths map[string]openapi.GroupVersionWithContext
+	err   error
+}
+
+var (
+	openAPICacheMu   sync.Mutex
+	openAPIDocCache  = make(map[string]*OpenAPIDoc)
+	openAPIDocFlight = make(map[string]*docFlight)
+	openAPISchemaMap = make(map[schemaCacheKey]*iceberg.Schema)
+	pathsFlightMu    sync.Mutex
+	pathsFlights     = make(map[discovery.DiscoveryInterface]*pathsFlight)
+)
+
+func fetchOpenAPIPaths(ctx context.Context, disc discovery.DiscoveryInterface) (map[string]openapi.GroupVersionWithContext, error) {
+	pathsFlightMu.Lock()
+	if fl, ok := pathsFlights[disc]; ok {
+		pathsFlightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.paths, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &pathsFlight{done: make(chan struct{})}
+	pathsFlights[disc] = fl
+	pathsFlightMu.Unlock()
+
+	paths, err := openapi.ToClientWithContext(disc.OpenAPIV3()).PathsWithContext(ctx)
+
+	pathsFlightMu.Lock()
+	delete(pathsFlights, disc)
+	fl.paths, fl.err = paths, err
+	close(fl.done)
+	pathsFlightMu.Unlock()
+	return paths, err
+}
+
+// openAPIHash extracts the immutable content hash from a Kubernetes OpenAPI v3
+// ServerRelativeURL (e.g. "/openapi/v3/api/v1?hash=<128-hex-sha512>"). Returns ""
+// if the URL carries no cryptographic hash (e.g. minimal mock servers), disabling caching.
+func openAPIHash(serverRelativeURL string) string {
+	idx := strings.IndexByte(serverRelativeURL, '?')
+	if idx < 0 {
+		return ""
+	}
+	q, err := url.ParseQuery(serverRelativeURL[idx+1:])
+	if err != nil {
+		return ""
+	}
+	h := q.Get("hash")
+	if len(h) < 32 {
+		return ""
+	}
+	return h
+}
+
+func fetchOrLoadOpenAPIDoc(ctx context.Context, gv openapi.GroupVersionWithContext, hash, groupPath string) (*OpenAPIDoc, error) {
+	if hash == "" {
+		raw, err := gv.SchemaWithContext(ctx, "application/json")
+		if err != nil {
+			return nil, fmt.Errorf("fetch openapi v3 schema for %s: %w", groupPath, err)
+		}
+		var doc OpenAPIDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, fmt.Errorf("unmarshal openapi v3 doc: %w", err)
+		}
+		return &doc, nil
+	}
+
+	openAPICacheMu.Lock()
+	if doc, ok := openAPIDocCache[hash]; ok {
+		openAPICacheMu.Unlock()
+		return doc, nil
+	}
+	if fl, ok := openAPIDocFlight[hash]; ok {
+		openAPICacheMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.doc, fl.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fl := &docFlight{done: make(chan struct{})}
+	openAPIDocFlight[hash] = fl
+	openAPICacheMu.Unlock()
+
+	raw, err := gv.SchemaWithContext(ctx, "application/json")
+	var doc *OpenAPIDoc
+	if err != nil {
+		err = fmt.Errorf("fetch openapi v3 schema for %s: %w", groupPath, err)
+	} else {
+		var parsed OpenAPIDoc
+		if uErr := json.Unmarshal(raw, &parsed); uErr != nil {
+			err = fmt.Errorf("unmarshal openapi v3 doc: %w", uErr)
+		} else {
+			doc = &parsed
+		}
+	}
+
+	openAPICacheMu.Lock()
+	delete(openAPIDocFlight, hash)
+	if err == nil {
+		if len(openAPIDocCache) >= maxCachedDocs {
+			clear(openAPIDocCache)
+		}
+		openAPIDocCache[hash] = doc
+	}
+	fl.doc, fl.err = doc, err
+	close(fl.done)
+	openAPICacheMu.Unlock()
+	return doc, err
+}
+
 // FetchGVKSchema fetches the OpenAPI v3 schema for gvk from a Kubernetes cluster
 // via discoveryClient and translates it into an Apache Iceberg schema with
 // injected icekube metadata columns.
 func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (*iceberg.Schema, error) {
-	paths, err := openapi.ToClientWithContext(disc.OpenAPIV3()).PathsWithContext(ctx)
+	paths, err := fetchOpenAPIPaths(ctx, disc)
 	if err != nil {
 		return nil, fmt.Errorf("list openapi v3 paths: %w", err)
 	}
@@ -69,19 +204,44 @@ func FetchGVKSchema(ctx context.Context, disc discovery.DiscoveryInterface, gvk 
 		return nil, fmt.Errorf("openapi v3 path %q not found on cluster", groupPath)
 	}
 
-	raw, err := gv.SchemaWithContext(ctx, "application/json")
-	if err != nil {
-		return nil, fmt.Errorf("fetch openapi v3 schema for %s: %w", groupPath, err)
+	hash := openAPIHash(gv.ServerRelativeURL())
+	if hash != "" {
+		key := schemaCacheKey{hash: hash, gvk: gvk}
+		openAPICacheMu.Lock()
+		if cached, ok := openAPISchemaMap[key]; ok {
+			openAPICacheMu.Unlock()
+			return cached, nil
+		}
+		openAPICacheMu.Unlock()
 	}
 
-	return TranslateOpenAPIV3Doc(raw, gvk)
+	doc, err := fetchOrLoadOpenAPIDoc(ctx, gv, hash, groupPath)
+	if err != nil {
+		return nil, err
+	}
+
+	iceSchema, err := translateOpenAPIDoc(doc, gvk)
+	if err != nil {
+		return nil, err
+	}
+
+	if hash != "" {
+		key := schemaCacheKey{hash: hash, gvk: gvk}
+		openAPICacheMu.Lock()
+		if len(openAPISchemaMap) >= maxCachedSchemas {
+			clear(openAPISchemaMap)
+		}
+		openAPISchemaMap[key] = iceSchema
+		openAPICacheMu.Unlock()
+	}
+	return iceSchema, nil
 }
 
 // Revision returns an opaque value that changes when the OpenAPI v3 document
 // containing gvk changes. It only fetches the (small) index, whose URLs embed a
 // content hash.
 func Revision(ctx context.Context, disc discovery.DiscoveryInterface, gvk schema.GroupVersionKind) (string, error) {
-	paths, err := openapi.ToClientWithContext(disc.OpenAPIV3()).PathsWithContext(ctx)
+	paths, err := fetchOpenAPIPaths(ctx, disc)
 	if err != nil {
 		return "", fmt.Errorf("list openapi v3 paths: %w", err)
 	}
@@ -107,6 +267,10 @@ func TranslateOpenAPIV3Doc(rawDoc []byte, gvk schema.GroupVersionKind) (*iceberg
 	if err := json.Unmarshal(rawDoc, &doc); err != nil {
 		return nil, fmt.Errorf("unmarshal openapi v3 doc: %w", err)
 	}
+	return translateOpenAPIDoc(&doc, gvk)
+}
+
+func translateOpenAPIDoc(doc *OpenAPIDoc, gvk schema.GroupVersionKind) (*iceberg.Schema, error) {
 
 	rootKey, rootSchema, err := findGVKSchema(doc.Components.Schemas, gvk)
 	if err != nil {
