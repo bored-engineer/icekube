@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -261,6 +262,12 @@ var (
 // another organization would grant. All regions share the same login.
 func AWSConfig(ctx context.Context, region, externalID string, roles ...string) (aws.Config, error) {
 	login := AWSLoginRegion(region)
+	// A role of another partition can only be assumed there.
+	if region == "" && len(roles) > 0 {
+		if partition := rolePartition(roles[0]); partition != "" && partition != AWSPartition(login) {
+			login = partitionRegion(partition)
+		}
+	}
 	if region == "" {
 		region = login
 	}
@@ -307,6 +314,10 @@ func AWSLoginRegion(region string) string {
 	if own != "" && AWSPartition(own) == partition {
 		return own
 	}
+	return partitionRegion(partition)
+}
+
+func partitionRegion(partition string) string {
 	switch partition {
 	case "aws-cn":
 		return "cn-north-1"
@@ -314,6 +325,15 @@ func AWSLoginRegion(region string) string {
 		return "us-gov-west-1"
 	}
 	return "us-east-1"
+}
+
+// rolePartition returns the partition of a role ARN, or nothing if it is not one.
+func rolePartition(role string) string {
+	parsed, err := arn.Parse(role)
+	if err != nil {
+		return ""
+	}
+	return parsed.Partition
 }
 
 // AWSPartition returns the partition of a region, as used in ARNs.
@@ -330,7 +350,7 @@ func AWSPartition(region string) string {
 func replaceEarly(o *aws.CredentialsCacheOptions) { o.ExpiryWindow = credentialsWindow }
 
 func assumeFirstRole(cfg aws.Config, role, externalID string) (aws.Config, error) {
-	token, err := awsToken()
+	token, err := awsToken(role)
 	if err != nil {
 		return cfg, err
 	}

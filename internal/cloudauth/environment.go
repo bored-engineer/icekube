@@ -1,6 +1,7 @@
 package cloudauth
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -139,12 +140,25 @@ func nativeAWS() string {
 }
 
 // awsToken returns the token to assume the first role of a cluster with, if this process
-// has no AWS credentials of its own to do that.
-func awsToken() (string, error) {
-	if nativeAWS() != "" {
+// has no AWS credentials of its own that can do that. Its own identity is preferred, but
+// cannot assume roles of another partition.
+func awsToken(role string) (string, error) {
+	if own, other := ownPartition(), rolePartition(role); nativeAWS() != "" && (own == "" || other == "" || own == other) {
 		return "", nil
 	}
 	return existing(filepath.Join(tokenDir(), "aws"))
+}
+
+// ownPartition returns the partition of the identity of this process, or nothing if
+// unknown.
+func ownPartition() string {
+	if partition := rolePartition(os.Getenv("AWS_ROLE_ARN")); partition != "" {
+		return partition
+	}
+	if region := cmp.Or(os.Getenv("AWS_REGION"), os.Getenv("AWS_DEFAULT_REGION")); region != "" {
+		return AWSPartition(region)
+	}
+	return ""
 }
 
 // onGKEWithWorkloadIdentity reports whether the metadata server is the one of GKE, which

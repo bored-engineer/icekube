@@ -216,6 +216,8 @@ discovery:
   #   accountRole: icekube          # optional: also assume this role in each account below
   #   accounts: []                  # default: all active accounts of the organization
   #   accountFilter: account.id != "111111111111" # optional CEL expression
+  #   loginRoleARN: arn:aws:iam::111111111111:role/icekube # optional: log in to all clusters with this role
+  #   loginRole: icekube            # or with this role in the account of each cluster
   #   clusters: []                  # ARNs, instead of searching accounts and regions
   #   regions: []                   # default: all that are enabled in each account
   #   regionFilter: region.name.startsWith("us-") # optional, instead of regions

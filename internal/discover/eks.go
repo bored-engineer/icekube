@@ -82,7 +82,7 @@ func (f *finder) findEKS(ctx context.Context, s config.EKSSource) (out result) {
 		}
 	}
 	out.add(parallel(ctx, f.limits, f.limits.accounts, searches, func(ctx context.Context, q search) result {
-		return regionClusters(ctx, q.region, s.ExternalID, q.roles)
+		return regionClusters(ctx, q.region, s, q.roles)
 	}))
 	return out
 }
@@ -108,7 +108,7 @@ func (f *finder) listedEKS(ctx context.Context, id string, s config.EKSSource, r
 		out.fail(where, err)
 		return out
 	}
-	c, err := describeEKS(ctx, eks.NewFromConfig(cfg), name, want.Region, s.ExternalID, roles)
+	c, err := describeEKS(ctx, eks.NewFromConfig(cfg), name, want.Region, s, roles)
 	account := want.AccountID
 	if err == nil && c != nil {
 		account = c.meta.Account
@@ -133,6 +133,24 @@ func (f *finder) listedEKS(ctx context.Context, id string, s config.EKSSource, r
 	}
 	out.clusters = append(out.clusters, *c)
 	return out
+}
+
+// loginRoles returns the roles to assume to log in to a cluster, and the external ID for
+// the first one, given those that found it.
+func loginRoles(s config.EKSSource, cluster arn.ARN, found []string) ([]string, string) {
+	switch {
+	case s.LoginRoleARN != "":
+		// Assumed by the identity of the pod itself, so the external ID, which is for
+		// roleARN, does not apply.
+		return []string{s.LoginRoleARN}, ""
+	case s.LoginRole != "":
+		var roles []string
+		if s.RoleARN != "" {
+			roles = []string{s.RoleARN}
+		}
+		return append(roles, roleIn(cluster.Partition, cluster.AccountID, s.LoginRole)), s.ExternalID
+	}
+	return found, s.ExternalID
 }
 
 // accountScope is the account of the last role, or unknown for the pod's identity.
@@ -228,10 +246,10 @@ func listAccounts(ctx context.Context, l limits, client *organizations.Client) (
 	return accounts, nil
 }
 
-func regionClusters(ctx context.Context, region, externalID string, roles []string) (out result) {
+func regionClusters(ctx context.Context, region string, s config.EKSSource, roles []string) (out result) {
 	where := accountScope(roles)
 	where.location = region
-	cfg, err := cloudauth.AWSConfig(ctx, region, externalID, roles...)
+	cfg, err := cloudauth.AWSConfig(ctx, region, s.ExternalID, roles...)
 	if err != nil {
 		out.fail(where, err)
 		return out
@@ -251,7 +269,7 @@ func regionClusters(ctx context.Context, region, externalID string, roles []stri
 		out.searched = append(out.searched, where)
 	}
 	for _, name := range names {
-		c, err := describeEKS(ctx, client, name, region, externalID, roles)
+		c, err := describeEKS(ctx, client, name, region, s, roles)
 		if err != nil {
 			failed := where
 			failed.name = name
@@ -264,7 +282,7 @@ func regionClusters(ctx context.Context, region, externalID string, roles []stri
 }
 
 // describeEKS returns nothing if the cluster does not exist anymore.
-func describeEKS(ctx context.Context, client *eks.Client, name, region, externalID string, roles []string) (*cluster, error) {
+func describeEKS(ctx context.Context, client *eks.Client, name, region string, s config.EKSSource, roles []string) (*cluster, error) {
 	resp, err := client.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String(name)})
 	var gone *ekstypes.ResourceNotFoundException
 	if errors.As(err, &gone) {
@@ -305,6 +323,7 @@ func describeEKS(ctx context.Context, client *eks.Client, name, region, external
 	if out.ca, err = decodeCA(*c.CertificateAuthority.Data); err != nil {
 		return nil, err
 	}
+	roles, externalID := loginRoles(s, id, roles)
 	for _, role := range roles {
 		out.login = append(out.login, "--role-arn", role)
 	}

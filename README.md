@@ -354,6 +354,24 @@ Each cloud has to trust the OIDC issuer of the cluster that icekube runs in (`ku
 
 Always restrict the subject. Otherwise, every ServiceAccount of the cluster can use the role.
 
+#### Logging in to EKS clusters
+
+icekube logs in to a cluster with the roles that found it. Each `discovery.eks` entry can name another identity for that, which needs an [access entry](https://docs.aws.amazon.com/eks/latest/userguide/access-entries.html) in the clusters:
+
+```yaml
+eks:
+  - roleARN: arn:aws:iam::111111111111:role/icekube-discover
+    accountRole: icekube-discover
+    loginRoleARN: arn:aws:iam::111111111111:role/icekube # one role for all clusters
+  - roleARN: arn:aws-cn:iam::222222222222:role/icekube-discover
+    accountRole: icekube-discover
+    loginRole: icekube # or a role in the account of each cluster
+```
+
+`loginRoleARN` is assumed by the identity of the pod, and `loginRole` from `roleARN` like `accountRole`.
+
+The identity of the pod is preferred, but cannot assume roles of another AWS partition. For those, such as the China entry above with `cloudAuth.aws.roleARN` in the commercial partition, icekube assumes the first role directly with the token of Kubernetes. That role has to trust the OIDC issuer, `externalID` cannot be used, and the chart needs `cloudAuth.enabled`.
+
 For several organizations:
 
 - **AWS**: without `cloudAuth.aws.roleARN`, the `roleARN` of each source is assumed directly with the token, so each organization trusts the OIDC issuer. With it, or with a native identity, that role assumes the others, so each organization trusts the role. `externalID` only works with the latter.

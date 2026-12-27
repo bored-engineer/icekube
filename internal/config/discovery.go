@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	"regexp"
 	"strings"
 	"time"
@@ -54,8 +55,13 @@ type EKSSource struct {
 	// AccountRole is the name of a role to assume in the accounts of Clusters, in each of
 	// Accounts or, if there are none, in each active account of the organization that AccountFilter selects. Without
 	// it, only the account of the identity itself is searched.
-	AccountRole   string           `yaml:"accountRole"`
-	Accounts      []string         `yaml:"accounts"`
+	AccountRole string   `yaml:"accountRole"`
+	Accounts    []string `yaml:"accounts"`
+	// LoginRoleARN is one role to log in to all clusters with, and LoginRole the name of
+	// a role to do so with in the account of each cluster. Without either, icekube logs
+	// in with the roles that found the cluster.
+	LoginRoleARN  string           `yaml:"loginRoleARN"`
+	LoginRole     string           `yaml:"loginRole"`
 	AccountFilter *filter.Accounts `yaml:"accountFilter"`
 	// AllowEmpty accepts finding no clusters, which otherwise counts as a failure.
 	AllowEmpty bool `yaml:"allowEmpty"`
@@ -148,6 +154,18 @@ func (d *DiscoveryConfig) applyDefaults() error {
 		}
 		if strings.Contains(s.AccountRole, ":") {
 			return fail("accountRole must be the name of a role, not an ARN")
+		}
+		if s.LoginRole != "" && s.LoginRoleARN != "" {
+			return fail("loginRole and loginRoleARN are mutually exclusive")
+		}
+		if strings.Contains(s.LoginRole, ":") {
+			return fail("loginRole must be the name of a role, not an ARN")
+		}
+		if s.LoginRoleARN != "" {
+			role, err := arn.Parse(s.LoginRoleARN)
+			if err != nil || role.Service != "iam" || !strings.HasPrefix(role.Resource, "role/") {
+				return fail("loginRoleARN must be the ARN of an IAM role")
+			}
 		}
 		if s.AccountRole == "" && (len(s.Accounts) > 0 || s.AccountFilter != nil) {
 			return fail("accounts and accountFilter need accountRole")

@@ -242,3 +242,27 @@ func TestAWSLoginRegion(t *testing.T) {
 		}
 	}
 }
+
+// The identity of the pod is preferred, but cannot assume roles of another partition.
+func TestAWSTokenForRole(t *testing.T) {
+	dir := t.TempDir()
+	token := filepath.Join(dir, "aws")
+	if err := os.WriteFile(token, []byte("kubernetes-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(tokenDirEnv, dir)
+	t.Setenv("AWS_ACCESS_KEY_ID", "")
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", token)
+	for _, c := range []struct{ own, role, want string }{
+		{"arn:aws:iam::111111111111:role/hub", "arn:aws:iam::222222222222:role/org", ""},
+		{"arn:aws:iam::111111111111:role/hub", "arn:aws-cn:iam::222222222222:role/org", token},
+		{"", "arn:aws-cn:iam::222222222222:role/org", ""}, // own partition unknown
+	} {
+		t.Setenv("AWS_ROLE_ARN", c.own)
+		if got, err := awsToken(c.role); err != nil || got != c.want {
+			t.Errorf("own %q, role %q: token %q, %v", c.own, c.role, got, err)
+		}
+	}
+}

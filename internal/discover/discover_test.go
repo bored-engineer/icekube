@@ -459,6 +459,18 @@ func TestEKSListedClusters(t *testing.T) {
 	}
 }
 
+// Clusters are found with one identity and logged in to with another.
+func TestEKSLoginRoles(t *testing.T) {
+	fakeAWS(t)
+	got, err := run(t, `discovery: {eks: [
+		{roleARN: "arn:aws:iam::900000000001:role/a", externalID: ext, accountRole: view, accounts: ["111111111111"], regions: [hub-1], loginRoleARN: "arn:aws:iam::900000000009:role/hub"},
+		{roleARN: "arn:aws:iam::900000000002:role/b", externalID: ext, accountRole: view, accounts: ["222222222222"], regions: [own-1], loginRole: read}]}`, nil)
+	check(t, got, err, map[string]string{
+		"aws/111111111111/hub-1/main": "eks --cluster main --region hub-1 --role-arn arn:aws:iam::900000000009:role/hub",
+		"aws/222222222222/own-1/main": "eks --cluster main --region own-1 --role-arn arn:aws:iam::900000000002:role/b --role-arn arn:aws:iam::222222222222:role/read --external-id ext",
+	})
+}
+
 func TestClusterFilter(t *testing.T) {
 	faults := fakeAWS(t)
 	path := filepath.Join(t.TempDir(), "kubeconfig")
