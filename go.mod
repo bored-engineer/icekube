@@ -17,6 +17,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3
 	github.com/aws/smithy-go v1.32.1
 	github.com/fsnotify/fsnotify v1.10.1
+	github.com/klauspost/compress v1.21.0
 	github.com/prometheus/client_golang v1.25.0
 	gocloud.dev v0.51.0
 	golang.org/x/oauth2 v0.38.0
@@ -100,7 +101,6 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.1 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/jinzhu/inflection v1.0.0 // indirect
-	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
@@ -176,4 +176,23 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/apache/iceberg-go => github.com/bored-engineer/iceberg-go v0.8.1-0.20261227192703-8556af78c5d6
+// Fork replacements carrying unreleased upstream PRs until merged and released.
+replace (
+	// Branch v18-icekube on github.com/bored-engineer/arrow-go (main + pending PRs):
+	//   - https://github.com/apache/arrow-go/pull/2029: fast-path all-null ByteArray columns and reuse scratch slice
+	//   - https://github.com/apache/arrow-go/pull/2030: pool serializer in SerializeThriftStream
+	//   - https://github.com/apache/arrow-go/pull/2031: remove unused plain encoder from NewByteArrayStatistics
+	//   - https://github.com/apache/arrow-go/pull/2032: reuse schema in FileMetaDataBuilder.Finish
+	//   - https://github.com/apache/arrow-go/pull/2033: return cached StructType from StructBuilder.Type for static types
+	github.com/apache/arrow-go/v18 => github.com/bored-engineer/arrow-go/v18 v18.9.1-0.20261227220046-e77e85093b8d
+
+	// Branch v0.8.0-icekube on github.com/bored-engineer/iceberg-go (v0.8.0 + pending PRs):
+	//   - https://github.com/apache/iceberg-go/pull/3007 (split into #3018, #3019): GCS & Azure credentials from context
+	//   - https://github.com/apache/iceberg-go/pull/3013: Azure client options from context
+	//   - https://github.com/apache/iceberg-go/pull/3014: GCS HTTP transport from context
+	//   - https://github.com/apache/iceberg-go/pull/3015: rest.NewCatalogFromProperties
+	//   - https://github.com/apache/iceberg-go/pull/3022: copy string partition values from Arrow
+	//   - https://github.com/apache/iceberg-go/pull/3025: skip error formatting in checkSchemaCompat when schemas match
+	//   - https://github.com/apache/iceberg-go/pull/3026: unmarshal nested Iceberg types in a single JSON pass
+	github.com/apache/iceberg-go => github.com/bored-engineer/iceberg-go v0.8.1-0.20261227220128-af59ce3bd8cf
+)
