@@ -22,7 +22,7 @@ icekube compact \
 
 In Helm, enable the built-in CronJob via `compactor.enabled: true` in `values.yaml`. A run is stopped after `compactor.activeDeadlineSeconds` (default 6 hours), since one that hangs would block all later ones. Finished tables and partitions are kept, and the next run continues with the rest; raise the limit if your runs take longer.
 
-Compaction sorts rows by cluster, namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `__cluster`, `metadata.namespace` and `metadata.name` can also skip more of a large file.
+Compaction sorts rows by cluster, namespace, name and UID, which places similar objects next to each other so that they compress better. Filters on `_icekube_cluster`, `metadata.namespace` and `metadata.name` can also skip more of a large file.
 
 ### Daily Snapshots
 
@@ -32,7 +32,7 @@ For `append` tables partitioned by day, each run writes a `SNAPSHOT` row for eve
 - `--retention` drops whole days instead of rewriting files. A cluster's day is only dropped once a later day has its snapshot.
 - Resyncs and the `_current` view skip the days before the latest snapshots.
 
-Filter on `__op != 'SNAPSHOT'` when counting or listing changes. In `_current`, an object that has not changed since the last snapshot shows `__op = 'SNAPSHOT'` and midnight as its `__ts`.
+Filter on `_icekube_op != 'SNAPSHOT'` when counting or listing changes. In `_current`, an object that has not changed since the last snapshot shows `_icekube_op = 'SNAPSHOT'` and midnight as its `_icekube_ts`.
 
 Daily snapshot generation keeps one ordering key per UID and streams the payloads in a second pass. It sorts batches in runs targeting 32 MiB. Total memory also includes the UID index, decoded batches and Parquet buffers.
 

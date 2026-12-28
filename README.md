@@ -12,7 +12,7 @@
   - **`upsert`**: Direct current-state tables using Iceberg V2 Merge-on-Read Equality Deletes and atomic resyncs.
 - **Flexible catalog backends**: Supports Iceberg REST catalogs (Polaris, Lakekeeper, Nessie, AWS S3 Tables), AWS Glue, AWS DynamoDB, a serverless S3-only conditional-write catalog (`type: s3`), and SQLite.
 - **Multi-cluster & dynamic discovery**: Streams from a hot-reloaded kubeconfig or discovers EKS, GKE, and AKS clusters across organizations, accounts, and tenants via `icekube discover`.
-- **Scales to thousands of clusters**: Configurable `clusterBuckets` (`identity`, `bucket(N, __cluster)`, or unpartitioned), horizontal sharding (`statefulset` or `lease`), and a built-in concurrent compactor (`icekube compact`).
+- **Scales to thousands of clusters**: Configurable `clusterBuckets` (`identity`, `bucket(N, _icekube_cluster)`, or unpartitioned), horizontal sharding (`statefulset` or `lease`), and a built-in concurrent compactor (`icekube compact`).
 - **Built-in metadata tables**: Tracks cluster version/discovery/kubeconfig metadata in `icekube_clusters` and classified operational errors in `icekube_errors`.
 
 ---
@@ -59,7 +59,7 @@ Without a kubeconfig, the chart streams the cluster it is installed in (set `con
 |---|---|
 | [Configuration](docs/configuration.md) | Catalog backends (`rest`, `glue`, `dynamodb`, `s3`, `sql`), resource options (`mode`, `clusterBuckets`, `partitionByDay`), tuning, table properties, sharding & HA |
 | [Discovery & Authentication](docs/discovery-and-auth.md) | CEL `clusterFilter`, `icekube discover` (EKS/GKE/AKS), cloud workload identity, `icekube token` kubeconfig logins |
-| [Table Schema & Querying](docs/querying.md) | System columns (`__cluster`, `__uid`, `__rv`, `__op`, `__synthetic`, `__ts`), `_current` views, DuckDB / Trino / Spark SQL examples |
+| [Table Schema & Querying](docs/querying.md) | System columns (`_icekube_cluster`, `_icekube_uid`, `_icekube_rv`, `_icekube_op`, `_icekube_synthetic`, `_icekube_ts`), `_current` views, DuckDB / Trino / Spark SQL examples |
 | [Operations & Compaction](docs/operations.md) | `icekube compact`, daily snapshots, retention, snapshot/metadata expiration, `/healthz`, `/readyz`, Prometheus `/metrics` |
 | [Design](docs/design.md) | Architecture, fencing, ordering semantics, and internal design notes |
 

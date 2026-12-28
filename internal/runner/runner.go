@@ -384,7 +384,7 @@ func (r *Runner) reconcileSnapshot(parentCtx context.Context, all map[string]con
 	}
 
 	// For clusters actually removed from kubeconfig (not merely rebalanced to another shard),
-	// synthesize DELETED tombstones (__synthetic=true) for all remaining live objects.
+	// synthesize DELETED tombstones (_icekube_synthetic=true) for all remaining live objects.
 	for name := range r.removed {
 		if names[name] {
 			delete(r.removed, name)
@@ -456,7 +456,7 @@ func (r *Runner) stopAll() {
 	metrics.ActiveClusters.Set(0)
 }
 
-// tombstoneRemovedCluster emits synthetic DELETED tombstones (__synthetic=true)
+// tombstoneRemovedCluster emits synthetic DELETED tombstones (_icekube_synthetic=true)
 // (or drops the partition in upsert mode) for every live UID belonging to a
 // cluster that was removed from kubeconfig. It is safe to repeat after an error.
 func (r *Runner) tombstoneRemovedCluster(ctx context.Context, cluster string) error {
@@ -549,9 +549,9 @@ func (r *Runner) tombstoneObserved(ctx context.Context, tbl *table.Table, cluste
 		return nil
 	}
 
-	// Each tombstone reuses the __rv of the row it supersedes (winning by its later
-	// __ts). These objects may still exist: if the cluster comes back, the resync
-	// re-adds them at that same or a higher __rv, which must supersede the tombstone.
+	// Each tombstone reuses the _icekube_rv of the row it supersedes (winning by its later
+	// _icekube_ts). These objects may still exist: if the cluster comes back, the resync
+	// re-adds them at that same or a higher _icekube_rv, which must supersede the tombstone.
 	uids := slices.Sorted(maps.Keys(live))
 
 	events := make([]batch.Event, 0, len(uids))
@@ -606,8 +606,8 @@ func rowTime(prev *icebergstore.Checkpoint) time.Time {
 }
 
 // nextCheckpoint returns a checkpoint at rv owned by this worker, carrying over
-// the cluster identity and __rv offset from prev (which may be nil). Its UpdatedAt
-// is the __ts for rows committed with it.
+// the cluster identity and _icekube_rv offset from prev (which may be nil). Its UpdatedAt
+// is the _icekube_ts for rows committed with it.
 func (r *Runner) nextCheckpoint(prev *icebergstore.Checkpoint, rv string) icebergstore.Checkpoint {
 	next := icebergstore.Checkpoint{RV: rv, Owner: r.cfg.Owner, Generation: crand.Text(), UpdatedAt: rowTime(prev)}
 	if prev != nil {

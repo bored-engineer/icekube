@@ -75,7 +75,7 @@ func TestViewStartsAtSnapshotFloor(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, r := range v.CurrentVersion().Representations {
-			_, got, _ := strings.Cut(r.SQL, "WHERE __ts >= ")
+			_, got, _ := strings.Cut(r.SQL, "WHERE _icekube_ts >= ")
 			got, _, _ = strings.Cut(got, "\n")
 			if got != want[r.Dialect] {
 				t.Errorf("%s: floor %q, want %q", r.Dialect, got, want[r.Dialect])

@@ -116,9 +116,9 @@ func replaceCluster(ctx context.Context, tbl *table.Table, txn *table.Transactio
 }
 
 // replaceClusters atomically replaces the rows of all given clusters in a single
-// commit. On identity(__cluster)-partitioned tables it swaps the cluster's files
+// commit. On identity(_icekube_cluster)-partitioned tables it swaps the cluster's files
 // via ReplaceFiles; on bucketed or unpartitioned upsert tables it writes a
-// cluster-level equality delete ([__cluster]) and commits a RowDelta so shared
+// cluster-level equality delete ([_icekube_cluster]) and commits a RowDelta so shared
 // data files of other clusters remain untouched until compaction.
 func replaceClusters(ctx context.Context, tbl *table.Table, txn *table.Transaction, clusters []string, files []iceberg.DataFile, props iceberg.Properties) (bool, error) {
 	if len(clusters) == 0 {

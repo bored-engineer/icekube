@@ -25,7 +25,7 @@ import (
 
 // cluster is an entry of the kubeconfig.
 type cluster struct {
-	name   string // of the context, which becomes __cluster
+	name   string // of the context, which becomes _icekube_cluster
 	server string
 	ca     []byte   // empty for publicly trusted certificates
 	login  []string // arguments of "icekube token" with the identity to use

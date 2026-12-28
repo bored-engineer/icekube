@@ -84,7 +84,7 @@ func (g *groupTest) wantRows(t *testing.T, want func(i int) bool) {
 		if want(i) {
 			rows = 1
 		}
-		found, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("__cluster"), cluster))).ToArrowTable(t.Context())
+		found, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("_icekube_cluster"), cluster))).ToArrowTable(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}

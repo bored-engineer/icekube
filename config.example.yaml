@@ -1,12 +1,12 @@
 # Defaults to KUBECONFIG. Without either, only the cluster that icekube runs in is
-# streamed, with "clusterName" (default: in-cluster) as __cluster.
+# streamed, with "clusterName" (default: in-cluster) as _icekube_cluster.
 kubeconfig: ~/.kube/config
 # Optional CEL expression that selects clusters of the kubeconfig and of discovery:
 # clusterFilter: cluster.tags["env"] == "prod" && !cluster.context.endsWith("-sandbox")
 # Optional cluster partitioning (overridable per resource):
-#   omitted: identity(__cluster) (default)
+#   omitted: identity(_icekube_cluster) (default)
 #   0:       no cluster partition (best for tiny tables across large fleets)
-#   N > 0:   bucket(N, __cluster) (e.g., 16 or 32 for thousands of clusters)
+#   N > 0:   bucket(N, _icekube_cluster) (e.g., 16 or 32 for thousands of clusters)
 # clusterBuckets: 32
 
 shard:

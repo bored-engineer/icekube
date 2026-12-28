@@ -39,9 +39,9 @@ const (
 	// DefaultMaxCommitAttempts is how often a commit is tried if others conflict with it.
 	DefaultMaxCommitAttempts = 5
 
-	// ClusterPartitionIdentity partitions tables by identity(__cluster) (default).
+	// ClusterPartitionIdentity partitions tables by identity(_icekube_cluster) (default).
 	ClusterPartitionIdentity = -1
-	// ClusterPartitionNone omits __cluster from the Iceberg partition spec.
+	// ClusterPartitionNone omits _icekube_cluster from the Iceberg partition spec.
 	ClusterPartitionNone = 0
 )
 
@@ -68,7 +68,7 @@ type Checkpoint struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 
 	// RVOffset is added to the cluster's resourceVersions (including RV) to form
-	// __rv. It is raised when they go backwards, i.e. the cluster was rebuilt under
+	// _icekube_rv. It is raised when they go backwards, i.e. the cluster was rebuilt under
 	// the same name or its etcd restored, so that new rows supersede old ones.
 	RVOffset int64 `json:"rv_offset,omitempty"`
 	// ClusterUID identifies the cluster the checkpoint was taken from, if known.
@@ -156,7 +156,7 @@ func IsNotFound(err error) bool {
 
 // EnsureResourceTable also checks the write mode before evolving a resource.
 // Internal metadata tables use an empty mode. Optional clusterBuckets selects
-// identity (-1, default), unpartitioned (0), or bucket(N, __cluster) (N > 0).
+// identity (-1, default), unpartitioned (0), or bucket(N, _icekube_cluster) (N > 0).
 func (s *Store) EnsureResourceTable(ctx context.Context, ident table.Identifier, candidateSchema *iceberg.Schema, partitionByDay bool, mode, resourceID string, clusterBuckets ...int) (tbl *table.Table, err error) {
 	if (mode == "") != (resourceID == "") {
 		return nil, fmt.Errorf("resource tables require both a mode and a group/version/resource identity")
@@ -500,10 +500,10 @@ func isFenced(cur, expected *Checkpoint) bool {
 }
 
 // Supersedes reports whether row a is a later state of the same object than row
-// b. Rows are ordered by (__rv, __ts), matching the <table>_current view: a
-// stale-TTL or cluster-removal tombstone reuses the __rv of the object's last
-// known row, so if the object turns out to still exist at that same __rv, the
-// row re-adding it wins by its later __ts. In a complete tie DELETED wins, and
+// b. Rows are ordered by (_icekube_rv, _icekube_ts), matching the <table>_current view: a
+// stale-TTL or cluster-removal tombstone reuses the _icekube_rv of the object's last
+// known row, so if the object turns out to still exist at that same _icekube_rv, the
+// row re-adding it wins by its later _icekube_ts. In a complete tie DELETED wins, and
 // SNAPSHOT, which describes the state before any event at that time, loses.
 func Supersedes(aRV, aTS int64, aOp string, bRV, bTS int64, bOp string) bool {
 	// Zero marks the switch to opaque versions for the rest of the stream.
@@ -534,9 +534,9 @@ func tieRank(op string) int {
 type ClusterState struct {
 	tbl *table.Table // as it was scanned
 
-	Live    map[string]int64 // UID -> latest __rv of objects whose latest row is not DELETED
-	Deleted map[string]int64 // UID -> latest __rv of objects whose latest row is DELETED
-	MaxRV   int64            // highest __rv of any row read
+	Live    map[string]int64 // UID -> latest _icekube_rv of objects whose latest row is not DELETED
+	Deleted map[string]int64 // UID -> latest _icekube_rv of objects whose latest row is DELETED
+	MaxRV   int64            // highest _icekube_rv of any row read
 }
 
 // ScanLiveUIDs returns the Live part of ScanClusterState.
@@ -548,7 +548,7 @@ func (s *Store) ScanLiveUIDs(ctx context.Context, ident table.Identifier, cluste
 	return state.Live, nil
 }
 
-// ScanClusterState projects only (__uid, __rv, __op, __ts) for the given cluster
+// ScanClusterState projects only (_icekube_uid, _icekube_rv, _icekube_op, _icekube_ts) for the given cluster
 // from the Iceberg table and returns the latest state of every object. Used during
 // resyncs to compute minimal diffs and synthesize DELETED tombstones for offline
 // deletes. Rows before the cluster's latest daily snapshot are not read.
@@ -590,7 +590,7 @@ func (s *Store) ScanClusterState(ctx context.Context, ident table.Identifier, cl
 
 // UpsertWithCheckpoint atomically commits a micro-batch into a mode=upsert table
 // using Iceberg V2 RowDelta: dataRecords (ADDED/MODIFIED rows) as new DataFiles
-// and deleteUIDs (MODIFIED/DELETED keys) as Equality Delete files on (__cluster, __uid),
+// and deleteUIDs (MODIFIED/DELETED keys) as Equality Delete files on (_icekube_cluster, _icekube_uid),
 // alongside updating icekube.checkpoint.<cluster> in the same transaction.
 func (s *Store) UpsertWithCheckpoint(
 	ctx context.Context,
@@ -632,7 +632,7 @@ func (s *Store) stageAndCommit(
 	return stage.Commit(ctx, cluster, expectedPrev, next, false)
 }
 
-// DeleteCluster atomically deletes all rows for __cluster == cluster and its
+// DeleteCluster atomically deletes all rows for _icekube_cluster == cluster and its
 // checkpoint from a mode=upsert table, retrying conflicts. It returns ErrFenced,
 // deleting nothing, if the checkpoint changes meanwhile, i.e. the cluster is
 // being synced again.

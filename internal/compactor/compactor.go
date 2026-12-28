@@ -34,7 +34,7 @@ type Options struct {
 	CommitTimeout time.Duration
 	// Retention specifies how long historical (superseded or DELETED) rows are kept.
 	// When > 0, superseded rows and DELETED tombstones older than Now-Retention are pruned,
-	// while the latest row for every currently-live (__op != 'DELETED') object is ALWAYS kept.
+	// while the latest row for every currently-live (_icekube_op != 'DELETED') object is ALWAYS kept.
 	// With DailySnapshots, whole UTC days are dropped instead.
 	// When <= 0, no rows are dropped (pure file bin-packing & sorting).
 	Retention time.Duration
@@ -98,7 +98,7 @@ type TableStats struct {
 	MetadataDeleted  int
 }
 
-// CompactTable compacts small Parquet files, sorts rows by (namespace, name, __uid, __rv),
+// CompactTable compacts small Parquet files, sorts rows by (namespace, name, _icekube_uid, _icekube_rv),
 // optionally prunes superseded/deleted rows past Options.Retention, and
 // optionally expires old Iceberg snapshots.
 //
@@ -752,7 +752,7 @@ type objectRows struct {
 	rvs, tss          []int64
 }
 
-// compare orders rows for storage. Sorting by __cluster first keeps each cluster's
+// compare orders rows for storage. Sorting by _icekube_cluster first keeps each cluster's
 // rows contiguous for min/max row-group pruning in bucketed/unpartitioned tables;
 // sorting by name before the random UID puts near-identical objects of a workload
 // next to each other, which is what Parquet compresses best.
@@ -812,7 +812,7 @@ func (o objectRows) latest() map[string]int {
 }
 
 // selectAndSortRows computes which row indices survive retention pruning (if enabled)
-// and returns them in the order of objectRows.compare for resource tables or (__cluster, __ts)
+// and returns them in the order of objectRows.compare for resource tables or (_icekube_cluster, _icekube_ts)
 // for append-only metadata tables (icekube_clusters, icekube_errors).
 func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutoffMicros int64) ([]int64, error) {
 	rows, ok := readObjectRows(arrowTbl)
@@ -846,9 +846,9 @@ func selectAndSortRows(arrowTbl arrow.Table, tableName string, prune bool, cutof
 }
 
 // selectAndSortMetadataRows handles append-only metadata tables (icekube_clusters,
-// icekube_errors) that have (__cluster, __ts) without (__uid, __rv, __op):
-// sorts by (__cluster, __ts), prunes rows older than cutoffMicros, and for
-// icekube_clusters always preserves the latest probe row per __cluster.
+// icekube_errors) that have (_icekube_cluster, _icekube_ts) without (_icekube_uid, _icekube_rv, _icekube_op):
+// sorts by (_icekube_cluster, _icekube_ts), prunes rows older than cutoffMicros, and for
+// icekube_clusters always preserves the latest probe row per _icekube_cluster.
 func selectAndSortMetadataRows(arrowTbl arrow.Table, tableName string, prune bool, cutoffMicros int64) []int64 {
 	n := int(arrowTbl.NumRows())
 	sc := arrowTbl.Schema()

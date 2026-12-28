@@ -376,10 +376,10 @@ current-context: test-cluster
 	}
 
 	// Verify synthetic flags and that pod-a received a synthetic DELETED tombstone at rv=200.
-	uidIdx := arrowTbl.Schema().FieldIndices("__uid")[0]
-	rvIdx := arrowTbl.Schema().FieldIndices("__rv")[0]
-	opIdx := arrowTbl.Schema().FieldIndices("__op")[0]
-	synIdx := arrowTbl.Schema().FieldIndices("__synthetic")[0]
+	uidIdx := arrowTbl.Schema().FieldIndices("_icekube_uid")[0]
+	rvIdx := arrowTbl.Schema().FieldIndices("_icekube_rv")[0]
+	opIdx := arrowTbl.Schema().FieldIndices("_icekube_op")[0]
+	synIdx := arrowTbl.Schema().FieldIndices("_icekube_synthetic")[0]
 
 	var foundLiveMod, foundSynDel, foundSynAddC bool
 	uidChunks := arrowTbl.Column(uidIdx).Data().Chunks()
@@ -418,7 +418,7 @@ current-context: test-cluster
 		t.Fatalf("unexpected live UIDs after 410 resync: %v", live)
 	}
 
-	// Verify removing test-cluster from kubeconfig synthesizes DELETED tombstones (__synthetic=true)
+	// Verify removing test-cluster from kubeconfig synthesizes DELETED tombstones (_icekube_synthetic=true)
 	// for all remaining live UIDs (uid-b and uid-c).
 	r.tombstoneRemovedCluster(context.Background(), "test-cluster")
 

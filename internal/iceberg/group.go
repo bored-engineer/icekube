@@ -152,7 +152,7 @@ func (t *turn) take(c *checkpointCommit) []*checkpointCommit {
 // icekube.checkpoint.<cluster>, retrying failures with backoff. Every attempt,
 // including iceberg-go's internal conflict replays, is fenced: it returns
 // ErrFenced once another owner has advanced the checkpoint past expectedPrev, and
-// ErrDayClosed if the lowest __ts of the committed rows is in a closed day.
+// ErrDayClosed if the lowest _icekube_ts of the committed rows is in a closed day.
 func (s *Store) commitWithCheckpoint(
 	ctx context.Context,
 	ident table.Identifier,

@@ -62,10 +62,10 @@ type Config struct {
 	CloudAuth     cloudauth.Config `yaml:"cloudAuth"`
 
 	// Global defaults applied when per-resource fields are omitted.
-	// ClusterBuckets controls how __cluster is partitioned in Iceberg:
-	//   nil (omitted): identity(__cluster) [default, best for small fleets]
+	// ClusterBuckets controls how _icekube_cluster is partitioned in Iceberg:
+	//   nil (omitted): identity(_icekube_cluster) [default, best for small fleets]
 	//   0:             no cluster partition (best for tiny tables across large fleets)
-	//   N > 0:         bucket(N, __cluster) (best for thousands of clusters)
+	//   N > 0:         bucket(N, _icekube_cluster) (best for thousands of clusters)
 	ClusterBuckets       *int          `yaml:"clusterBuckets"`
 	MaxConcurrentResyncs int           `yaml:"maxConcurrentResyncs"`
 	FlushInterval        time.Duration `yaml:"flushInterval"`
@@ -143,7 +143,7 @@ type ResourceConfig struct {
 	Mode           string `yaml:"mode"` // "append" (default) or "upsert"
 	PartitionByDay *bool  `yaml:"partitionByDay"`
 	// ClusterBuckets overrides Config.ClusterBuckets for this table.
-	// nil = identity(__cluster), 0 = unpartitioned on __cluster, N > 0 = bucket(N, __cluster).
+	// nil = identity(_icekube_cluster), 0 = unpartitioned on _icekube_cluster, N > 0 = bucket(N, _icekube_cluster).
 	ClusterBuckets *int `yaml:"clusterBuckets"`
 	// DailySnapshot makes "icekube compact" write a SNAPSHOT row for every live
 	// object at the start of each UTC day. Defaults to PartitionByDay.
@@ -189,8 +189,8 @@ func (r ResourceConfig) GVK() schema.GroupVersionKind {
 }
 
 // EffectiveClusterBuckets returns the cluster partitioning setting for this resource:
-// icebergstore.ClusterPartitionIdentity (-1) for identity(__cluster),
-// icebergstore.ClusterPartitionNone (0) for no cluster partition, or N > 0 for bucket(N, __cluster).
+// icebergstore.ClusterPartitionIdentity (-1) for identity(_icekube_cluster),
+// icebergstore.ClusterPartitionNone (0) for no cluster partition, or N > 0 for bucket(N, _icekube_cluster).
 func (r ResourceConfig) EffectiveClusterBuckets() int {
 	if r.ClusterBuckets == nil {
 		return icebergstore.ClusterPartitionIdentity
@@ -198,7 +198,7 @@ func (r ResourceConfig) EffectiveClusterBuckets() int {
 	return *r.ClusterBuckets
 }
 
-// ShouldPartitionByDay returns whether the table should partition by day(__ts) in addition to cluster.
+// ShouldPartitionByDay returns whether the table should partition by day(_icekube_ts) in addition to cluster.
 // Always false for upsert tables because Iceberg Equality Deletes are partition-scoped.
 func (r ResourceConfig) ShouldPartitionByDay() bool {
 	if r.IsUpsert() {

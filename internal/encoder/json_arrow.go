@@ -147,8 +147,8 @@ func (e *BatchEncoder) SetGVK(gvk schema.GroupVersionKind) {
 	e.typeMeta = map[string]string{"apiVersion": apiVersion, "kind": kind}
 }
 
-// SetRVOffset sets the value added to every resourceVersion written to __rv. It
-// keeps __rv increasing after a cluster's own resourceVersions went backwards.
+// SetRVOffset sets the value added to every resourceVersion written to _icekube_rv. It
+// keeps _icekube_rv increasing after a cluster's own resourceVersions went backwards.
 func (e *BatchEncoder) SetRVOffset(offset int64) {
 	e.rvOffset = offset
 }

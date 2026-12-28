@@ -30,7 +30,7 @@ func CurrentStateViewIdent(sourceTable table.Identifier) table.Identifier {
 
 // CurrentStateSelectSQL generates an ANSI-compatible SQL SELECT statement that
 // projects the exact live state of an append-only icekube resource table,
-// ordering each (__cluster, __uid) as in Supersedes and excluding deleted objects.
+// ordering each (_icekube_cluster, _icekube_uid) as in Supersedes and excluding deleted objects.
 func CurrentStateSelectSQL(sourceTable table.Identifier, tblSchema *iceberg.Schema) string {
 	return currentStateSelectSQL("ansi", sourceTable, tblSchema, 0)
 }
@@ -107,7 +107,7 @@ FROM (
     SELECT %s,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
+               ORDER BY CASE WHEN %s = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE %s WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
            ) AS _icekube_rn
     FROM %s%s
 ) t
@@ -115,7 +115,7 @@ WHERE _icekube_rn = 1 AND %s != 'DELETED'`,
 				colList,
 				colList,
 				schema.ColCluster, schema.ColUID,
-				schema.ColRV, schema.ColTS,
+				schema.ColRV, schema.ColRV, schema.ColTS, schema.ColOp,
 				src, where,
 				schema.ColOp,
 			)
@@ -127,13 +127,13 @@ FROM (
     SELECT *,
            ROW_NUMBER() OVER (
                PARTITION BY %s, %s
-               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
+               ORDER BY CASE WHEN %s = 0 THEN 1 ELSE 0 END DESC, %s DESC, %s DESC, CASE %s WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
            ) AS _icekube_rn
     FROM %s%s
 )
 WHERE _icekube_rn = 1 AND %s != 'DELETED'`,
 		schema.ColCluster, schema.ColUID,
-		schema.ColRV, schema.ColTS,
+		schema.ColRV, schema.ColRV, schema.ColTS, schema.ColOp,
 		src, where,
 		schema.ColOp,
 	)

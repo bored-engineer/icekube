@@ -93,7 +93,7 @@ func TestAdditiveSchemaEvolutionAndOptimisticFencing(t *testing.T) {
 
 func TestCurrentStateViewSQL(t *testing.T) {
 	sql := CurrentStateViewSQL(table.Identifier{"k8s", "core_pods"}, "")
-	for _, want := range []string{"k8s.core_pods_current", "__cluster", "__uid", "__rv", "__op != 'DELETED'"} {
+	for _, want := range []string{"k8s.core_pods_current", "_icekube_cluster", "_icekube_uid", "_icekube_rv", "_icekube_op != 'DELETED'"} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("CurrentStateViewSQL missing %q:\n%s", want, sql)
 		}
@@ -140,7 +140,7 @@ func TestEnsureCurrentStateView(t *testing.T) {
 			t.Fatalf("expected 4 SQL dialect representations, got %d", len(v.CurrentVersion().Representations))
 		}
 		sql := v.CurrentVersion().Representations[0].SQL
-		if !strings.Contains(sql, "nodeName") || !strings.Contains(sql, "ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC") {
+		if !strings.Contains(sql, "nodeName") || !strings.Contains(sql, "ORDER BY CASE WHEN _icekube_rv = 0 THEN 1 ELSE 0 END DESC, _icekube_rv DESC") {
 			t.Fatalf("unexpected view SQL:\n%s", sql)
 		}
 	}

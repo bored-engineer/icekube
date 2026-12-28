@@ -10,7 +10,7 @@ clusterFilter: cluster.tags["env"] in ["prod", "staging"] && !cluster.context.ma
 
 | Variable | Value |
 |---|---|
-| `cluster.context`, `cluster.server` | Context name (`__cluster`) and API server address |
+| `cluster.context`, `cluster.server` | Context name (`_icekube_cluster`) and API server address |
 | `cluster.name` | Name in the cloud, or of the cluster entry in the kubeconfig |
 | `cluster.provider` | `eks`, `gke` or `aks` |
 | `cluster.id`, `cluster.account`, `cluster.location` | ARN or resource ID; account, project or subscription; region or zone |
@@ -86,11 +86,11 @@ discovery:
 
 Such an entry cannot also search accounts or regions, but other entries of the same provider can.
 
-| Provider | Context name (`__cluster`) | Permissions of the identity |
+| Provider | Context name (`_icekube_cluster`) | Permissions of the identity |
 |---|---|---|
-| `eks` | `aws/<account>/<region>/<name>` | `eks:DescribeCluster`; without `clusters`, `eks:ListClusters`; without `regions` either, `account:ListRegions`; with `accountRole`, `sts:AssumeRole` on those roles and, without `accounts` and `clusters`, `organizations:ListAccounts`, plus `organizations:ListTagsForResource` if `accountFilter` uses tags |
+| `eks` | `<partition>/<account>/<region>/<name>` (`aws/...`, `aws-cn/...`, `aws-us-gov/...`) | `eks:DescribeCluster`; without `clusters`, `eks:ListClusters`; without `regions` either, `account:ListRegions`; with `accountRole`, `sts:AssumeRole` on those roles and, without `accounts` and `clusters`, `organizations:ListAccounts`, plus `organizations:ListTagsForResource` if `accountFilter` uses tags |
 | `gke` | `gcp/<project>/<location>/<name>` | `container.clusters.list`, or `container.clusters.get` for listed `clusters`; `container.clusters.connect` for clusters with a DNS endpoint; for `scopes`, `cloudasset.assets.searchAllResources` and the Cloud Asset API enabled, plus `resourcemanager.projects.get` and the Cloud Resource Manager API if `accountFilter` uses names or tags. Without a list or `scopes`, only `resourcemanager.projects.get` and the Cloud Resource Manager API |
-| `aks` | `azure/<subscription>/<resource group>/<name>` | Read access to the clusters and the "Azure Kubernetes Service Cluster User" role |
+| `aks` | `<cloud>/<subscription>/<resource group>/<name>` (`azure/...`, `azure-china/...`, `azure-government/...`) | Read access to the clusters and the "Azure Kubernetes Service Cluster User" role |
 
 - **AWS regions:** without `regions`, icekube searches all regions that are enabled in each account and that `regionFilter` selects. Exclude regions that a service control policy blocks or that have no EKS, as they would count as failed. Roles are assumed in the region of the pod (`AWS_REGION`, or else `us-east-1`); in AWS GovCloud or China, set `AWS_REGION` or list `regions`.
 - icekube logs in to each cluster with the identity that found it (see [Authentication](#authentication)), which also needs permission to `list` and `watch` the configured resources there.
@@ -121,9 +121,9 @@ Each cluster in the kubeconfig carries metadata from the cloud API as the extens
 
 ```sql
 -- Trino: clusters by team
-SELECT __cluster, json_extract_scalar(
+SELECT _icekube_cluster, json_extract_scalar(
          namedCluster.cluster.extensions['client.authentication.k8s.io/exec'], '$.tags.team') AS team
-FROM (SELECT *, row_number() OVER (PARTITION BY __cluster ORDER BY __ts DESC) AS rn FROM k8s.icekube_clusters)
+FROM (SELECT *, row_number() OVER (PARTITION BY _icekube_cluster ORDER BY _icekube_ts DESC) AS rn FROM k8s.icekube_clusters)
 WHERE rn = 1;
 ```
 

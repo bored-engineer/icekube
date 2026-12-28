@@ -64,8 +64,8 @@ Set `catalog.properties.type` to select any supported Iceberg catalog backend:
 | `group`, `version`, `resource`, `kind` | — | Kubernetes GVR/GVK to stream (`group: ""` for core v1). Discovery supplies an omitted kind. A conflicting kind stops that stream and records an error. |
 | `tableName` | `<group>_<resource>` | Override Iceberg table name (core group defaults to `core_<resource>`). Required when two entries would share a table, e.g. two versions of one resource. |
 | `mode` | `append` | `append` (CDC log + auto-created `_current` view) or `upsert` (V2 Equality Deletes). |
-| `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `day(__ts)` in addition to the cluster partition. |
-| `clusterBuckets` | omitted (`identity`) | How `__cluster` is partitioned (also settable globally): omitted = `identity(__cluster)`, `0` = no cluster partition (best for small tables across large fleets), `N > 0` = `bucket(N, __cluster)` (recommended for hundreds or thousands of clusters). |
+| `partitionByDay` | `true` (`append`) / `false` (`upsert`) | Partition by `day(_icekube_ts)` in addition to the cluster partition. |
+| `clusterBuckets` | omitted (`identity`) | How `_icekube_cluster` is partitioned (also settable globally): omitted = `identity(_icekube_cluster)`, `0` = no cluster partition (best for small tables across large fleets), `N > 0` = `bucket(N, _icekube_cluster)` (recommended for hundreds or thousands of clusters). |
 | `dailySnapshot` | same as `partitionByDay` | Have `icekube compact` write a `SNAPSHOT` row for every live object at the start of each UTC day. Consider disabling it for high-volume, short-lived resources such as Events. |
 | `coalesce` | `false` (`append`) / `true` (`upsert`) | Coalesce rapid updates for the same UID within a micro-batch. Disabled by default in `append` mode to preserve every state change; always enabled in `upsert` mode. |
 | `preferJSON` | `false` | Force JSON wire format instead of Protobuf-first decoding. |
@@ -118,7 +118,7 @@ tableProperties:
 | `write.parquet.page-size-bytes` | `1048576` (1 MiB) | Row groups are measured in whole pages, so their size is not exact. |
 | `write.parquet.compression-codec`, `write.parquet.compression-level` | `zstd`, codec's default | For example `9` for smaller files at the cost of more CPU time. |
 
-- New resource tables default to `write.metadata.metrics.default=none` with explicit stats enabled on system and metadata columns (`__cluster`, `__uid`, `__rv`, `__op`, `__synthetic`, `__ts`, `metadata.namespace`, `metadata.name`, `metadata.creationTimestamp`) to avoid computing bounds on hundreds of nested `spec`/`status` leaf columns. Override via `tableProperties` if you need stats on additional columns.
+- New resource tables default to `write.metadata.metrics.default=none` with explicit stats enabled on system and metadata columns (`_icekube_cluster`, `_icekube_uid`, `_icekube_rv`, `_icekube_op`, `_icekube_synthetic`, `_icekube_ts`, `metadata.namespace`, `metadata.name`, `metadata.creationTimestamp`) to avoid computing bounds on hundreds of nested `spec`/`status` leaf columns. Override via `tableProperties` if you need stats on additional columns.
 - Properties are updated when a stream starts and before each compaction. One that is removed from the configuration is removed from the tables as well. Properties that icekube did not set are left alone.
 - `icekube compact` rewrites a partition once it has `--min-files` files smaller than 75% of the target size. After raising the target size, existing files are therefore merged, but after lowering it, larger files are not split.
 - Files written by streams are limited by `flushInterval` and `maxBatchBytes`, and usually much smaller.

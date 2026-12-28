@@ -124,7 +124,7 @@ func tableRows(t *testing.T, cat catalog.Catalog) []string {
 	col := func(name string) []arrow.Array {
 		return at.Column(at.Schema().FieldIndices(name)[0]).Data().Chunks()
 	}
-	uids, rvs, ops := col("__uid"), col("__rv"), col("__op")
+	uids, rvs, ops := col("_icekube_uid"), col("_icekube_rv"), col("_icekube_op")
 	var out []string
 	for c := range uids {
 		for i := 0; i < uids[c].Len(); i++ {
@@ -156,12 +156,12 @@ func ensurePods(t *testing.T, store *icebergstore.Store, appendMode bool) *encod
 		mode = "append"
 	}
 	tbl, err := store.EnsureResourceTable(context.Background(), podsIdent, iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "__cluster", Type: str, Required: true},
-		iceberg.NestedField{ID: 2, Name: "__uid", Type: str, Required: true},
-		iceberg.NestedField{ID: 3, Name: "__rv", Type: long, Required: true},
-		iceberg.NestedField{ID: 4, Name: "__op", Type: str, Required: true},
-		iceberg.NestedField{ID: 5, Name: "__synthetic", Type: iceberg.PrimitiveTypes.Bool, Required: true},
-		iceberg.NestedField{ID: 6, Name: "__ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
+		iceberg.NestedField{ID: 1, Name: "_icekube_cluster", Type: str, Required: true},
+		iceberg.NestedField{ID: 2, Name: "_icekube_uid", Type: str, Required: true},
+		iceberg.NestedField{ID: 3, Name: "_icekube_rv", Type: long, Required: true},
+		iceberg.NestedField{ID: 4, Name: "_icekube_op", Type: str, Required: true},
+		iceberg.NestedField{ID: 5, Name: "_icekube_synthetic", Type: iceberg.PrimitiveTypes.Bool, Required: true},
+		iceberg.NestedField{ID: 6, Name: "_icekube_ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
 	), appendMode, mode, "v1/pods")
 	if err != nil {
 		t.Fatalf("EnsureTable: %v", err)

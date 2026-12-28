@@ -30,7 +30,7 @@ const (
 	clusterLayoutOther
 )
 
-// clusterPartitionLayout classifies how spec partitions __cluster.
+// clusterPartitionLayout classifies how spec partitions _icekube_cluster.
 func clusterPartitionLayout(spec iceberg.PartitionSpec) (layout clusterLayout, bucketField int) {
 	layout = clusterLayoutNone
 	for _, f := range spec.Fields() {
@@ -69,7 +69,7 @@ func dayPartitionField(spec iceberg.PartitionSpec) int {
 	return 0
 }
 
-// compactByBuckets compacts a bucket(N, __cluster) or unpartitioned/day-only table.
+// compactByBuckets compacts a bucket(N, _icekube_cluster) or unpartitioned/day-only table.
 // For bucketed tables it discovers active buckets from a single PlanFiles call and
 // compacts up to concurrency buckets in parallel (with serialized commits).
 func (c *clusterCompactor) compactByBuckets(

@@ -119,7 +119,7 @@ func containsUID(ctx context.Context, store *icebergstore.Store, id table.Identi
 	if tbl.CurrentSnapshot() == nil {
 		return false, nil
 	}
-	rows, err := tbl.Scan(table.WithSelectedFields("__uid"), table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("__uid"), uid))).ToArrowTable(ctx)
+	rows, err := tbl.Scan(table.WithSelectedFields("_icekube_uid"), table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("_icekube_uid"), uid))).ToArrowTable(ctx)
 	if err != nil {
 		return false, err
 	}

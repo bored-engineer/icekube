@@ -199,8 +199,8 @@ current-context: upsert-cluster
 		arrowTbl.Release()
 		t.Fatalf("expected exactly 1 live row in upsert table, got %d", arrowTbl.NumRows())
 	}
-	uidCol := arrowTbl.Column(arrowTbl.Schema().FieldIndices("__uid")[0]).Data().Chunk(0).(*array.String)
-	rvCol := arrowTbl.Column(arrowTbl.Schema().FieldIndices("__rv")[0]).Data().Chunk(0).(*array.Int64)
+	uidCol := arrowTbl.Column(arrowTbl.Schema().FieldIndices("_icekube_uid")[0]).Data().Chunk(0).(*array.String)
+	rvCol := arrowTbl.Column(arrowTbl.Schema().FieldIndices("_icekube_rv")[0]).Data().Chunk(0).(*array.Int64)
 	statusCol := arrowTbl.Column(arrowTbl.Schema().FieldIndices("status")[0]).Data().Chunk(0).(*array.Struct)
 	if uidCol.Value(0) != "uid-b" || rvCol.Value(0) != 105 || statusCol.Field(0).(*array.String).Value(0) != "Running" {
 		arrowTbl.Release()

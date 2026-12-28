@@ -33,7 +33,7 @@ const (
 )
 
 // ErrDayClosed is returned for commits of rows belonging to a day that already
-// has a snapshot following it. The rows must be encoded again with a current __ts.
+// has a snapshot following it. The rows must be encoded again with a current _icekube_ts.
 var ErrDayClosed = errors.New("day is closed for writing")
 
 func microsProperty(tbl *table.Table, key string) (int64, bool) {
@@ -65,7 +65,7 @@ func checkOpen(tbl *table.Table, minTS int64) error {
 	return nil
 }
 
-// minTimestamp returns the lowest __ts in records.
+// minTimestamp returns the lowest _icekube_ts in records.
 func minTimestamp(records ...arrow.RecordBatch) int64 {
 	lowest := int64(math.MaxInt64)
 	for _, rec := range records {

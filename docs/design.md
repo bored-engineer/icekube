@@ -9,7 +9,7 @@
 
 ### Goals
 * **Stateless operation**: No local disk, embedded DB, Redis, or Postgres required. All sync offsets (`resourceVersion`, `owner`, `updated_at`) live atomically inside Iceberg table properties.
-* **Multi-cluster & multi-resource**: Ingest arbitrary core Kubernetes resources (`Pod`, `Deployment`, `DaemonSet`, etc.) and CRDs from N clusters into unified per-resource Iceberg tables with an injected `__cluster` column.
+* **Multi-cluster & multi-resource**: Ingest arbitrary core Kubernetes resources (`Pod`, `Deployment`, `DaemonSet`, etc.) and CRDs from N clusters into unified per-resource Iceberg tables with an injected `_icekube_cluster` column.
 * **Full native schemas**: Preserve the complete structured Kubernetes object schema in Parquet/Iceberg (discovered via OpenAPI v3) for full columnar pruning, predicate pushdown, and compression.
 * **Exact recovery from `410 Gone`**: Recover cleanly from expired watch histories and cold starts without leaving behind stale ("ghost") deleted resources.
 * **Resync memory**. Each worker stages one chunk of Parquet data at a time. Both modes retain a set of initial UIDs to reject duplicate objects across pages and chunks, plus file descriptors until commit. Append resyncs also retain prior UID state. The default limit is two concurrent resyncs per process.
@@ -75,30 +75,30 @@ flowchart LR
 * **One Iceberg table per GVK** named `<namespace>.<group>_<resource>` (using `core` for the empty core group, e.g., `k8s.core_pods`, `k8s.apps_deployments`, `k8s.cert_manager_io_certificates`), with an optional per-GVK `tableName` override. Two resources must not share a table (e.g. two versions of one resource need a `tableName`); such configs are rejected.
   * Including the API group prevents CRD name collisions, while omitting the API version (`v1`) matches Kubernetes' single-storage-version model so `v1beta1 → v1` upgrades do not split tables.
 * **Partitioning**:
-  * **`mode: append`**: `(identity(__cluster), day(__ts))` default (configurable per GVK to `identity(__cluster)`).
-  * **`mode: upsert`**: Strictly `identity(__cluster)` (Iceberg Equality Deletes are partition-scoped).
+  * **`mode: append`**: `(identity(_icekube_cluster), day(_icekube_ts))` default (configurable per GVK to `identity(_icekube_cluster)`).
+  * **`mode: upsert`**: Strictly `identity(_icekube_cluster)` (Iceberg Equality Deletes are partition-scoped).
 
 ### 3.2 Injected Metadata Columns
-Alongside the full Kubernetes object structure (`apiVersion`, `kind`, `metadata`, `spec`, `status`, etc.), `icekube` injects six top-level metadata columns prefixed with `__` (Avro/Iceberg/SQL-safe without quoting, and guaranteed never to collide with upstream Kubernetes `camelCase` fields):
+Alongside the full Kubernetes object structure (`apiVersion`, `kind`, `metadata`, `spec`, `status`, etc.), `icekube` injects six top-level metadata columns prefixed with `_icekube_` (Avro/Iceberg/SQL-safe without quoting, and guaranteed never to collide with upstream Kubernetes `camelCase` fields or engine system columns):
 
 | Field ID | Column | Iceberg Type | Required | Purpose |
 | :---: | :--- | :--- | :---: | :--- |
-| `1` | `__cluster` | `string` | Yes | Kubeconfig context name; partition key |
-| `2` | `__uid` | `string` | Yes | Promoted from `metadata.uid` for fast SQL `PARTITION BY` and Equality Deletes |
-| `3` | `__rv` | `long` | Yes | Numeric `metadata.resourceVersion` (etcd `modRevision`) for total ordering & cross-table point-in-time joins, plus an offset once a cluster has been rebuilt or restored (section 5.3) |
-| `4` | `__op` | `string` | Yes | Event operation: `ADDED`, `MODIFIED`, or `DELETED`; or `SNAPSHOT` for the state of a live object at the start of a day (section 8.1) |
-| `5` | `__synthetic` | `boolean` | Yes | `false` for live `Watch` events; `true` for cold-start `List`, `410 Gone` diff rows/tombstones, cluster removal / `staleTTL` tombstones, and `SNAPSHOT` rows |
-| `6` | `__ts` | `timestamptz` | Yes | Ingestion timestamp (UTC), which never goes backwards within a cluster as long as worker clocks differ by less than an hour; midnight for `SNAPSHOT` rows |
+| `1` | `_icekube_cluster` | `string` | Yes | Kubeconfig context name; partition key |
+| `2` | `_icekube_uid` | `string` | Yes | Promoted from `metadata.uid` for fast SQL `PARTITION BY` and Equality Deletes |
+| `3` | `_icekube_rv` | `long` | Yes | Numeric `metadata.resourceVersion` (etcd `modRevision`) for total ordering & cross-table point-in-time joins, plus an offset once a cluster has been rebuilt or restored (section 5.3) |
+| `4` | `_icekube_op` | `string` | Yes | Event operation: `ADDED`, `MODIFIED`, or `DELETED`; or `SNAPSHOT` for the state of a live object at the start of a day (section 8.1) |
+| `5` | `_icekube_synthetic` | `boolean` | Yes | `false` for live `Watch` events; `true` for cold-start `List`, `410 Gone` diff rows/tombstones, cluster removal / `staleTTL` tombstones, and `SNAPSHOT` rows |
+| `6` | `_icekube_ts` | `timestamptz` | Yes | Ingestion timestamp (UTC), which never goes backwards within a cluster as long as worker clocks differ by less than an hour; midnight for `SNAPSHOT` rows |
 
 ### 3.3 Metadata Tables (`icekube_clusters` & `icekube_errors`)
-Both metadata tables are append-only, partitioned by `(identity(__cluster), day(__ts))`, and automatically maintained by `icekube compact`:
+Both metadata tables are append-only, partitioned by `(identity(_icekube_cluster), day(_icekube_ts))`, and automatically maintained by `icekube compact`:
 
 * **`<namespace>.icekube_clusters`**:
   * Before starting streams on a cluster (and on kubeconfig reload), `icekube` probes `/version` and runs **Kubernetes Aggregated Discovery (v2)** (`GroupsAndMaybeResources`), bounded by `probeTimeout` (default `10s`) so IP-restricted firewalls fail fast.
   * Any configured GVR not supported (or lacking `list`/`watch` verbs) on a cluster is skipped automatically, and missing `kind` values are auto-filled from discovery. Every cluster is re-probed roughly every 10 minutes to discover new CRDs and refresh version and API metadata. A configured kind that conflicts with discovery prevents that stream from running.
-  * Appends a row containing `__cluster`, `__ts`, `__owner`, `version` (`major`, `minor`, `gitVersion`, `gitCommit`, `gitTreeState`, `buildDate`, `goVersion`, `compiler`, `platform`), `namedCluster` (full kubeconfig `NamedCluster`: `name`, `cluster: {server, tlsServerName, insecureSkipTLSVerify, certificateAuthority, certificateAuthorityData, proxyURL, disableCompression, minConnectionPoolSize, extensions}`), `apiGroups` (structured groups, versions, resources, kinds, verbs, shortNames), `supportedResources`, and `skippedResources`.
+  * Appends a row containing `_icekube_cluster`, `_icekube_ts`, `__owner`, `version` (`major`, `minor`, `gitVersion`, `gitCommit`, `gitTreeState`, `buildDate`, `goVersion`, `compiler`, `platform`), `namedCluster` (full kubeconfig `NamedCluster`: `name`, `cluster: {server, tlsServerName, insecureSkipTLSVerify, certificateAuthority, certificateAuthorityData, proxyURL, disableCompression, minConnectionPoolSize, extensions}`), `apiGroups` (structured groups, versions, resources, kinds, verbs, shortNames), `supportedResources`, and `skippedResources`.
 * **`<namespace>.icekube_errors`**:
-  * Records classified probe, stream, and commit failures (`__cluster`, `__ts`, `__owner`, `group`, `version`, `resource`, `kind`, `phase`, `reason`, `httpStatus`, `message`) so missing historical data (e.g., `403 Forbidden` RBAC gaps, `timeout` IP allowlist drops, `401 Unauthorized`) is directly queryable in SQL.
+  * Records classified probe, stream, and commit failures (`_icekube_cluster`, `_icekube_ts`, `__owner`, `group`, `version`, `resource`, `kind`, `phase`, `reason`, `httpStatus`, `message`) so missing historical data (e.g., `403 Forbidden` RBAC gaps, `timeout` IP allowlist drops, `401 Unauthorized`) is directly queryable in SQL.
   * Deduplicated per `(cluster, GVR)` with a 15-minute cooldown (reset on recovery) to prevent small-file storms on persistent errors.
 
 ### 3.4 Schema Discovery: OpenAPI v3 → Iceberg
@@ -117,7 +117,7 @@ Both metadata tables are append-only, partitioned by `(identity(__cluster), day(
 | `int32` / `int64` / `float` / `double` / `boolean` | Standard scalars | `int` / `long` / `float` / `double` / `boolean` |
 
 * **Nullability**: All Kubernetes payload fields are `optional` (nullable); only the six injected metadata columns are `required`.
-* **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `__`-prefixed `snake_case` for injected metadata.
+* **Column Naming**: Preserves exact Kubernetes `camelCase` for payload fields; uses `_icekube_`-prefixed `snake_case` for injected metadata.
 
 ### 3.5 Multi-Cluster Version Skew & Schema Evolution
 Resource tables bind their checkpoints to one API collection through the required `icekube.gvr` property. The runner validates that identity before schema evolution, cursor reuse and removal. The compactor checks all configured resource tables before maintenance. The runner and compactor retain the validated table UUID, API identity, write mode and partition spec across catalog reloads and transaction retries. Iceberg checks the UUID again at commit. A replacement stops the current operation, even if it uses the same name and API resource. View refresh compares the nested schema as well as the SQL text.
@@ -139,26 +139,26 @@ Each `(cluster, GVK)` worker buffers events and flushes on a wall-clock `flushIn
 
 ```sql
 CREATE OR REPLACE VIEW k8s.core_pods_current AS
-SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...
+SELECT _icekube_cluster, _icekube_uid, _icekube_rv, _icekube_op, _icekube_synthetic, _icekube_ts, ...
 FROM (
-    SELECT __cluster, __uid, __rv, __op, __synthetic, __ts, ...,
+    SELECT _icekube_cluster, _icekube_uid, _icekube_rv, _icekube_op, _icekube_synthetic, _icekube_ts, ...,
            ROW_NUMBER() OVER (
-               PARTITION BY __cluster, __uid
-               ORDER BY CASE WHEN __rv = 0 THEN 1 ELSE 0 END DESC, __rv DESC, __ts DESC, CASE __op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
+               PARTITION BY _icekube_cluster, _icekube_uid
+               ORDER BY CASE WHEN _icekube_rv = 0 THEN 1 ELSE 0 END DESC, _icekube_rv DESC, _icekube_ts DESC, CASE _icekube_op WHEN 'DELETED' THEN 2 WHEN 'SNAPSHOT' THEN 0 ELSE 1 END DESC
            ) AS _icekube_rn
     FROM k8s.core_pods
-    WHERE __ts >= TIMESTAMP '2026-12-26 00:00:00+00:00' -- once there are daily snapshots
+    WHERE _icekube_ts >= TIMESTAMP '2026-12-26 00:00:00+00:00' -- once there are daily snapshots
 ) t
-WHERE _icekube_rn = 1 AND __op != 'DELETED';
+WHERE _icekube_rn = 1 AND _icekube_op != 'DELETED';
 ```
 
-Analysts inspecting live watch transitions can filter `WHERE NOT __synthetic`.
+Analysts inspecting live watch transitions can filter `WHERE NOT _icekube_synthetic`.
 
 ### 4.3 `mode: upsert` (Optional)
 * Maintains the current state of every live object directly in the table (no SQL view needed):
-  * **Watch flushes**: Writes `ADDED`/`MODIFIED` rows as DataFiles and `(__cluster, __uid)` keys as Iceberg V2 Equality Delete files (`WriteEqualityDeletes`), committing both atomically via `NewRowDelta` + `SetProperties`.
+  * **Watch flushes**: Writes `ADDED`/`MODIFIED` rows as DataFiles and `(_icekube_cluster, _icekube_uid)` keys as Iceberg V2 Equality Delete files (`WriteEqualityDeletes`), committing both atomically via `NewRowDelta` + `SetProperties`.
   * **Cold start & `410 Gone`**: Stages Parquet files and replaces the cluster’s existing data and delete files with `ReplaceFiles`, or adds the files to an empty partition. The snapshot and checkpoint commit together.
-  * **Cluster removal / `staleTTL`**: Drops the cluster partition via `Delete` filtered to `__cluster == '<cluster>'`.
+  * **Cluster removal / `staleTTL`**: Drops the cluster partition via `Delete` filtered to `_icekube_cluster == '<cluster>'`.
 
 ---
 
@@ -189,16 +189,16 @@ sequenceDiagram
     W->>K: Watch(resourceVersion="12000", allowWatchBookmarks=true)
     K-->>W: 410 Gone (etcd compacted)
 
-    Note over W: Scan live UIDs (__uid, __rv, __op) for cluster-a
-    W->>IC: Projected scan WHERE __cluster = 'cluster-a'
+    Note over W: Scan live UIDs (_icekube_uid, _icekube_rv, _icekube_op) for cluster-a
+    W->>IC: Projected scan WHERE _icekube_cluster = 'cluster-a'
     IC-->>W: liveInIceberg map[uid]rv
 
     W->>K: WatchList (SendInitialEvents=true) / Paginated List
     loop Live objects (+ listRV="99500")
         K-->>W: Live object
-        Note over W: Missing -> ADDED(__synthetic=true)<br/>RV changed -> MODIFIED(__synthetic=true)<br/>RV unchanged -> skip
+        Note over W: Missing -> ADDED(_icekube_synthetic=true)<br/>RV changed -> MODIFIED(_icekube_synthetic=true)<br/>RV unchanged -> skip
     end
-    Note over W: Remaining UIDs in liveInIceberg -> DELETED(__synthetic=true, __rv=99500)
+    Note over W: Remaining UIDs in liveInIceberg -> DELETED(_icekube_synthetic=true, _icekube_rv=99500)
 
     W->>S3: Stage diff + tombstone Parquet DataFile(s)
     W->>IC: Single Atomic Commit: Append(diff files) + UpdateProperties(rv="99500")
@@ -212,7 +212,7 @@ A cluster rebuilt under the same context name, or whose etcd was restored from a
 * the server's current resourceVersion (a `limit=1` List before each watch) is below the checkpoint, or
 * the `kube-system` namespace UID differs from `cluster_uid` in the checkpoint or becomes available after an unknown identity. The runner retries the lookup before each resumed watch. This needs `get` on that namespace and is skipped if forbidden, in which case a cluster rebuilt with an already higher resourceVersion is not noticed.
 
-If listed resourceVersions are behind existing rows in an `append` table, the resync raises `rv_offset` in the checkpoint to the highest existing `__rv` and adds it to every `__rv` written from then on, keeping `__rv` increasing. `metadata.resourceVersion` always holds the original value.
+If listed resourceVersions are behind existing rows in an `append` table, the resync raises `rv_offset` in the checkpoint to the highest existing `_icekube_rv` and adds it to every `_icekube_rv` written from then on, keeping `_icekube_rv` increasing. `metadata.resourceVersion` always holds the original value.
 
 ---
 
@@ -255,12 +255,12 @@ icekube/
 
 ### 7.1 Kubeconfig Discovery & Dynamic Reload
 * Without a kubeconfig (`kubeconfig` / `KUBECONFIG`), streams only the cluster of the pod through its ServiceAccount, as `clusterName`. The default kubeconfig in the home directory is not used, so that a missing setting cannot start streaming whatever is in there.
-* Loads all clusters and auth (certs, tokens, OIDC, `exec` plugins) from a standard kubeconfig (`--kubeconfig` / `KUBECONFIG`), mapping each context name to `__cluster` (if the CEL expression `clusterFilter` selects it). Expressions are type-checked when loading the configuration, with one declared variable per field so that misspelled ones are errors. A failing evaluation makes the context invalid instead of removed.
+* Loads all clusters and auth (certs, tokens, OIDC, `exec` plugins) from a standard kubeconfig (`--kubeconfig` / `KUBECONFIG`), mapping each context name to `_icekube_cluster` (if the CEL expression `clusterFilter` selects it). Expressions are type-checked when loading the configuration, with one declared variable per field so that misspelled ones are errors. A failing evaluation makes the context invalid instead of removed.
 * Watches the kubeconfig's **parent directory** via `fsnotify` (catching atomic `rename` and Kubernetes `..data` symlink swaps), backed by a 30s SHA-256 content poll and `SIGHUP`. Relative file paths resolve against the kubeconfig's directory. Malformed files are rejected while retaining the last known-good config; a single unresolvable context is logged and keeps its last known-good entry without affecting other clusters, and is retried on every poll until it resolves.
 * **Reconciliation**:
   * **Added**: Starts cluster probe and resource workers.
   * **Modified** (including `ExecProvider` / `AuthProvider` / cert / endpoint changes): Restarts only the affected cluster.
-  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`__synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `__rv` of the row it supersedes and wins by its later `__ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `__rv` supersedes the tombstone. Workers track the complete configured name set independently of active streams, including contexts that temporarily fail validation. A shard remembers which clusters it served, so a removal between stopping one worker and starting its successor still triggers cleanup. Checkpoint fencing coordinates overlapping attempts. A returning cluster cancels its pending removal. The append checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after retention has dropped the last tombstone.
+  * **Removed from kubeconfig** (distinct from shard rebalance and pod shutdown): Stops workers and synthesizes `DELETED` (`_icekube_synthetic = true`) tombstones in `append` mode or drops the partition in `upsert` mode. Each tombstone reuses the `_icekube_rv` of the row it supersedes and wins by its later `_icekube_ts`, so if the cluster returns with an object unchanged, the resync row re-adding it at the same `_icekube_rv` supersedes the tombstone. Workers track the complete configured name set independently of active streams, including contexts that temporarily fail validation. A shard remembers which clusters it served, so a removal between stopping one worker and starting its successor still triggers cleanup. Checkpoint fencing coordinates overlapping attempts. A returning cluster cancels its pending removal. The append checkpoint is marked retired to force a full resync. Its cursor bounds earlier revisions even after retention has dropped the last tombstone.
   * **Grace period**: A context only counts as removed after being absent for `removalGrace` (default `1h`), so that a generated kubeconfig that is briefly incomplete does not delete a cluster's objects. Until then it keeps its last known entry and streams undisturbed. The period is tracked in memory; after a restart, the sweep below takes over.
   * **Failed cleanup**: The owning shard retries every minute until each table is cleaned up or the cluster is configured again.
   * **Removed while no worker was running**: The sweep includes unresolved contexts in the configured name set. With `staleTTL` set, checkpoints of clusters absent from the kubeconfig are swept at startup and every `orphanSweepInterval` (hourly), and tombstoned once older than `staleTTL` (so clusters owned by another deployment sharing the tables are left alone).
@@ -296,18 +296,18 @@ icekube compact --config config.yaml \
 
 * **Table properties**: `tableProperties` from the configuration is applied when a stream ensures its table and before each compaction. Their names are kept in `icekube.configured-properties`, so that one that is no longer configured is removed, while properties set by others are never touched.
 * **Conflict-free compaction**: Plans exact `DataFile`s (and `EqualityDeleteFiles` for `upsert` tables) per cluster, sorts rows (see section 8.2) via `arrow/compute.Take`, and commits via `ReplaceDataFiles` / `ReplaceFiles`—never blocking live `FastAppend` writers. Only partitions with at least `--min-files` small files, delete files, or rows to prune are rewritten. A file is small below 75% of `write.target-file-size-bytes`; counting larger ones would rewrite partitions that need several files on every run. Iceberg only starts a new row group or file between two record batches, so the sorted rows are written in slices of an eighth of a row group, by a single worker to keep their order.
-* **Retention (`--retention`)**: With daily snapshots, drops the files of whole days before `now - retention` without reading them, but never the cluster's latest snapshot day or later. Otherwise prunes superseded rows and `DELETED` tombstones older than `now - retention` individually, while **always preserving** the latest row of every live object (and the latest cluster probe per `__cluster` in `icekube_clusters`), and a winning tombstone that still masks a row inside the retention window.
+* **Retention (`--retention`)**: With daily snapshots, drops the files of whole days before `now - retention` without reading them, but never the cluster's latest snapshot day or later. Otherwise prunes superseded rows and `DELETED` tombstones older than `now - retention` individually, while **always preserving** the latest row of every live object (and the latest cluster probe per `_icekube_cluster` in `icekube_clusters`), and a winning tombstone that still masks a row inside the retention window.
 * **Snapshot expiration (`--expire-snapshots`)**: Runs `txn.ExpireSnapshots` safely without affecting Table Property checkpoints. These are Iceberg snapshots, not the daily ones.
 * **Metadata file cleanup (`--expire-metadata`)**: Every commit, including checkpoint-only ones, leaves the previous `*.metadata.json` file behind. This deletes those older than the given age that are neither current nor in the table's metadata log (the last 100 by default). A file is only deleted if it carries the table's own UUID, so tables sharing a location are safe. Tables with `gc.enabled=false`, compressed metadata files, and metadata stored outside the table's location are left alone. The storage credentials need permission to list and delete.
 
 For upsert tables, partition replacement reads live delete manifests directly. A delete file can outlive every older data file it applied to and disappear from planned scan tasks. Compaction, full resync and cluster removal retire those delete files in the same transaction as the partition replacement. Each compactor catalog load and commit has its own `catalog.commitTimeout` deadline.
 
 ### 8.1 Daily Snapshots
-A CDC log alone needs its whole history to answer what existed at a given time. For `append` tables partitioned by day (unless `dailySnapshot: false`), the compactor therefore writes the state at `D 00:00:00Z` into day `D` of the same table: one row per live object, with the `__rv` and payload of its latest row, `__op = 'SNAPSHOT'`, and `__ts` at midnight. Rows from any snapshot on fully describe everything after it.
+A CDC log alone needs its whole history to answer what existed at a given time. For `append` tables partitioned by day (unless `dailySnapshot: false`), the compactor therefore writes the state at `D 00:00:00Z` into day `D` of the same table: one row per live object, with the `_icekube_rv` and payload of its latest row, `_icekube_op = 'SNAPSHOT'`, and `_icekube_ts` at midnight. Rows from any snapshot on fully describe everything after it.
 
 A snapshot must not miss rows committed after it was computed, so it is written in this order:
 
-1. **Close**: one commit sets `icekube.closed-before` to the start of `D`, at the earliest an hour (`--close-grace`) after midnight. Streaming commits check it on every attempt, along with their checkpoint, and fail if they contain rows before it; the stream then restarts from its checkpoint and writes them with a current `__ts`. As the commit advances the main branch, which all streaming commits assert, none can slip through.
+1. **Close**: one commit sets `icekube.closed-before` to the start of `D`, at the earliest an hour (`--close-grace`) after midnight. Streaming commits check it on every attempt, along with their checkpoint, and fail if they contain rows before it; the stream then restarts from its checkpoint and writes them with a current `_icekube_ts`. As the commit advances the main branch, which all streaming commits assert, none can slip through.
 2. **Compute**: the now immutable rows since the previous snapshot are reduced to the winner per UID. The first pass reads UID, revision, timestamp and operation. The second streams payloads from that same Iceberg snapshot, retaining only winners. Catch-up across expired days can span several days in one pass.
 3. **Publish**: the rows are committed together with `icekube.snapshot.<cluster> = D`, so an interrupted run neither repeats nor skips a day.
 
@@ -316,14 +316,14 @@ Missed days are made up for one by one, except for those already past `--retenti
 Once every cluster has one, `icekube.snapshot-floor` is raised to the earliest of the clusters' latest snapshots. The `_current` view is then redefined to only read rows from that time on, as a constant that every engine can use to skip partitions. One cluster whose snapshots fail holds the floor back, which costs speed but not correctness. Resyncs use the cluster's own latest snapshot.
 
 ### 8.2 Sort Order
-Compacted files and individual daily snapshot runs (target 32 MiB) are sorted by `(metadata.namespace, metadata.name, __uid, __rv, __ts)`, within each cluster and day:
+Compacted files and individual daily snapshot runs (target 32 MiB) are sorted by `(metadata.namespace, metadata.name, _icekube_uid, _icekube_rv, _icekube_ts)`, within each cluster and day:
 
 * **Name before UID**: UIDs are random, while names share the prefix of their workload. Near-identical replicas become neighbours, whose repeated values Parquet's encodings and zstd remove. The UID then separates objects reusing a name.
 * **`SNAPSHOT` rows are not separated**: each sits next to the same object's changes, which it mostly repeats. Separating them would only let queries for one kind skip row groups in files with several of them (128 MiB each by default).
 
 With generated objects, files were 14-24% smaller than when sorted by UID with `SNAPSHOT` rows first: 24% for 40,000 pods with many replicas, 14% for 40,000 with one or two replicas and for 15,000 Deployments. Smaller tables gain less.
 
-Filters on namespace or name can skip more data in large files, those on a single `__uid` less. Cluster-scoped objects are sorted by name. Rows without metadata, such as inferred tombstones, come first. Metadata tables are sorted by `(__cluster, __ts)`. Query results do not depend on the order, and files written by streams are only sorted once their partition is compacted.
+Filters on namespace or name can skip more data in large files, those on a single `_icekube_uid` less. Cluster-scoped objects are sorted by name. Rows without metadata, such as inferred tombstones, come first. Metadata tables are sorted by `(_icekube_cluster, _icekube_ts)`. Query results do not depend on the order, and files written by streams are only sorted once their partition is compacted.
 
 ---
 

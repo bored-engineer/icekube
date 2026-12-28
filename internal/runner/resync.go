@@ -75,7 +75,7 @@ func (r *Runner) tryResync(
 		return r.resyncUpsertOverwrite(ctx, store, client, enc, ident, cluster, rc, prevCP, log, checkSchema, release)
 	}
 
-	// Append-only mode: scan the known objects (__uid, __rv, __op) of this cluster so we emit
+	// Append-only mode: scan the known objects (_icekube_uid, _icekube_rv, _icekube_op) of this cluster so we emit
 	// only diffs (ADDED/MODIFIED) plus synthetic DELETED tombstones for offline deletes.
 	known, err := store.ScanClusterState(ctx, ident, cluster)
 	if err != nil {
@@ -94,13 +94,13 @@ func (r *Runner) tryResync(
 	if errors.Is(err, errRVRegressed) {
 		// Lift all new rows above every existing one so that they supersede them.
 		nextCP.RVOffset = known.MaxRV
-		log.Warn("cluster resourceVersions went backwards; raising __rv offset", "rv_offset", nextCP.RVOffset)
+		log.Warn("cluster resourceVersions went backwards; raising _icekube_rv offset", "rv_offset", nextCP.RVOffset)
 		cp, err = r.resyncDiff(ctx, store, client, enc, ident, cluster, rc, known, prevCP, nextCP, log, checkSchema, release)
 	}
 	return cp, err
 }
 
-// errRVRegressed reports that rows written with the current __rv offset would not
+// errRVRegressed reports that rows written with the current _icekube_rv offset would not
 // supersede older rows of the same objects.
 var errRVRegressed = errors.New("cluster resourceVersion went backwards")
 
@@ -148,7 +148,7 @@ func (r *Runner) resyncDiff(
 		}
 		if ev.Op == batch.OpModified || ev.Op == batch.OpDeleted {
 			// Changed while the initial WatchList sync was still streaming. Its
-			// higher __rv supersedes the row emitted for the initial state, if any.
+			// higher _icekube_rv supersedes the row emitted for the initial state, if any.
 			delete(liveInIceberg, ev.UID)
 			if ev.Op == batch.OpDeleted {
 				deleted++

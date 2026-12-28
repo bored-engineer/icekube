@@ -263,7 +263,7 @@ func snapshotBatch(ctx context.Context, rec arrow.RecordBatch, latest map[string
 	return asSnapshot(selected, day), nil
 }
 
-// asSnapshot returns rec with the __ts, __op and __synthetic of SNAPSHOT rows.
+// asSnapshot returns rec with the _icekube_ts, _icekube_op and _icekube_synthetic of SNAPSHOT rows.
 func asSnapshot(rec arrow.RecordBatch, day int64) arrow.RecordBatch {
 	n := int(rec.NumRows())
 	sc := rec.Schema()

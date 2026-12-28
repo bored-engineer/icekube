@@ -20,15 +20,16 @@ const (
 	// falling back to a raw JSON string column.
 	MaxNestingDepth = 16
 
-	// Injected icekube metadata column names. The "__" prefix is Avro/Iceberg/SQL
-	// safe without quoting and never collides with upstream Kubernetes fields.
-	ColCluster   = "__cluster"
-	ColUID       = "__uid"
-	ColRV        = "__rv"
-	ColOp        = "__op"
-	ColSynthetic = "__synthetic"
-	ColTS        = "__ts"
-	ColRaw       = "__raw"
+	// Injected icekube metadata column names. The "_icekube_" prefix is
+	// Avro/Iceberg/SQL safe without quoting and avoids colliding with upstream
+	// Kubernetes fields or engine/Iceberg system columns.
+	ColCluster   = "_icekube_cluster"
+	ColUID       = "_icekube_uid"
+	ColRV        = "_icekube_rv"
+	ColOp        = "_icekube_op"
+	ColSynthetic = "_icekube_synthetic"
+	ColTS        = "_icekube_ts"
+	ColRaw       = "_icekube_raw"
 
 	// Reserved field IDs for injected icekube metadata columns.
 	FieldIDCluster   = 1
