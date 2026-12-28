@@ -1,6 +1,7 @@
 package discover
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -300,7 +301,7 @@ func describeEKS(ctx context.Context, client *eks.Client, name, region string, s
 		return nil, err
 	}
 	out := &cluster{
-		name:  fmt.Sprintf("aws/%s/%s/%s", id.AccountID, region, name),
+		name:  fmt.Sprintf("%s/%s/%s/%s", cmp.Or(id.Partition, "aws"), id.AccountID, region, name),
 		login: []string{"eks"},
 		meta: cloudauth.Metadata{Provider: "eks", ID: id.String(), Account: id.AccountID,
 			Location: region, Name: name, Tags: c.Tags},

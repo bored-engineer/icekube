@@ -151,8 +151,12 @@ func (f *finder) newAKSCluster(ctx context.Context, azure cloudauth.Azure, mc ak
 	if len(parts) != 9 {
 		return cluster{}, fmt.Errorf("unexpected cluster ID %q", mc.ID)
 	}
+	prefix := "azure"
+	if s.Cloud != "" && s.Cloud != "public" {
+		prefix = "azure-" + s.Cloud
+	}
 	out := cluster{
-		name:  fmt.Sprintf("azure/%s/%s/%s", parts[2], parts[4], parts[8]),
+		name:  fmt.Sprintf("%s/%s/%s/%s", prefix, parts[2], parts[4], parts[8]),
 		login: []string{"aks"},
 		meta: cloudauth.Metadata{Provider: "aks", ID: mc.ID, Account: parts[2], ResourceGroup: parts[4],
 			Location: mc.Location, Name: mc.Name, CreatedAt: mc.SystemData.CreatedAt, Tags: mc.Tags},
